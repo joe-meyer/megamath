@@ -115,13 +115,30 @@ fn the_ladder_matches_num_bigint_with_default_and_extreme_thresholds() {
     let mut rng = Lcg(9);
     let ladders = [
         Thresholds::default(),
+        // Karatsuba all the way down, then the transform.
         Thresholds {
             karatsuba: 2,
+            bigint: usize::MAX,
             ntt: 3,
             gpu: 0,
         },
+        // `num-bigint` from two limbs, the transform from three.
         Thresholds {
             karatsuba: usize::MAX,
+            bigint: 2,
+            ntt: 3,
+            gpu: 0,
+        },
+        // `num-bigint` alone, up to the transform's own cap; and schoolbook alone.
+        Thresholds {
+            karatsuba: usize::MAX,
+            bigint: 1,
+            ntt: usize::MAX,
+            gpu: usize::MAX,
+        },
+        Thresholds {
+            karatsuba: usize::MAX,
+            bigint: usize::MAX,
             ntt: usize::MAX,
             gpu: usize::MAX,
         },
@@ -159,6 +176,7 @@ fn a_product_too_long_for_one_transform_is_split_into_transforms_that_fit() {
     let mut rng = Lcg(21);
     let t = Thresholds {
         karatsuba: 8,
+        bigint: usize::MAX,
         ntt: 16,
         gpu: 0,
     };
@@ -183,6 +201,30 @@ fn a_product_too_long_for_one_transform_is_split_into_transforms_that_fit() {
     }
 }
 
+#[test]
+fn both_sets_of_default_thresholds_match_num_bigint() {
+    // The 32-bit-digit set is only the default on narrower targets, which CI does not run, so
+    // exercise both here; and check that the default is the one for this target's pointer width.
+    let mut rng = Lcg(12);
+    for t in [Thresholds::WIDE_DIGITS, Thresholds::NARROW_DIGITS] {
+        for (a, b) in size_pairs() {
+            for kind in [0, 4, 5] {
+                let (x, y) = (rng.limbs(a, kind), rng.limbs(b, kind + 1));
+                assert_eq!(mul_limbs(&x, &y, &t), expected(&x, &y), "{a}x{b} {t:?}");
+            }
+        }
+    }
+    let wide = cfg!(target_pointer_width = "64");
+    assert_eq!(
+        Thresholds::default(),
+        if wide {
+            Thresholds::WIDE_DIGITS
+        } else {
+            Thresholds::NARROW_DIGITS
+        }
+    );
+}
+
 fn huge(v: &BigInt) -> HugeInt {
     HugeInt::from(v)
 }
@@ -202,6 +244,7 @@ fn hugeint_converts_and_multiplies_like_bigint() {
         assert_eq!(BigInt::from(&(&hx * &hy)), &bx * &by, "case {t}");
         let forced_ntt = Thresholds {
             karatsuba: 2,
+            bigint: usize::MAX,
             ntt: 2,
             gpu: 0,
         };

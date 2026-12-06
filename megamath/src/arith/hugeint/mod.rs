@@ -4,8 +4,11 @@
 //! The limb-level functions work on little-endian `u32` limbs like [`limbs`] (the schoolbook functions, shared with the generated per-thread kernels), and are the CPU
 //! reference and fallback for the GPU multiply ([`crate::executor::gpu::hugemul`]):
 //!
-//! - [`mul_limbs`] picks by size: schoolbook ([`limbs::mul`]), [`karatsuba::mul`], then the
-//!   three-prime number-theoretic transform [`ntt::try_mul`]. The crossovers are [`Thresholds`].
+//! - [`mul_limbs`] picks by size: schoolbook ([`limbs::mul`]), then the `num-bigint` crate's multiply
+//!   (64-bit digits, with its own Karatsuba and Toom-3), then the three-prime number-theoretic
+//!   transform [`ntt::try_mul`]. [`karatsuba::mul`] is still here and is used when [`Thresholds`] ask
+//!   for it, but by default it is never reached: `num-bigint` was at least 2.3 times faster at every size
+//!   from 64 to 8,192 limbs. The crossovers are [`Thresholds`].
 //! - [`HugeInt`] is the owned value, with conversions from and to `u32`, `u64`, `i64`, limb slices,
 //!   `BigUint` and `BigInt`, and `*` through the same ladder.
 
@@ -20,29 +23,75 @@ use std::ops::{Mul, Neg};
 /// in limbs of the shorter operand.
 ///
 /// Below `karatsuba` the CPU uses schoolbook; from `karatsuba` up Karatsuba (which also uses it as
-/// its recursion cut-off); from `ntt` up the number-theoretic transform; and `mul_auto_async` uses
-/// the GPU from `gpu` up. The defaults come from `examples/hugemul_probe.rs`, run in release on an
-/// AMD Ryzen 7 5800X (one thread) and an AMD Radeon RX 6700 XT (Vulkan): Karatsuba with cut-off 64
-/// beat 32 and 128 at every size from 128 limbs; the transform first beat it at 8,192 limbs; and the
-/// GPU, which has about 2 ms of fixed cost per call, first beat the best CPU method at 8,192 limbs
-/// (2.8 ms against 6.9 ms) and was 54 times faster at 1,048,576 limbs. Another machine's crossovers
-/// differ: rerun the probe.
+/// its recursion cut-off); from `bigint` up the `num-bigint` crate's multiply; from `ntt` up the
+/// number-theoretic transform; and `mul_auto_async` uses the GPU from `gpu` up. The rungs are tried
+/// from the top, so a threshold at or below the one under it skips its rung: with the defaults
+/// `karatsuba` (64) is above `bigint` (20), and Karatsuba is never used. Set `bigint` above
+/// `karatsuba` to bring it back.
+///
+/// The defaults come from `examples/hugemul_probe.rs` (`-- middle` and `-- crossover`), run in release
+/// with one thread, for operands of equal length:
+///
+/// - `bigint` 20: schoolbook is faster up to 16 limbs and `num-bigint` from 24 (AMD Ryzen 7 5800X:
+///   176 against 226 ns at 16 limbs, 359 against 299 ns at 24). Karatsuba was never clearly faster
+///   than schoolbook below 96 limbs.
+/// - `ntt` 262,144: `num-bigint` (with the conversion to and from `u32` limbs) was about 3 to 4.6 times
+///   faster than Karatsuba with cut-off 64 from 256 to 8,192 limbs, and still beat the transform up
+///   to 131,072 limbs. At 262,144 the two were within 10% in both directions (5800X: 274 ms for
+///   `num-bigint`, 302 ms for the transform; Intel Xeon E5-2690 v2: 568 and 524 ms), and from 524,288
+///   limbs the transform wins, by 2 to 2.3 times at 2,097,152.
+/// - `gpu` 12,288: the GPU takes 2 to 3 ms per call whatever the size up to 65,536 limbs (fixed cost
+///   of buffers, bind groups, waits and readback), and `num-bigint` needs that long at about 12,000
+///   to 13,000 limbs (AMD Radeon RX 6700 XT on Vulkan: GPU 3.03 ms against 2.75 ms at 12,000 limbs,
+///   3.08 against 3.38 at 14,000; the GPU is 3 times faster at 20,000 and 14 times at 65,536).
+///   Measured on that one card only.
+///
+/// The GPU figures are for one adapter and the CPU figures for two CPUs; another machine's crossovers
+/// differ (the `gpu` one most): rerun the probe.
+///
+/// On a target whose pointers are not 64 bits (wasm32, measured under Node's V8) `num-bigint` works
+/// in 32-bit digits and is only 1.0 to 1.4 times faster than Karatsuba, while the transform, which
+/// is `u64` arithmetic, wins from about 2,048 limbs (at 8,192 limbs: 2.9 ms for the transform, 5.5 ms
+/// for `num-bigint`, 7.3 ms for Karatsuba; at 262,144: 141 ms against 914 ms). The defaults there are
+/// `karatsuba` 64, `bigint` never (`usize::MAX`) and `ntt` 2,048. Only wasm32 under V8 was measured;
+/// other 32-bit targets and other WebAssembly engines may differ, so rerun the probe there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thresholds {
     /// First size that uses Karatsuba (and its recursion cut-off).
     pub karatsuba: usize,
+    /// First size that uses `num-bigint`'s multiply.
+    pub bigint: usize,
     /// First size that uses the CPU number-theoretic transform.
     pub ntt: usize,
     /// First size that uses the GPU, where one is offered.
     pub gpu: usize,
 }
 
+impl Thresholds {
+    /// The defaults where `num-bigint` has 64-bit digits (targets with 64-bit pointers).
+    const WIDE_DIGITS: Thresholds = Thresholds {
+        karatsuba: 64,
+        bigint: 20,
+        ntt: 262_144,
+        gpu: 12_288,
+    };
+
+    /// The defaults where it has 32-bit digits (wasm32 and other narrower targets): see the
+    /// measurements above.
+    const NARROW_DIGITS: Thresholds = Thresholds {
+        karatsuba: 64,
+        bigint: usize::MAX,
+        ntt: 2_048,
+        gpu: 12_288,
+    };
+}
+
 impl Default for Thresholds {
     fn default() -> Self {
-        Thresholds {
-            karatsuba: 64,
-            ntt: 8192,
-            gpu: 8192,
+        if cfg!(target_pointer_width = "64") {
+            Thresholds::WIDE_DIGITS
+        } else {
+            Thresholds::NARROW_DIGITS
         }
     }
 }
@@ -55,10 +104,14 @@ impl Default for Thresholds {
 /// is split in halves until each piece fits, and the pieces' products are added. It is correct at
 /// any size, and slow in proportion (`HugeInt`'s `*` takes the same route).
 ///
-/// The method is chosen by the shorter operand only. A very unequal pair (8,192 limbs by ten
-/// million, say) runs one transform over the sum of the lengths; whether cutting the long operand
-/// into pieces as long as the short one would be faster was not measured, and the GPU's fixed
-/// cost per call (see [`Thresholds`]) makes it unlikely there.
+/// The method is chosen by the shorter operand only. A pair whose shorter operand is below `ntt`
+/// goes to schoolbook, `num-bigint` or Karatsuba however long the other is; against one transform
+/// over the whole sum of the lengths, `num-bigint` was 1.2 to 7.2 times faster for shorter operands
+/// of 4,096 to 262,144 limbs against longer ones of up to 2,097,152 (`hugemul_probe -- unbalanced`,
+/// one 64-bit CPU only). A pair whose shorter operand is at least `ntt` runs one transform over the
+/// sum of the lengths; whether cutting the long operand into pieces as long as the short one would
+/// be faster was not measured, and the GPU's fixed cost per call (see [`Thresholds`]) makes it
+/// unlikely there.
 pub fn mul_limbs(a: &[u32], b: &[u32], thresholds: &Thresholds) -> Vec<u32> {
     mul_limbs_within(a, b, thresholds, ntt::MAX_LEN)
 }
@@ -90,10 +143,24 @@ fn mul_limbs_within(a: &[u32], b: &[u32], thresholds: &Thresholds, max_len: usiz
         );
         return out;
     }
+    if short.len() >= thresholds.bigint {
+        return bigint_mul(a, b);
+    }
     if short.len() >= thresholds.karatsuba {
         return karatsuba::mul(a, b, thresholds.karatsuba);
     }
     limbs::mul(a, b)
+}
+
+/// The product by `num-bigint`, as `a.len() + b.len()` limbs. The conversions to and from its 64-bit
+/// digits cost under 2% of the multiply's time at 256 limbs and above (measured with the probe). They
+/// also copy both operands and the product, so the peak memory is several times that of the operands
+/// (not measured, and not compared with the transform's buffers).
+fn bigint_mul(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let product = BigUint::from_slice(a) * BigUint::from_slice(b);
+    let mut limbs = product.to_u32_digits();
+    limbs.resize(a.len() + b.len(), 0);
+    limbs
 }
 
 /// `out += add << (32 * offset)`. The sum must fit `out`: a carry never leaves it.
