@@ -59,7 +59,7 @@ Operands of the same length, in limbs. Times in ms.
 - Karatsuba cut-off 64 beat 32 (by about 25%) and 128 at every size from 128 limbs up.
 - The CPU transform first beats Karatsuba at 8,192 limbs; the GPU first beats the best CPU method at 8,192 limbs. The GPU has
   about 2 ms of fixed cost per call (buffers, bind groups, waits, readback), so below that size the CPU is faster.
-- These became `Thresholds::default()` (`karatsuba` 64, `ntt` 8,192, `gpu` 8,192).
+- These first became `Thresholds::default()` (`karatsuba` 64, `ntt` 8,192, `gpu` 8,192). **Superseded on 2026-12-06:** see "CPU middle band and the ladder's thresholds" below, where `num-bigint` beats the Karatsuba and transform columns above at every size up to about 2^18 limbs.
 - The CPU numbers above 2^20 limbs for Karatsuba and the CPU transform above 2^22 were not measured (they take too long).
   No CPU time at 1e8 digits was measured, so no GPU-over-CPU factor is claimed there.
 
@@ -75,3 +75,96 @@ Operands of the same length, in limbs. Times in ms.
 - Not built from the spec: a device Karatsuba, device-resident handles for chains of multiplies, `tune`-managed crossovers
   (the probe example records them instead), a `validate` self-test for the huge path, and fault-injection tests of the new
   runner.
+
+## CPU middle band and the ladder's thresholds (2026-12-06)
+
+`cargo run --release -p megamath --example hugemul_probe -- middle` and `-- crossover`. One thread. Operands of equal
+length, in `u32` limbs, times in ms (best of several runs) unless marked. Every column was checked against `num-bigint`
+before it was timed. "`num-bigint`" includes the conversion to and from `u32` limbs (under 2% of the multiply at 256
+limbs and above). The u64 column is a throwaway portable `u128` Karatsuba in the example (no ADX assembly, best cut-off
+of 16, 32 and 64 u64 limbs), kept only to ask whether a 64-bit-limb base case in this crate would help.
+
+Machines: AMD Ryzen 7 5800X (Windows 11), and Intel Xeon E5-2690 v2 (Ivy Bridge-EP, 3.0 GHz) in a container on a host that
+was running other guests (load average about 5), so its absolute times are noisy. GPU: AMD Radeon RX 6700 XT, Vulkan,
+same driver and wgpu pin as above.
+
+| limbs each | CPU | Karatsuba/64 (old ladder) | CPU transform | `num-bigint` | u64 Karatsuba prototype |
+|---|---|---|---|---|---|
+| 256 | 5800X | 0.026 | 0.113 | 0.009 | 0.011 |
+| 256 | Xeon | 0.138 | 0.659 | 0.046 | 0.049 |
+| 1,024 | 5800X | 0.252 | 0.700 | 0.070 | 0.110 |
+| 1,024 | Xeon | 0.440 | 1.087 | 0.132 | 0.173 |
+| 8,192 | 5800X | 7.19 | 7.07 | 1.57 | 3.09 |
+| 8,192 | Xeon | 13.1 | 11.5 | 3.15 | 5.2 |
+
+- `num-bigint` was 3.0 to 4.6 times faster than the old Karatsuba from 256 to 8,192 limbs on both CPUs (and 2.4 times
+  at 64 limbs on the 5800X), and faster than the u64 prototype by 1.1 to 1.2 times at 256 limbs, growing to 1.6 to 2.0 times at 1,024 to 8,192. A u64 base case in this crate was
+  therefore not built; on a 64-bit target the CPU middle band calls `num-bigint`. Not checked: which algorithm `num-bigint`
+  uses at each size (its source was not read), and the effect of ADX assembly on the prototype.
+
+`num-bigint` against the CPU transform (ms):
+
+| limbs each | 5800X transform | 5800X `num-bigint` | Xeon transform | Xeon `num-bigint` |
+|---|---|---|---|---|
+| 65,536 | 67.7 | 36.2 | 116 | 75.5 |
+| 131,072 | 144 | 97.1 | 240 | 203 |
+| 262,144 | 302 | 274 | 524 | 568 |
+| 524,288 | 646 | 809 | 1,126 | 1,596 |
+| 1,048,576 | 1,613 | 2,360 | 2,563 | 4,894 |
+| 2,097,152 | 3,199 | 6,360 | 5,203 | 11,937 |
+
+The transform first wins between 131,072 and 524,288 limbs on both CPUs (within 10% either way at 262,144).
+
+Small sizes (ns per multiply, 5800X; schoolbook, `num-bigint`, Karatsuba/64): 8 limbs 69, 171, 103; 16 limbs 176, 226,
+212; 24 limbs 359, 299, 393; 32 limbs 612, 403, 646; 64 limbs 2,572, 1,034, 2,457; 96 limbs 5,798, 1,809, 5,084.
+Schoolbook wins up to 16 limbs, `num-bigint` from 24, and Karatsuba was never clearly faster than schoolbook.
+
+GPU against `num-bigint` (RX 6700 XT, 5800X; a 1.5 s warm-up first made no difference), ms:
+
+| limbs each | `num-bigint` | GPU |
+|---|---|---|
+| 8,192 | 1.56 | 2.92 |
+| 12,000 | 2.75 | 3.03 |
+| 14,000 | 3.38 | 3.08 |
+| 16,384 | 4.28 | 2.96 |
+| 20,000 | 6.19 | 1.95 |
+| 32,768 | 12.6 | 1.98 |
+| 65,536 | 36.0 | 2.51 |
+
+The GPU's time is about 2 to 3 ms whatever the size here, and not monotone (about 3.0 ms for 8,193 to 16,384 limbs, about
+2.0 ms for 16,385 to 32,768, about 2.5 ms above): why was not investigated. The crossover with `num-bigint` is at about
+13,000 limbs. Measured on one GPU only.
+
+These became `Thresholds::default()` on 64-bit targets: `bigint` 20, `ntt` 262,144, `gpu` 12,288; `karatsuba` stays 64
+but is above `bigint`, so Karatsuba is not reached unless a caller sets `bigint` higher.
+
+### wasm32 (2026-12-06)
+
+The same limb code (`limbs.rs`, `karatsuba.rs`, `ntt.rs` and the ladder in `hugeint/mod.rs`, included by path into a
+throwaway crate outside the repository, with `num-bigint` 0.5) compiled for `wasm32-unknown-unknown` at opt-level 3 and
+run under Node 24.13.0 (V8) on the Ryzen 7 5800X, one thread, best of batches for 300 ms; every method and ladder was
+checked against `num-bigint` at sizes from 1 to 9,000 limbs first. Times in ms. Only this engine was measured: not
+Firefox's or Safari's WebAssembly engines, and not an actual browser page.
+
+| limbs each | Karatsuba/64 | `num-bigint` | CPU transform | old ladder | 64-bit defaults | new wasm32 defaults |
+|---|---|---|---|---|---|---|
+| 256 | 0.027 | 0.027 | 0.069 | 0.028 | 0.027 | 0.028 |
+| 1,024 | 0.266 | 0.234 | 0.307 | 0.263 | 0.232 | 0.263 |
+| 2,048 | 0.802 | 0.677 | 0.652 | 0.802 | 0.681 | 0.655 |
+| 4,096 | 2.414 | 2.093 | 1.389 | 2.424 | 2.089 | 1.397 |
+| 8,192 | 7.344 | 5.483 | 2.972 | 2.961 | 5.522 | 2.968 |
+| 65,536 | 201 | 126 | 29.8 | 29.6 | 124 | 29.8 |
+| 262,144 | - | 914 | 141 | 138 | 140 | 140 |
+
+- With 32-bit digits `num-bigint` is only 1.0 to 1.4 times faster than Karatsuba, and the transform (all `u64`
+  arithmetic) beats both from about 2,048 limbs. The 64-bit defaults would therefore have made wasm32 slower than the old
+  ladder: 1.9 times at 8,192 limbs and 4.2 times at 65,536.
+- On targets with pointers narrower than 64 bits `Thresholds::default()` is `karatsuba` 64, `bigint` never, `ntt` 2,048:
+  the same as the old ladder from 8,192 limbs up, and up to 1.7 times faster at 2,048 to 4,096 limbs (1.40 ms against
+  2.42 ms at 4,096).
+- The wasm32 transform (2.97 ms at 8,192 limbs) is 2.4 times faster than the native one on the same CPU (7.19 ms, in the
+  table above; the same code built natively for x86-64 gives the same 7.2 ms), and not the other way round as expected.
+  Why was not found: turning off LLVM's loop and SLP vectorizers changed nothing (7.20 ms), while `-C target-cpu=native`
+  (AVX2) made the native transform 1.7 times faster (4.20 ms at 8,192 limbs, 41 ms at 65,536, 199 ms at 262,144 against
+  `num-bigint`'s 274 ms), which would put the native crossover with `num-bigint` between 2^16 and 2^17 limbs instead of near 2^18. The
+  default build targets baseline x86-64 (SSE2); a transform that picks AVX2 at run time was not tried.

@@ -405,8 +405,11 @@ fn the_automatic_choice_agrees_on_both_sides_of_every_threshold() {
         return;
     };
     let mut rng = XorShift64::new(36);
+    // Every rung: schoolbook below 64, Karatsuba from 64, `num-bigint` from 200, the transform from
+    // 512, the GPU from 1000.
     let thresholds = Thresholds {
         karatsuba: 64,
+        bigint: 200,
         ntt: 512,
         gpu: 1000,
     };
@@ -414,6 +417,8 @@ fn the_automatic_choice_agrees_on_both_sides_of_every_threshold() {
         (5usize, 5usize),
         (63, 64),
         (64, 64),
+        (199, 300),
+        (200, 200),
         (511, 600),
         (512, 512),
         (999, 2000),
