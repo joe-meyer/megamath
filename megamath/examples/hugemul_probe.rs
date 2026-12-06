@@ -10,6 +10,11 @@
 //!
 //!   cargo run --release -p megamath --example hugemul_probe -- middle
 //!
+//! With `unbalanced` it times `num-bigint` against one transform for a short operand against a much
+//! longer one (the ladder picks by the shorter operand only).
+//!
+//!   cargo run --release -p megamath --example hugemul_probe -- unbalanced
+//!
 //! With `crossover` it times where the ladder's rungs meet: schoolbook against `num-bigint` below 96
 //! limbs, and the GPU against `num-bigint` and the CPU transform from 4,096 to 65,536 limbs.
 //!
@@ -286,7 +291,43 @@ fn crossovers() {
     }
 }
 
+/// Unequal operands: `mul_limbs` picks its rung by the shorter operand only, so a short operand against a
+/// much longer one goes to `num-bigint` below `Thresholds::ntt` and to one transform over the whole sum of the
+/// lengths above it. Times in ms; both columns are checked against each other first.
+fn unbalanced() {
+    println!(
+        "unbalanced: short x long limbs | num-bigint+conv ms | cpu ntt (one transform) ms | faster"
+    );
+    for (short, long) in [
+        (4096usize, 16_384usize),
+        (4096, 262_144),
+        (32_768, 131_072),
+        (32_768, 2_097_152),
+        (131_072, 524_288),
+        (131_072, 2_097_152),
+        (262_144, 2_097_152),
+    ] {
+        let (a, b) = (limbs(short, 1), limbs(long, 2));
+        assert_eq!(
+            bigint_mul(&a, &b),
+            ntt::try_mul(&a, &b).unwrap(),
+            "{short}x{long}"
+        );
+        let big = best_ms(0.3, || drop(bigint_mul(&a, &b)));
+        let cpu = best_ms(0.3, || drop(ntt::try_mul(&a, &b).unwrap()));
+        println!(
+            "{short:>8} x {long:>9} | {big:>18.3} | {cpu:>26.3} | {} {:.2}x",
+            if big < cpu { "num-bigint" } else { "transform" },
+            big.max(cpu) / big.min(cpu)
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "unbalanced") {
+        unbalanced();
+        return;
+    }
     if std::env::args().any(|a| a == "middle") {
         middle_band();
         return;

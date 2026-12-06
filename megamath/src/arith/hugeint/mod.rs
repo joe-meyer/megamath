@@ -7,7 +7,7 @@
 //! - [`mul_limbs`] picks by size: schoolbook ([`limbs::mul`]), then the `num-bigint` crate's multiply
 //!   (64-bit digits, with its own Karatsuba and Toom-3), then the three-prime number-theoretic
 //!   transform [`ntt::try_mul`]. [`karatsuba::mul`] is still here and is used when [`Thresholds`] ask
-//!   for it, but by default it is never reached: `num-bigint` was at least 2.4 times faster at every size
+//!   for it, but by default it is never reached: `num-bigint` was at least 2.3 times faster at every size
 //!   from 64 to 8,192 limbs. The crossovers are [`Thresholds`].
 //! - [`HugeInt`] is the owned value, with conversions from and to `u32`, `u64`, `i64`, limb slices,
 //!   `BigUint` and `BigInt`, and `*` through the same ladder.
@@ -35,7 +35,7 @@ use std::ops::{Mul, Neg};
 /// - `bigint` 20: schoolbook is faster up to 16 limbs and `num-bigint` from 24 (AMD Ryzen 7 5800X:
 ///   176 against 226 ns at 16 limbs, 359 against 299 ns at 24). Karatsuba was never clearly faster
 ///   than schoolbook below 96 limbs.
-/// - `ntt` 262,144: `num-bigint` (with the conversion to and from `u32` limbs) was 3.0 to 4.6 times
+/// - `ntt` 262,144: `num-bigint` (with the conversion to and from `u32` limbs) was about 3 to 4.6 times
 ///   faster than Karatsuba with cut-off 64 from 256 to 8,192 limbs, and still beat the transform up
 ///   to 131,072 limbs. At 262,144 the two were within 10% in both directions (5800X: 274 ms for
 ///   `num-bigint`, 302 ms for the transform; Intel Xeon E5-2690 v2: 568 and 524 ms), and from 524,288
@@ -67,23 +67,31 @@ pub struct Thresholds {
     pub gpu: usize,
 }
 
+impl Thresholds {
+    /// The defaults where `num-bigint` has 64-bit digits (targets with 64-bit pointers).
+    const WIDE_DIGITS: Thresholds = Thresholds {
+        karatsuba: 64,
+        bigint: 20,
+        ntt: 262_144,
+        gpu: 12_288,
+    };
+
+    /// The defaults where it has 32-bit digits (wasm32 and other narrower targets): see the
+    /// measurements above.
+    const NARROW_DIGITS: Thresholds = Thresholds {
+        karatsuba: 64,
+        bigint: usize::MAX,
+        ntt: 2_048,
+        gpu: 12_288,
+    };
+}
+
 impl Default for Thresholds {
     fn default() -> Self {
         if cfg!(target_pointer_width = "64") {
-            Thresholds {
-                karatsuba: 64,
-                bigint: 20,
-                ntt: 262_144,
-                gpu: 12_288,
-            }
+            Thresholds::WIDE_DIGITS
         } else {
-            // `num-bigint` has 32-bit digits here: see the measurements above.
-            Thresholds {
-                karatsuba: 64,
-                bigint: usize::MAX,
-                ntt: 2_048,
-                gpu: 12_288,
-            }
+            Thresholds::NARROW_DIGITS
         }
     }
 }
@@ -96,10 +104,14 @@ impl Default for Thresholds {
 /// is split in halves until each piece fits, and the pieces' products are added. It is correct at
 /// any size, and slow in proportion (`HugeInt`'s `*` takes the same route).
 ///
-/// The method is chosen by the shorter operand only. A very unequal pair (8,192 limbs by ten
-/// million, say) runs one transform over the sum of the lengths; whether cutting the long operand
-/// into pieces as long as the short one would be faster was not measured, and the GPU's fixed
-/// cost per call (see [`Thresholds`]) makes it unlikely there.
+/// The method is chosen by the shorter operand only. A pair whose shorter operand is below `ntt`
+/// goes to schoolbook, `num-bigint` or Karatsuba however long the other is; against one transform
+/// over the whole sum of the lengths, `num-bigint` was 1.2 to 7.2 times faster for shorter operands
+/// of 4,096 to 262,144 limbs against longer ones of up to 2,097,152 (`hugemul_probe -- unbalanced`,
+/// one 64-bit CPU only). A pair whose shorter operand is at least `ntt` runs one transform over the
+/// sum of the lengths; whether cutting the long operand into pieces as long as the short one would
+/// be faster was not measured, and the GPU's fixed cost per call (see [`Thresholds`]) makes it
+/// unlikely there.
 pub fn mul_limbs(a: &[u32], b: &[u32], thresholds: &Thresholds) -> Vec<u32> {
     mul_limbs_within(a, b, thresholds, ntt::MAX_LEN)
 }
@@ -141,7 +153,9 @@ fn mul_limbs_within(a: &[u32], b: &[u32], thresholds: &Thresholds, max_len: usiz
 }
 
 /// The product by `num-bigint`, as `a.len() + b.len()` limbs. The conversions to and from its 64-bit
-/// digits cost under 2% of the multiply at 256 limbs and above (measured with the probe).
+/// digits cost under 2% of the multiply's time at 256 limbs and above (measured with the probe). They
+/// also copy both operands and the product, so the peak memory is several times that of the operands
+/// (not measured, and not compared with the transform's buffers).
 fn bigint_mul(a: &[u32], b: &[u32]) -> Vec<u32> {
     let product = BigUint::from_slice(a) * BigUint::from_slice(b);
     let mut limbs = product.to_u32_digits();

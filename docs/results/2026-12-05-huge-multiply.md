@@ -97,7 +97,7 @@ same driver and wgpu pin as above.
 | 8,192 | 5800X | 7.19 | 7.07 | 1.57 | 3.09 |
 | 8,192 | Xeon | 13.1 | 11.5 | 3.15 | 5.2 |
 
-- `num-bigint` was 3.0 to 4.6 times faster than the old Karatsuba from 256 to 8,192 limbs on both CPUs (and 2.4 times
+- `num-bigint` was about 3 to 4.6 times faster than the old Karatsuba from 256 to 8,192 limbs on both CPUs (and 2.4 times
   at 64 limbs on the 5800X), and faster than the u64 prototype by 1.1 to 1.2 times at 256 limbs, growing to 1.6 to 2.0 times at 1,024 to 8,192. A u64 base case in this crate was
   therefore not built; on a 64-bit target the CPU middle band calls `num-bigint`. Not checked: which algorithm `num-bigint`
   uses at each size (its source was not read), and the effect of ADX assembly on the prototype.
@@ -137,6 +137,26 @@ The GPU's time is about 2 to 3 ms whatever the size here, and not monotone (abou
 
 These became `Thresholds::default()` on 64-bit targets: `bigint` 20, `ntt` 262,144, `gpu` 12,288; `karatsuba` stays 64
 but is above `bigint`, so Karatsuba is not reached unless a caller sets `bigint` higher.
+
+### Unequal operands (2026-12-06)
+
+`mul_limbs` picks its rung by the shorter operand only. `-- unbalanced` (Ryzen 7 5800X, one thread, 64-bit target):
+`num-bigint` (with conversion) against one transform over the sum of the lengths, ms, checked equal first.
+
+| short x long (limbs) | `num-bigint` | one transform | faster |
+|---|---|---|---|
+| 4,096 x 16,384 | 2.44 | 15.2 | `num-bigint` 6.2 times |
+| 4,096 x 262,144 | 41.7 | 301 | `num-bigint` 7.2 times |
+| 32,768 x 131,072 | 60.0 | 148 | `num-bigint` 2.5 times |
+| 32,768 x 2,097,152 | 942 | 2,840 | `num-bigint` 3.0 times |
+| 131,072 x 524,288 | 443 | 667 | `num-bigint` 1.5 times |
+| 131,072 x 2,097,152 | 1,784 | 2,885 | `num-bigint` 1.6 times |
+| 262,144 x 2,097,152 | 2,536 | 3,004 | `num-bigint` 1.2 times |
+
+Below the `ntt` threshold an unequal pair therefore goes to `num-bigint`, and that is faster than the old routing (one
+transform over the whole product) in every case measured. Not measured: shorter operands above 262,144 limbs against a long
+one (the transform is used there, as before, and cutting the long operand into pieces as long as the short one was not
+tried), and unequal operands on a 32-bit-pointer target.
 
 ### wasm32 (2026-12-06)
 
