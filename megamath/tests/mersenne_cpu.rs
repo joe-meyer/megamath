@@ -106,3 +106,30 @@ fn lengths_follow_the_rules() {
         assert!(mersenne::max_bits(log2n) <= 31 && 2 * mersenne::max_bits(log2n) + log2n <= 90);
     }
 }
+
+#[test]
+fn to_words_is_exact_where_a_carry_crosses_a_chunk() {
+    // Word 15's top bit set sends a carry of 1 out of chunk 0; every word of chunk 1 is 2^(b-1) - 1,
+    // so that carry ripples through the whole chunk and beyond.
+    for (p, log2n) in [(521u32, 6u32), (4423, 9), (86243, 12)] {
+        let t = Ibdwt::with_log2n(p, log2n).unwrap();
+        let mut x = BigUint::from(0u32);
+        x |= BigUint::from(1u32) << (t.start(15) + u64::from(t.bits(15)) - 1);
+        for j in mersenne::CARRY_CHUNK..2 * mersenne::CARRY_CHUNK {
+            x |= BigUint::from((1u64 << (t.bits(j) - 1)) - 1) << t.start(j);
+        }
+        assert!(x < t.modulus());
+        let mut words = t.to_words(&x);
+        assert_eq!(t.value(&words), x, "p {p}");
+        for (j, &w) in words.iter().enumerate() {
+            let half = 1i64 << (t.bits(j) - 1);
+            assert!(
+                (-half..half).contains(&i64::from(w)),
+                "p {p} word {j} = {w}"
+            );
+        }
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        t.square(&mut words, &t31, &t61).unwrap();
+        assert_eq!(t.value(&words), &x * &x % t.modulus(), "p {p} squared");
+    }
+}

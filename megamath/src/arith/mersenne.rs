@@ -173,9 +173,28 @@ impl Ibdwt {
                 )
             })
             .collect();
-        let mut words = vec![0; self.n()];
-        self.carry(&raw, &mut words)
-            .expect("words of at most bits(j) bits settle within a chunk");
+        // An exact sequential balanced conversion: one running carry, then the final carry wraps into
+        // word 0 (2^p = 1) and keeps propagating. The wrap carry is 0 or +-1 and each later word
+        // either absorbs it or passes at most +-1 on, so it settles within one more cycle; the bound
+        // of 2n words is never reached.
+        let n = self.n();
+        let mut words = vec![0; n];
+        let mut carry = 0i64;
+        for (j, &(_, raw)) in raw.iter().enumerate() {
+            let (d, k) = split(0, raw + carry, self.bits(j));
+            words[j] = d;
+            carry = k;
+        }
+        for k in 0..2 * n {
+            if carry == 0 {
+                break;
+            }
+            let j = k % n;
+            let (d, c) = split(0, i64::from(words[j]) + carry, self.bits(j));
+            words[j] = d;
+            carry = c;
+        }
+        debug_assert_eq!(carry, 0, "a wrap carry settles within one cycle");
         words
     }
 

@@ -91,7 +91,19 @@ def square(t, words, tw):
         res[f['q']] = [f['shl'](a[j][0], t.uw(f, j)) for j in range(t.n)]
     return carry(t, [crt(res[31][j], res[61][j]) for j in range(t.n)])
 def to_words(t, x):
-    return carry(t, [(0, (x >> t.start(j)) & ((1 << t.bits(j)) - 1)) for j in range(t.n)])
+    # exact sequential balanced conversion (one running carry), then wrap the carry into word 0
+    # (2^p = 1); a +-1 wrap carry settles within one more cycle, so the loop is bounded by 2n words
+    words, c = [], 0
+    for j in range(t.n):
+        d, c = split(0, ((x >> t.start(j)) & ((1 << t.bits(j)) - 1)) + c, t.bits(j))
+        words.append(d)
+    for k in range(2 * t.n):
+        if c == 0: break
+        j = k % t.n
+        d, c = split(0, words[j] + c, t.bits(j))
+        words[j] = d
+    assert c == 0
+    return words
 def value(t, words): return sum(d << t.start(j) for j, d in enumerate(words)) % ((1 << t.p) - 1)
 random.seed(1)
 checked = 0
