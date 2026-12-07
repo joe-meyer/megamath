@@ -20,6 +20,11 @@ use std::num::NonZeroU64;
 /// Squarings between two reads of the words in [`prp3_async`] (each read also checks the carry flag).
 pub const CHECKPOINT: u64 = 10_000;
 
+/// The most dispatches one submission records. Keeps each submission to tens of milliseconds even
+/// at the shortest transforms (where a squaring is many tiny dispatches), so no wait nears the poll
+/// timeout on a slow adapter (a timed-out wait poisons the whole [`Gpu`]) and encoding stays small.
+const DISPATCH_BUDGET: u64 = 1 << 14;
+
 /// Parameter blocks sit at this stride at least (the device's uniform alignment when larger).
 const SLOT_BYTES: u64 = 256;
 
@@ -329,8 +334,9 @@ impl MersenneEngine {
         Ok(())
     }
 
-    /// Squares the state `iterations` times. Submits batches of about 2^20 / n squarings (at least
-    /// one) and waits after each, so no submission runs long and a failure surfaces promptly.
+    /// Squares the state `iterations` times. Submits batches of at most 2^20 / n squarings and at
+    /// most 2^14 dispatches (`4 log2 n + 5` a squaring), at least one squaring, and waits after each,
+    /// so no submission runs long and a failure surfaces promptly.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         self.usable(gpu)?;
         let out = match gpu.check_health() {
@@ -344,7 +350,10 @@ impl MersenneEngine {
     }
 
     async fn run(&self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
-        let batch = ((1u64 << 20) >> self.t.log2n()).max(1);
+        let per_squaring = self.iteration.len() as u64;
+        let batch = ((1u64 << 20) >> self.t.log2n())
+            .min(DISPATCH_BUDGET / per_squaring)
+            .max(1);
         let mut done = 0;
         while done < iterations {
             let count = batch.min(iterations - done);

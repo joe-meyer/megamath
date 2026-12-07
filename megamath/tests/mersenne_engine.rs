@@ -44,6 +44,29 @@ fn squarings_match_the_cpu_twin_and_num_bigint() {
     }
 }
 
+/// Many squarings at small `n` take many submissions; each stays within the dispatch budget.
+#[test]
+fn many_squarings_at_small_lengths_match_num_bigint() {
+    let Some(gpu) = open("many squarings") else {
+        return;
+    };
+    let mut rng = XorShift64::new(89);
+    for p in [89u32, 521] {
+        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let t = Ibdwt::new(p).unwrap();
+        let n = t.modulus();
+        let x = random_below(&mut rng, &n);
+        engine.set_words(&gpu, &t.to_words(&x)).unwrap();
+        pollster::block_on(engine.square_async(&gpu, 100_000)).unwrap();
+        let got = pollster::block_on(engine.words_async(&gpu)).unwrap();
+        let mut want = x;
+        for _ in 0..100_000 {
+            want = &want * &want % &n;
+        }
+        assert_eq!(t.value(&got), want, "M{p}: 100,000 squarings");
+    }
+}
+
 #[test]
 fn prp3_gives_the_known_answers_on_the_gpu() {
     let Some(gpu) = open("known answers") else {
