@@ -71,6 +71,12 @@ Known answers through the example, engine on the same GPU: M9689 and M44497 prob
 2^9691 - 1 composite; the old path on 2^9691 - 1 composite with low 64 bits `123c868e3be34089`, as the CPU path and GMP
 printed.
 
+The old-path rows were measured before `HugeMul` kept its buffers and bind groups between products of one size
+(2026-12-07). With that change, M21701 on the old path takes 11.5 s instead of 14.7 s (0.530 against 0.678 ms per
+squaring, one run each, same laptop), and the process exits when it prints the result: before, the NVIDIA driver spun
+for 73.9 s at exit after that run (the times in the table exclude it; they are the example's own timer). M216091 and
+M756839 were not re-run on the old path, so their rows are the slower code; the comparisons below use them as measured.
+
 Against the old GPU-multiply path the engine is 5.3x faster on M216091 (30.3 s against 161.5 s) and 3.9x faster on M756839
 (174.8 s against 678.3 s). Against GMP's fold loop, which is the better of the two GMP programs, it is 2.1x faster on
 M216091 and 4.9x faster on M756839 (a single GMP thread on one core, so this compares one GPU with one CPU core, not

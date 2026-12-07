@@ -109,6 +109,39 @@ fn a_chain_of_carries_through_all_ones_is_exact() {
 }
 
 #[test]
+fn repeated_and_alternating_sizes_stay_exact() {
+    // The multiply keeps the buffers and bind groups of the last size: a product of the same size
+    // reuses them with new operands, and a product of another size replaces them. Each case must
+    // see only its own operands, whatever ran before it.
+    let Some((gpu, mul)) = open("repeated sizes") else {
+        return;
+    };
+    let mut rng = XorShift64::new(37);
+    let sizes = [
+        (679usize, 679usize),
+        (679, 679),
+        (679, 679),
+        (3000, 2000),
+        (679, 679),
+        (2000, 3000),
+        (3000, 2000),
+        (1, 5),
+        (679, 679),
+    ];
+    for (i, &(a, b)) in sizes.iter().enumerate() {
+        let (x, y) = (operand(&mut rng, a, i), operand(&mut rng, b, i + 4));
+        check(&gpu, &mul, &x, &y, &format!("call {i}"));
+    }
+    // Squaring through the same slice twice, as a Mersenne loop does.
+    let mut x = operand(&mut rng, 679, 4);
+    for i in 0..5 {
+        let got = pollster::block_on(mul.mul_limbs_async(&gpu, &x, &x)).expect("square");
+        assert_eq!(got, expected(&x, &x), "square {i}");
+        x = got[..679].to_vec();
+    }
+}
+
+#[test]
 fn zero_operands_give_zero_products_of_the_right_width() {
     let Some((gpu, mul)) = open("zero") else {
         return;
