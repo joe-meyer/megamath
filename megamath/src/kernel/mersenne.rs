@@ -1,4 +1,4 @@
-//! WGSL for the Mersenne squaring engine (`executor::gpu::mersenne`): an irrational-base
+//! WGSL for the Mersenne squaring engine ([`crate::executor::gpu::mersenne`]): an irrational-base
 //! discrete weighted transform over GF(M31^2) and GF(M61^2). [`crate::arith::mersenne`] is the CPU twin
 //! of every stage and [`crate::arith::gfq`] of the field helpers. Native only: GF(M61) values, the
 //! CRT and the carries are 64-bit (`SHADER_INT64`).
