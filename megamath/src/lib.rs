@@ -11,7 +11,8 @@
 //!   [`arith::hugeint::limbs`] is plain multi-limb arithmetic on the host, the reference for the generated
 //!   kernel functions; [`arith::hugeint`] is integers of any size ([`arith::hugeint::HugeInt`]) and
 //!   the multiply that scales to a hundred million digits (schoolbook, Karatsuba, a three-prime
-//!   number-theoretic transform).
+//!   number-theoretic transform). [`arith::mersenne`] (with the field arithmetic [`arith::gfq`]) is
+//!   the CPU twin of the Mersenne squaring engine: squaring modulo `2^p - 1` by a weighted transform.
 //! - [`ntheory`]: number-theoretic functions built on `arith`: modular exponentiation, as a Fermat
 //!   test with an optional Gerbicz-Li error check.
 //! - [`primality`]: the primality problem: the outcome [`primality::Verdict`], the
@@ -24,6 +25,9 @@
 //! - [`kernel`]: kernel configurations and the WGSL generators (native and browser targets).
 //!   [`kernel::limb_ops`] generates embeddable WGSL for multi-limb multiply/add/subtract, and
 //!   [`kernel::multiply`] the stage kernels of the huge multiply that [`executor::gpu::hugemul`] runs.
+//!   [`kernel::mersenne`] holds the stages of the Mersenne engine, [`executor::gpu::mersenne`]
+//!   ([`executor::gpu::mersenne::MersenneEngine`]) runs them with the number resident on the GPU (native
+//!   only, needs `SHADER_INT64`; measured only on an NVIDIA GPU).
 //! - [`tune`] and [`validate`]: choosing the fastest kernel shape for an adapter and checking it
 //!   against known answers.
 //! - [`policy`]: [`policy::Hybrid`], GPU first with CPU re-checks and fallback on device loss.

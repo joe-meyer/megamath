@@ -44,6 +44,9 @@ reduction folded on the host), forced on whatever the size.
 
 | Number | Digits | Path | Wall time | ms per squaring |
 |---|---|---|---|---|
+| M110503 | 33,265 | GMP fold loop | 14.8 s | 0.134 |
+| M110503 | 33,265 | GMP `mpz_powm` | 44.2 s | 0.400 |
+| M110503 | 33,265 | CPU ladder (`--cpu`) | 45.4 s | 0.411 |
 | M216091 | 65,050 | Mersenne engine (GPU) | 30.3 s | 0.140 |
 | M216091 | 65,050 | GPU multiply (old path) | 161.5 s | 0.748 |
 | M216091 | 65,050 | CPU ladder (`--cpu`) | 239.8 s | 1.110 |
@@ -53,12 +56,9 @@ reduction folded on the host), forced on whatever the size.
 | M756839 | 227,832 | GPU multiply (old path) | 678.3 s | 0.896 |
 | M756839 | 227,832 | GMP fold loop | 854.7 s | 1.129 |
 | M756839 | 227,832 | GMP `mpz_powm` | 3170.5 s | 4.189 |
-| M110503 | 33,265 | GMP fold loop | 14.8 s | 0.134 |
-| M110503 | 33,265 | GMP `mpz_powm` | 44.2 s | 0.400 |
-| M110503 | 33,265 | CPU ladder (`--cpu`) | 45.4 s | 0.411 |
 
-Rows not listed were not run (the engine and the GPU multiply were not run on M110503, the CPU ladder not on
-M756839, and none of the three CPU paths on M756839 except GMP).
+Rows not listed were not run: on M110503 only the three CPU paths ran (neither the engine nor the GPU multiply), and on
+M756839 the CPU ladder did not run (the two GMP programs, the engine and the GPU multiply did).
 
 The GMP and CPU-ladder rows are runs made earlier on 2026-12-06 on the same laptop, not re-run for this table: GMP 6.3.0
 (the distribution's `libgmp.so.10`), `tools/cpu-baseline/gmp_mersenne.c` (`fold`: the same fold-by-`2^p = 1` algorithm as the
