@@ -15,14 +15,32 @@ use std::time::Instant;
 const GROUPS: u32 = 4096;
 const WG: u32 = 256;
 
-/// `(name, extra helpers, init, step, fold)`: `x` and `y` are per-invocation `u32` seeds.
-fn schemes() -> Vec<(
-    &'static str,
-    String,
-    &'static str,
-    &'static str,
-    &'static str,
-)> {
+/// One multiply scheme to time: `x` and `y` are per-invocation `u32` seeds.
+struct Scheme {
+    name: &'static str,
+    helpers: String,
+    init: &'static str,
+    step: &'static str,
+    fold: &'static str,
+}
+
+fn scheme(
+    name: &'static str,
+    helpers: String,
+    init: &'static str,
+    step: &'static str,
+    fold: &'static str,
+) -> Scheme {
+    Scheme {
+        name,
+        helpers,
+        init,
+        step,
+        fold,
+    }
+}
+
+fn schemes() -> Vec<Scheme> {
     let mont = format!(
         "const MP: u32 = {p}u;
 const MNINV: u32 = {ninv}u;
@@ -37,35 +55,35 @@ fn mmul(a: u32, b: u32) -> u32 {{
         ninv = PRIMES[0].ninv
     );
     vec![
-        (
+        scheme(
             "Montgomery 31-bit (today's multiply)",
             mont,
             "var a = x % MP; let b = (y % MP) | 1u;",
             "a = mmul(a, b);",
             "a",
         ),
-        (
+        scheme(
             "GF(M31)",
             String::new(),
             "var a = x & M31; let b = (y & M31) | 1u;",
             "a = mul31(a, b);",
             "a",
         ),
-        (
+        scheme(
             "GF(M61)",
             String::new(),
             "var a = ((u64(x) << 29u) ^ u64(y)) & m61(); let b = (((u64(y) << 30u) ^ u64(x)) & m61()) | u64(1u);",
             "a = mul61(a, b);",
             "u32(a) ^ u32(a >> 32u)",
         ),
-        (
+        scheme(
             "GF(M31^2) complex multiply",
             String::new(),
             "var a = C31(x & M31, y & M31); let b = C31((y & M31) | 1u, x & M31);",
             "a = cmul31(a, b);",
             "a.re ^ a.im",
         ),
-        (
+        scheme(
             "GF(M61^2) complex multiply",
             String::new(),
             "var a = C61(u64(x) & m61(), u64(y)); let b = C61(u64(y) | u64(1u), u64(x));",
@@ -100,7 +118,14 @@ fn main() {
     println!("adapter: {}", gpu.describe());
     let invocations = (GROUPS * WG) as f64;
     let (k1, k2) = (64u32, 1088u32);
-    for (name, helpers, init, step, fold) in schemes() {
+    for Scheme {
+        name,
+        helpers,
+        init,
+        step,
+        fold,
+    } in schemes()
+    {
         let program = pollster::block_on(Program::compile_async(
             &gpu,
             name,

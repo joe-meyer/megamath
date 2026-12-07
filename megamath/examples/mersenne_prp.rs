@@ -105,22 +105,29 @@ fn main() {
     let p: usize = args
         .iter()
         .find_map(|a| a.parse().ok())
-        .expect("usage: mersenne_prp <odd exponent p >= 5> [--cpu]");
+        .expect("usage: mersenne_prp <odd exponent p >= 5> [--cpu | --gpu | --engine]");
     assert!(p >= 5 && p % 2 == 1, "p must be odd and at least 5");
     if args.iter().any(|a| a == "--engine") {
-        let gpu = gpu_env::open().expect("no adapter");
+        let fail = |msg: String| -> ! {
+            eprintln!("error: {msg}");
+            std::process::exit(1)
+        };
+        let Ok(p32) = u32::try_from(p) else {
+            fail(format!("p = {p} does not fit a u32"))
+        };
+        let gpu = gpu_env::open().unwrap_or_else(|e| fail(format!("no adapter: {e}")));
         println!("p = {p}: Mersenne engine on {}", gpu.describe());
         let start = Instant::now();
         let v = pollster::block_on(megamath::executor::gpu::mersenne::prp3_async(
             &gpu,
-            p as u32,
+            p32,
             |done, total| {
                 if done % 100_000 == 0 || done == total {
                     println!("  {done} / {total}, {:.1} s", start.elapsed().as_secs_f64());
                 }
             },
         ))
-        .expect("engine");
+        .unwrap_or_else(|e| fail(format!("the Mersenne engine failed: {e}")));
         let secs = start.elapsed().as_secs_f64();
         let digits = v.to_u64_digits();
         println!(

@@ -95,7 +95,10 @@ fn s_of(j: u32) -> u32 { return u32((start(j) << prm.log2n) - u64(j) * u64(prm.p
 fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
 fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - prm.log2n % q) % q; }
 
-// c = r31 (mod M31), c = r61 (mod M61), |c| < M31 M61 / 4, as hi 2^61 + lo.
+// c = r31 (mod M31), c = r61 (mod M61), |c| < M31 M61 / 4, as hi 2^61 + lo. Inputs: r31 < M31 and
+// r61 < M61 < 2^62. Then (r61 & M31) + (r61 >> 31) <= 2 M31 (fits a u32), and
+// equals 2 M31 only for r61 = M31 (2^31 + 1) > M61, so the fold is below 2 M31 - 1 + 1 and one
+// conditional subtraction gives r61 mod M31 exactly, in 0..M31.
 fn crt(r31: u32, r61: u64) -> HL {
     let s = (u32(r61) & M31) + u32(r61 >> 31u);
     let r61_31 = select(s, s - M31, s >= M31);

@@ -31,7 +31,7 @@ fn split_is_exact_and_balanced() {
         let hi = (rng.next_u64() % (1 << bits)) as i64 - (1 << (bits - 1));
         let lo = (rng.next_u64() >> 2) as i64 - (1 << 61);
         let (d, carry) = split(hi, lo, bits);
-        assert!(i64::from(d) >= -(1 << (bits - 1)) && i64::from(d) < 1 << (bits - 1));
+        assert!((-(1i64 << (bits - 1))..1i64 << (bits - 1)).contains(&i64::from(d)));
         let want = hi as i128 * (1i128 << 61) + lo as i128;
         assert_eq!(i128::from(d) + i128::from(carry) * (1i128 << bits), want);
     }

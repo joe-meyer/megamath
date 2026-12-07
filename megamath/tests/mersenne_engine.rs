@@ -95,6 +95,14 @@ fn the_engine_refuses_what_it_cannot_do() {
     let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, 1279)).unwrap();
     let err = engine.set_words(&gpu, &[0; 3]).unwrap_err();
     assert!(err.contains("words"), "{err}");
+    // A word outside its balanced range is an argument error: refused, and the engine stays usable.
+    let t = Ibdwt::new(1279).unwrap();
+    let mut words = vec![0i32; t.n()];
+    words[0] = 1 << (t.bits(0) - 1);
+    let err = engine.set_words(&gpu, &words).unwrap_err();
+    assert!(err.contains("word 0"), "{err}");
+    words[0] = -(1 << (t.bits(0) - 1));
+    engine.set_words(&gpu, &words).unwrap();
     let Some(other) = open("second device") else {
         return;
     };
@@ -110,7 +118,64 @@ fn a_lost_device_errs_and_then_refuses() {
     let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, 4423)).unwrap();
     gpu.device.destroy();
     assert!(pollster::block_on(engine.square_async(&gpu, 10)).is_err());
-    assert!(pollster::block_on(engine.words_async(&gpu)).is_err());
+    let err = pollster::block_on(engine.words_async(&gpu)).unwrap_err();
+    assert!(err.contains("failed earlier"), "{err}");
+}
+
+/// The advertised range, at 2^18, 2^20 and 2^23 points: two squarings on the GPU against two of the CPU
+/// twin, word for word (and at 2^18 also against `num-bigint`).
+#[test]
+#[ignore = "manual: large lengths, minutes"]
+fn large_lengths_match_the_cpu_twin() {
+    let Some(gpu) = open("large lengths") else {
+        return;
+    };
+    let mut rng = XorShift64::new(23);
+    for (p, log2n) in [(6_000_001u32, 18u32), (20_000_001, 20), (259_999_999, 23)] {
+        let t = Ibdwt::new(p).unwrap();
+        assert_eq!(t.log2n(), log2n, "p {p}");
+        let start = std::time::Instant::now();
+        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        eprintln!(
+            "p {p}, 2^{log2n} points: engine built in {:.1?}",
+            start.elapsed()
+        );
+        let x = random_below(&mut rng, &t.modulus());
+        let words = t.to_words(&x);
+        engine.set_words(&gpu, &words).unwrap();
+        let start = std::time::Instant::now();
+        pollster::block_on(engine.square_async(&gpu, 2)).unwrap();
+        let got = pollster::block_on(engine.words_async(&gpu)).unwrap();
+        eprintln!(
+            "p {p}: 2 squarings and read back on the GPU in {:.1?}",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let mut cpu = words;
+        for _ in 0..2 {
+            t.square(&mut cpu, &t31, &t61).unwrap();
+        }
+        eprintln!(
+            "p {p}: 2 squarings on the CPU twin in {:.1?}",
+            start.elapsed()
+        );
+        assert!(got == cpu, "p {p}: GPU words differ from the CPU twin");
+        if log2n == 18 {
+            // num-bigint's division is quadratic, so reduce by folding: 2^p = 1.
+            let fold = |v: BigUint| {
+                let mask = t.modulus();
+                let mut v = v;
+                while v.bits() > u64::from(p) {
+                    v = (&v & &mask) + (&v >> p);
+                }
+                if v == mask { BigUint::from(0u32) } else { v }
+            };
+            let sq = fold(&x * &x);
+            assert_eq!(t.value(&got), fold(&sq * &sq), "p {p}");
+        }
+        eprintln!("p {p}: 2^{log2n} points match");
+    }
 }
 
 #[test]

@@ -22,9 +22,11 @@ pub const MAX_LOG2N: u32 = 23;
 /// carry pass (at 1 and 2 bits it does not; at 8 it settles in about 4 words).
 pub const MIN_BITS: u32 = 8;
 
-/// The most bits a word may have at length `2^log2n`: the convolution of balanced words,
-/// `n 2^(2 bits - 2)` at most, stays below 2^89, far under `M31 M61 / 2`; and at most 31, so words
-/// are `i32`s and [`split`] is exact.
+/// The most bits a word may have at length `2^log2n`. The weights add up to a factor of 2, so a
+/// convolution coefficient is at most about `n 2^(2 bits - 1)`; the first term of the formula keeps that
+/// below 2^89, under `M31 M61 / 4` (about 2^90), the range the CRT resolves. The second term, 31 bits,
+/// keeps words `i32`s so that [`split`] is exact, and is the binding limit for every `log2n <= 23`:
+/// there the bound is at most `2^23 2^61 = 2^84`, far under 2^90.
 pub fn max_bits(log2n: u32) -> u32 {
     ((90 - log2n) / 2).min(31)
 }
@@ -116,7 +118,7 @@ impl Ibdwt {
 
     /// `e = n^-1 mod q`: in GF(M_q), `(2^e)^n = 2`.
     pub fn e(&self, f: Mersenne) -> u32 {
-        let q = u64::from(f.q);
+        let q = u64::from(f.q());
         let two_n = (0..self.log2n).fold(1u64, |a, _| a * 2 % q);
         let mut r = 1u64;
         for _ in 0..q - 2 {
@@ -127,12 +129,12 @@ impl Ibdwt {
 
     /// The weight of word `j` in `f`, as a left rotation: `(s_j e) mod q`.
     pub fn weight_shift(&self, f: Mersenne, j: usize) -> u32 {
-        self.s(j) % f.q * self.e(f) % f.q
+        self.s(j) % f.q() * self.e(f) % f.q()
     }
 
     /// The inverse weight of word `j` times `1/n`, as a left rotation.
     pub fn unweight_shift(&self, f: Mersenne, j: usize) -> u32 {
-        (2 * f.q - self.weight_shift(f, j) - self.log2n % f.q) % f.q
+        (2 * f.q() - self.weight_shift(f, j) - self.log2n % f.q()) % f.q()
     }
 
     /// The twiddle tables of `f` for this length.
@@ -164,13 +166,10 @@ impl Ibdwt {
                 .get((k / 32) as usize)
                 .map_or(0, |&w| i64::from((w >> (k % 32)) & 1))
         };
-        let raw: Vec<(i64, i64)> = (0..self.n())
+        let raw: Vec<i64> = (0..self.n())
             .map(|j| {
                 let s = self.start(j);
-                (
-                    0,
-                    (0..u64::from(self.bits(j))).fold(0, |a, b| a | (bit(s + b) << b)),
-                )
+                (0..u64::from(self.bits(j))).fold(0, |a, b| a | (bit(s + b) << b))
             })
             .collect();
         // An exact sequential balanced conversion: one running carry, then the final carry wraps into
@@ -180,7 +179,7 @@ impl Ibdwt {
         let n = self.n();
         let mut words = vec![0; n];
         let mut carry = 0i64;
-        for (j, &(_, raw)) in raw.iter().enumerate() {
+        for (j, &raw) in raw.iter().enumerate() {
             let (d, k) = split(0, raw + carry, self.bits(j));
             words[j] = d;
             carry = k;
@@ -225,6 +224,13 @@ impl Ibdwt {
     /// as `2^p = 1`). `Err` if a carry is still nonzero at the end of a chunk in pass 2.
     pub fn carry(&self, values: &[(i64, i64)], words: &mut [i32]) -> Result<(), String> {
         let n = self.n();
+        if values.len() != n || words.len() != n {
+            return Err(format!(
+                "carry: {} values and {} words, but the transform has {n} points",
+                values.len(),
+                words.len()
+            ));
+        }
         let chunks = n.div_ceil(CARRY_CHUNK);
         let mut out = vec![0i64; chunks];
         for (c, slot) in out.iter_mut().enumerate() {
@@ -239,12 +245,13 @@ impl Ibdwt {
         }
         for c in 0..chunks {
             let mut carry = out[(c + chunks - 1) % chunks];
-            for j in c * CARRY_CHUNK..((c + 1) * CARRY_CHUNK).min(n) {
+            let range = c * CARRY_CHUNK..((c + 1) * CARRY_CHUNK).min(n);
+            for (word, j) in words[range.clone()].iter_mut().zip(range) {
                 if carry == 0 {
                     break;
                 }
-                let (d, k) = split(0, i64::from(words[j]) + carry, self.bits(j));
-                words[j] = d;
+                let (d, k) = split(0, i64::from(*word) + carry, self.bits(j));
+                *word = d;
                 carry = k;
             }
             if carry != 0 {
@@ -260,6 +267,20 @@ impl Ibdwt {
     /// One squaring modulo `2^p - 1`, in place, through the same stages as the GPU: weight and load,
     /// forward transform, square, inverse transform, unweight, CRT, the two carry passes.
     pub fn square(&self, words: &mut [i32], t31: &Twiddles, t61: &Twiddles) -> Result<(), String> {
+        let half = self.n() / 2;
+        if words.len() != self.n() {
+            return Err(format!(
+                "square: {} words, but the transform has {} points",
+                words.len(),
+                self.n()
+            ));
+        }
+        if [t31, t61]
+            .iter()
+            .any(|t| t.forward.len() != half || t.inverse.len() != half)
+        {
+            return Err(format!("square: twiddle tables must have {half} entries"));
+        }
         let mut residues = [Vec::new(), Vec::new()];
         for (slot, (f, t)) in residues.iter_mut().zip([(M31, t31), (M61, t61)]) {
             let mut a: Vec<Complex> = words

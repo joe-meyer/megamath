@@ -10,8 +10,7 @@
 /// A Mersenne prime field GF(2^q - 1). Elements are `u64` values in `0..M`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mersenne {
-    /// The exponent: 31 or 61.
-    pub q: u32,
+    q: u32,
 }
 
 /// GF(2^31 - 1).
@@ -23,6 +22,11 @@ pub const M61: Mersenne = Mersenne { q: 61 };
 pub type Complex = (u64, u64);
 
 impl Mersenne {
+    /// The exponent `q` of the modulus `2^q - 1`: 31 or 61.
+    pub const fn q(self) -> u32 {
+        self.q
+    }
+
     /// The modulus `2^q - 1`.
     pub const fn m(self) -> u64 {
         (1u64 << self.q) - 1
@@ -31,8 +35,8 @@ impl Mersenne {
     /// `a mod M` for any `a`.
     pub fn reduce(self, a: u64) -> u64 {
         let m = self.m();
-        let t = (a & m) + (a >> self.q);
-        let t = (t & m) + (t >> self.q);
+        let t = (a & m) + (a >> self.q());
+        let t = (t & m) + (t >> self.q());
         if t >= m { t - m } else { t }
     }
 
@@ -131,7 +135,7 @@ impl Mersenne {
     /// `q + 1 - log2n` times.
     pub fn root_of_unity(self, log2n: u32) -> Complex {
         assert!(
-            (1..=self.q + 1).contains(&log2n),
+            (1..=self.q() + 1).contains(&log2n),
             "no root of order 2^{log2n} in GF(M{}^2)",
             self.q
         );
@@ -140,7 +144,7 @@ impl Mersenne {
             .find(|&g| self.cpow(g, 1u128 << self.q) != (1, 0))
             .expect("half of all elements give a generator");
         let mut w = generator;
-        for _ in log2n..self.q + 1 {
+        for _ in log2n..self.q() + 1 {
             w = self.csq(w);
         }
         w
@@ -190,14 +194,19 @@ mod tests {
     #[test]
     fn roots_of_unity_have_exactly_their_order() {
         for f in fields() {
-            for log2n in [1, 2, 3, 10, 23, f.q + 1] {
+            for log2n in [1, 2, 3, 10, 23, f.q() + 1] {
                 let w = f.root_of_unity(log2n);
-                assert_eq!(f.cpow(w, 1u128 << log2n), (1, 0), "q {} log2n {log2n}", f.q);
+                assert_eq!(
+                    f.cpow(w, 1u128 << log2n),
+                    (1, 0),
+                    "q {} log2n {log2n}",
+                    f.q()
+                );
                 assert_eq!(
                     f.cpow(w, 1u128 << (log2n - 1)),
                     (f.m() - 1, 0),
                     "q {} log2n {log2n}",
-                    f.q
+                    f.q()
                 );
             }
         }

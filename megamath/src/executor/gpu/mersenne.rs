@@ -6,7 +6,9 @@
 //! Many squarings go into one submission; the host reads the words back only when asked.
 //!
 //! Limits: `p` from 64 to about 2.6e8 (a transform of at most 2^23 points, so one GF(M61^2) vector fits
-//! one 128 MiB storage binding). Device memory is about `56 n` bytes plus `4 n` for the words.
+//! one 128 MiB storage binding; checked up to 2^23 points, see `tests/mersenne_engine.rs`). Device memory
+//! is about 56.5 `n` bytes in all (words 4, the two field vectors 8 and 16, the four twiddle tables 4 + 4
+//! + 8 + 8 = 24, staging 4, the carries 0.5, per point).
 //! Needs `SHADER_INT64`.
 
 use super::compute::Program;
@@ -327,6 +329,16 @@ impl MersenneEngine {
                 words.len()
             ));
         }
+        for (j, &w) in words.iter().enumerate() {
+            let half = 1i64 << (self.t.bits(j) - 1);
+            if !(-half..half).contains(&i64::from(w)) {
+                return Err(format!(
+                    "word {j} is {w}, outside the balanced range {}..{half} of its {} bits",
+                    -half,
+                    self.t.bits(j)
+                ));
+            }
+        }
         gpu.queue
             .write_buffer(&self.b.words, 0, bytemuck::cast_slice(words));
         gpu.queue
@@ -409,7 +421,9 @@ impl MersenneEngine {
 }
 
 /// `3^(2^p) mod 2^p - 1` on the GPU: 9 when `2^p - 1` is a probable prime. Reads the words back every
-/// [`CHECKPOINT`] squarings (checking the carry flag) and calls `progress(done, p)` there.
+/// [`CHECKPOINT`] squarings (checking the carry flag) and calls `progress(done, p)` there. There is no
+/// Gerbicz-Li check yet (planned): the carry flag is the only error detection, so a wrong result that
+/// keeps every carry in range goes unnoticed.
 pub async fn prp3_async(
     gpu: &Gpu,
     p: u32,
