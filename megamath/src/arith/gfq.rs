@@ -2,7 +2,7 @@
 //! twin of the field code in [`crate::kernel::mersenne`].
 //!
 //! Reduction modulo a Mersenne prime is a mask, a shift and an add, because `2^q = 1 (mod M)`.
-//! `M = 3 (mod 4)`, so `x^2 + 1` is irreducible and GF(M^2) = GF(M)[i] is "complex" arithmetic. Its
+//! `M = 3 (mod 4)`, so `x^2 + 1` is irreducible and GF(M^2) = GF(M)\[i\] is "complex" arithmetic. Its
 //! multiplicative group has order `(M - 1) 2^q`, whose largest power of two is `2^(q + 1)`: roots of
 //! unity of every power-of-two order up to `2^(q + 1)` exist. Multiplying by a power of two is a
 //! rotation of the `q` bits, because 2 has order `q`.

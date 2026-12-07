@@ -1,6 +1,6 @@
 //! Squaring modulo a Mersenne number `2^p - 1` with an irrational-base discrete weighted transform
 //! (Crandall and Fagin, 1994) over GF(M31^2) and GF(M61^2), combined by the Chinese remainder theorem.
-//! This is the CPU twin of the GPU Mersenne engine's kernels, stage for stage, and the
+//! This is the CPU twin of the WGSL kernels of [`crate::kernel::mersenne`], stage for stage, and the
 //! Rust form of `tools/ibdwt-model/ibdwt_model.py`.
 //!
 //! `x mod 2^p - 1` is `n = 2^log2n` balanced words: word `j` starts at bit `ceil(j p / n)` and holds

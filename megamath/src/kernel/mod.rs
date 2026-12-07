@@ -9,6 +9,7 @@ mod limb32sq;
 // `multiply`: the any-size multiply's stage kernels (the three-prime transform, the carry resolve).
 // Each documents itself in its own file header.
 pub mod limb_ops;
+pub mod mersenne;
 pub mod multiply;
 mod unrolled;
 mod unrolledsq;
