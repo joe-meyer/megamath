@@ -1,0 +1,108 @@
+//! The CPU twin of the Mersenne engine against `num-bigint`.
+
+use megamath::arith::gfq::{M31, M61};
+use megamath::arith::mersenne::{self, Ibdwt, crt, split};
+use megamath_support::XorShift64;
+use num_bigint::BigUint;
+
+fn random_below(rng: &mut XorShift64, n: &BigUint) -> BigUint {
+    let limbs = (n.bits() as usize).div_ceil(32);
+    BigUint::new((0..limbs).map(|_| rng.next_u64() as u32).collect()) % n
+}
+
+#[test]
+fn crt_recovers_every_signed_value_in_range() {
+    let mut rng = XorShift64::new(51);
+    let (m31, m61) = (M31.m() as i128, M61.m() as i128);
+    for _ in 0..100_000 {
+        let c = (rng.next_u64() as i128) << 25 ^ (rng.next_u64() as i128);
+        let c = c % (1i128 << 89) * if rng.next_u64() & 1 == 0 { 1 } else { -1 };
+        let (hi, lo) = crt(c.rem_euclid(m31) as u64, c.rem_euclid(m61) as u64);
+        assert_eq!(hi as i128 * (1i128 << 61) + lo as i128, c);
+    }
+}
+
+#[test]
+fn split_is_exact_and_balanced() {
+    let mut rng = XorShift64::new(52);
+    for _ in 0..100_000 {
+        let bits = 8 + (rng.next_u64() % 24) as u32;
+        // `hi` ranges over +-2^(bits-1), so the true carry always fits an i64.
+        let hi = (rng.next_u64() % (1 << bits)) as i64 - (1 << (bits - 1));
+        let lo = (rng.next_u64() >> 2) as i64 - (1 << 61);
+        let (d, carry) = split(hi, lo, bits);
+        assert!(i64::from(d) >= -(1 << (bits - 1)) && i64::from(d) < 1 << (bits - 1));
+        let want = hi as i128 * (1i128 << 61) + lo as i128;
+        assert_eq!(i128::from(d) + i128::from(carry) * (1i128 << bits), want);
+    }
+}
+
+#[test]
+fn words_round_trip() {
+    let mut rng = XorShift64::new(53);
+    for p in [89u32, 127, 521, 1279, 4423, 86243] {
+        let t = Ibdwt::new(p).unwrap();
+        let n = t.modulus();
+        for _ in 0..5 {
+            let x = random_below(&mut rng, &n);
+            assert_eq!(t.value(&t.to_words(&x)), x, "p {p}");
+        }
+    }
+}
+
+#[test]
+fn squarings_match_num_bigint_at_every_allowed_length() {
+    let mut rng = XorShift64::new(54);
+    let mut lengths = 0;
+    for p in [89u32, 127, 521, 1279, 4423] {
+        let n = (BigUint::from(1u32) << p) - 1u32;
+        for log2n in mersenne::MIN_LOG2N..=12 {
+            let Ok(t) = Ibdwt::with_log2n(p, log2n) else {
+                continue;
+            };
+            lengths += 1;
+            let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+            let mut x = random_below(&mut rng, &n);
+            let mut words = t.to_words(&x);
+            for k in 0..4 {
+                t.square(&mut words, &t31, &t61).unwrap();
+                x = &x * &x % &n;
+                assert_eq!(t.value(&words), x, "p {p} log2n {log2n} square {k}");
+            }
+        }
+    }
+    assert!(lengths >= 9, "only {lengths} lengths were checked");
+}
+
+#[test]
+fn prp3_gives_the_known_answers() {
+    for p in [89u32, 107, 127, 521, 607, 1279, 2203, 2281] {
+        assert_eq!(
+            mersenne::prp3(p).unwrap(),
+            BigUint::from(9u32),
+            "M{p} is prime"
+        );
+    }
+    for p in [101u32, 103, 1009, 2003] {
+        let n = (BigUint::from(1u32) << p) - 1u32;
+        let want = BigUint::from(3u32).modpow(&(BigUint::from(1u32) << p), &n);
+        let got = mersenne::prp3(p).unwrap();
+        assert_eq!(got, want, "M{p}");
+        assert_ne!(got, BigUint::from(9u32), "M{p} is composite");
+    }
+}
+
+#[test]
+fn lengths_follow_the_rules() {
+    assert!(Ibdwt::new(63).is_err(), "below 64 bits");
+    let t = Ibdwt::new(756_839).unwrap();
+    assert_eq!(t.log2n(), 15, "23.1 bits a word");
+    assert!(Ibdwt::new(300_000_000).is_err(), "over a 2^23 transform");
+    assert!(
+        Ibdwt::with_log2n(521, 7).is_err(),
+        "4 bits a word is under MIN_BITS"
+    );
+    for log2n in 2..=23 {
+        assert!(mersenne::max_bits(log2n) <= 31 && 2 * mersenne::max_bits(log2n) + log2n <= 90);
+    }
+}

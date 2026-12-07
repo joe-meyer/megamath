@@ -5,4 +5,5 @@
 
 pub mod gfq;
 pub mod hugeint;
+pub mod mersenne;
 pub mod montgomery;
