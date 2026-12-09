@@ -35,4 +35,4 @@ megamath = { path = ".", features = ["fault-injection"] }
 # Test ground truth (exact references and random generators); never used at run time.
 megamath-support = { path = "../tests/support" }
 ash = "0.38"
-naga = { version = "30.0.2", features = ["wgsl-in", "spv-out"] }
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
