@@ -1,5 +1,8 @@
 # Where a Mersenne-engine squaring spends its time (2026-12-12)
 
+This note measures the engine before each stage ran both fields in one dispatch; for that change and
+its measurements see `2026-12-12-mersenne-fields-one-dispatch.md`.
+
 The Mersenne engine (`executor::gpu::mersenne`) runs one squaring as `4 log2 n + 5` dispatches. On
 paper the butterflies are about 93% of the field multiplies, but the measured time per squaring is far
 above what those multiplies cost at the field probe's peak rates. This note splits the time with a new
