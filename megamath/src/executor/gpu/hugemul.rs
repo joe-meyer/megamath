@@ -105,7 +105,13 @@ impl HugeMul {
         }
         let mut stages = Vec::new();
         for stage in Stage::ALL {
-            let program = Program::compile_async(gpu, stage.name(), stage.source()).await?;
+            let program = Program::compile_with_async(
+                gpu,
+                stage.name(),
+                stage.source(),
+                !stage.writes_workgroup_memory_first(),
+            )
+            .await?;
             stages.push((stage, program));
         }
         Ok(HugeMul {

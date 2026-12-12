@@ -20,6 +20,9 @@ dispatches and one wait, in three steps, the same three that cut the Mersenne en
    transforms per dispatch; the inverse passes run in reverse on the three primes. 6 dispatches up to `n = 2^11`,
    8 up to `2^18`, 10 up to `2^25`.
 
+A fourth step drops WGSL's workgroup-memory zero-fill from the tile stages (see the end); on the RX 6700 XT that
+fill had cost a third of the GPU work at large sizes.
+
 Device memory grows from about `7 n` to about `8 n` words (each operand keeps its own residues per prime, the
 full twiddle tables are gone): about 1.07 GB at the largest transform, `n = 2^25`.
 
@@ -118,11 +121,9 @@ The odd sizes (2^9, 2^11, 2^13, 2^15) were measured on both GPUs and sit between
   submissions and about 45 us between `chain` and `wall` (upload, the wait and readback).
 - **The RX 6700 XT has a larger fixed cost**: about 430 us of `idle` even at 6 dispatches (three submissions and a
   wait), and about 390 us more between `chain` and `wall`, so a 512-point product takes 779 us (was 2,242).
-- **On the RX 6700 XT, `idle` grows with size after the change** (0.43 ms to 16.4 ms, against 1.7 ms to 8.4 ms
-  before), although step 3's grids are far smaller. The likely cause is that wgpu zero-fills workgroup memory
-  by default: every tile workgroup clears its 16 KiB before it reaches the branch that returns. The RTX 4070
-  shows no such cost. Not measured further; turning the zero-fill off for these stages (every tile element is
-  written before it is read) is a candidate next step.
+- **On the RX 6700 XT, `idle` grows with size after step 3** (0.43 ms to 16.4 ms, against 1.7 ms to 8.4 ms
+  before), although step 3's grids are far smaller. The cause was wgpu's default zero-fill of workgroup memory:
+  every tile workgroup cleared its 16 KiB before reaching the branch that returns. See step 4 below.
 - **Step 1 alone is slower on large products on the RTX 4070** (from 2^20 limbs each: 14.1 ms against 7.9 ms
   at 2^20), but not on the RX 6700 XT (15.5 ms against 26.2 ms). The likely cause is cache: a stage of one
   prime touches one `n`-word buffer (8 MiB at `n = 2^21`), which fits the RTX 4070 Laptop's 32 MB L2 between
@@ -132,6 +133,40 @@ The odd sizes (2^9, 2^11, 2^13, 2^15) were measured on both GPUs and sit between
 - **At the largest size the host side dominates on the RTX 4070**: at 2^22 limbs each the GPU work is 11.6 ms
   against 59.7 ms before, but the wall time is 41 ms against 98 ms, most of it uploading 32 MiB of operands and
   reading back 32 MiB of product through a staging buffer.
+
+## Step 4: no workgroup-memory zero-fill in the tile stages
+
+WGSL zero-fills workgroup memory before a shader runs, and wgpu does it unless a pipeline asks otherwise. The
+head passes and the tail store every tile word before they read it, so step 4 compiles those three pipelines
+without the fill (`Program::compile_with_async`, `Stage::writes_workgroup_memory_first`).
+
+Correctness, on both GPUs: `cargo test --release -p megamath --test hugemul` (10 passed, 3 ignored) and the two
+largest products (`--ignored --skip a_product_beyond_one_cpu_transform`, 2 passed).
+
+Speed: `hugemul_probe split`, three rounds, step 3 and step 4 alternating. Medians of the three rounds' medians,
+microseconds.
+
+| limbs each | RX 6700 XT wall, step 3 / 4 | chain, 3 / 4 | idle, 3 / 4 | RTX 4070 wall, step 3 / 4 | chain, 3 / 4 | idle, 3 / 4 |
+|---|---|---|---|---|---|---|
+| 2^8 | 770 / 700 | 388 / 375 | 402 / 372 | 112 / 111 | 67 / 67 | 48 / 50 |
+| 2^12 | 862 / 888 | 427 / 424 | 427 / 392 | 161 / 160 | 105 / 105 | 47 / 47 |
+| 2^16 | 1,044 / 1,070 | 695 / 538 | 394 / 222 | 396 / 400 | 213 / 212 | 53 / 72 |
+| 2^17 | 1,639 / 1,692 | 1,028 / 768 | 575 / 202 | 628 / 616 | 329 / 319 | 69 / 68 |
+| 2^18 | 5,652 / 4,894 | 2,150 / 1,276 | 1,324 / 206 | 1,136 / 1,111 | 605 / 597 | 77 / 69 |
+| 2^19 | 10,207 / 7,736 | 3,922 / 2,309 | 2,298 / 221 | 2,291 / 2,377 | 1,164 / 1,159 | 95 / 86 |
+| 2^20 | 14,481 / 15,392 | 7,684 / 4,562 | 4,328 / 270 | 4,935 / 5,011 | 2,698 / 2,704 | 120 / 127 |
+| 2^21 | 28,081 / 29,610 | 15,238 / 9,492 | 8,319 / 346 | 10,120 / 10,411 | 5,773 / 5,939 | 199 / 180 |
+| 2^22 | 56,988 / 45,737 | 30,466 / 19,679 | 16,241 / 457 | 44,094 / 41,337 | 11,455 / 11,521 | 293 / 240 |
+
+- **On the RX 6700 XT the fill was most of the empty launches' cost and a third of the GPU work at large sizes**:
+  `idle` at 2^22 limbs falls from 16.2 ms to 0.46 ms, and `chain` is 1.4x to 1.7x faster from 2^16 limbs up
+  (30.5 to 19.7 ms at 2^22).
+- **Its wall time follows only partly.** It improves at 2^22 (57.0 to 45.7 ms, all three rounds of each side
+  within 1%) and at the smallest sizes (770 to 700 us), but at 2^20 and 2^21 it is about 5% worse in the median
+  although `chain` fell by 3 to 6 ms: there the upload, waits and readback on this Windows machine vary by more
+  than that (14.2 to 16.5 ms between rounds at 2^20). At 2^18 and 2^19 the rounds differ by up to 55%.
+- **On the RTX 4070 nothing changes** beyond the noise (wall within 4% both ways, `chain` within 3%): the fill was
+  already cheap there.
 
 ## Commands
 
