@@ -113,8 +113,9 @@ pub enum Stage {
     /// The transform's tail in workgroup memory: per prime and block of `2^log2h` points (`log2h =
     /// min(TAIL_LOG2B, log2n)`), the decimation-in-frequency stages of half-size below `2^log2h` on
     /// both operands, the pointwise product, and the decimation-in-time stages of half-size below
-    /// `2^log2h`, the result in `a_q`. One workgroup per block and prime, `count = n / 2^log2h`
-    /// blocks a prime (workgroup `g` is prime `g / count`). Bindings as [`Stage::Dif`].
+    /// `2^log2h`, the result in `a_q` (bindings `a0..a2`). One workgroup per block and prime,
+    /// `count = n / 2^log2h` blocks a prime (workgroup `g` is prime `g / count`). Bindings as
+    /// [`Stage::Dif`].
     Tail,
     /// One pass of the inverse transforms of `a`: the decimation-in-time stages of half-size `2^lo`
     /// up to `2^(lo + m - 1)`, three transforms (`count` as [`Stage::Dif`]). Bindings: 1..=3
@@ -776,13 +777,22 @@ mod tests {
         assert_eq!(head_passes(25), vec![(18, 7), (11, 7)]);
         for log2n in 1..=26 {
             let passes = head_passes(log2n);
+            let b = TAIL_LOG2B.min(log2n);
+            assert_eq!(passes.len() as u32, (log2n - b).div_ceil(HEAD_MAX_STAGES));
             let mut top = log2n;
             for &(lo, m) in &passes {
-                assert!((1..=HEAD_MAX_STAGES).contains(&m));
-                assert_eq!(lo + m, top, "log2n {log2n}");
+                assert!((1..=HEAD_MAX_STAGES).contains(&m), "2^{log2n}: m = {m}");
+                assert_eq!(lo + m, top, "2^{log2n}: passes not contiguous");
+                // A row is at least 32 words (a whole 128-byte line) and fits below the pass's
+                // lowest stage bit, so the tile's element-to-point map is one to one.
+                let lw = TILE_WORDS.ilog2() - m;
+                assert!(
+                    lw >= 5 && lo >= lw,
+                    "2^{log2n}: rows of 2^{lw} at stride 2^{lo}"
+                );
                 top = lo;
             }
-            assert_eq!(top, TAIL_LOG2B.min(log2n));
+            assert_eq!(top, b, "2^{log2n}: passes stop at {top}, not {b}");
         }
     }
 

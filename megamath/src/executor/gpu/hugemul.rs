@@ -376,7 +376,9 @@ impl HugeMul {
         // The steps of every submission, in order: the forward transforms down to the tail, the tail
         // (the last forward stages, the pointwise product and the first inverse ones) with the rest
         // of the inverse transforms, and the reconstruction. Splitting keeps every submission short
-        // (no watchdog trips on a slow device) and names the failing part in an error.
+        // (no watchdog trips on a slow device) and names the part in an error raised when it is
+        // submitted. A fault while the GPU runs a part (a lost device) shows up later, at a later
+        // part's health check (under that part's name) or at the wait before the readback.
         let [a0, a1, a2] = &buffers.a;
         let [b0, b1, b2] = &buffers.b;
         let tw = &buffers.twiddles;
