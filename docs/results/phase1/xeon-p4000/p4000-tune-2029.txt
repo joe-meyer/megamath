@@ -1,4 +1,4 @@
-# cmd: target/release/bigmont tune --bits 2029 --adapter P4000 --vk-backend Vulkan | host: bigmont-test | adapter: P4000 | date: 2026-11-24T22:44:46+00:00 | commit 60b671a
+# cmd: target/release/bigmont tune --bits 2029 --adapter P4000 --vk-backend Vulkan | host: Xeon E5-2690 v2 container | adapter: P4000 | date: 2026-11-24T22:44:46+00:00 | commit 60b671a
 adapter: Quadro P4000 [Vulkan, DiscreteGpu] subgroup 32..32
 2029 bits: 12 candidate configurations
  tpi    wg      squarings/s  status

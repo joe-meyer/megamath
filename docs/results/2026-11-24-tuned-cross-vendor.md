@@ -14,7 +14,7 @@ Code: commit `d2b1bab` (cheaper Montgomery factor with the inverse masked at loa
 | llvmpipe on Ryzen 7 7840HS (CPU) | TPI 8, wg 64 (TPI 4: 2.95 M) | 5,316,763 | 2,620 | 5.16 M | +3.0% |
 | **Chrome 156 WebGPU, RX 6700 XT** | **rolled** TPI 8 (unrolled TPI 8: 68.3 M; unrolled TPI 4: 60.6 M) | 74,400,000 (earlier run) | 36,685 | 70.8 M unrolled TPI 8 | n/a |
 
-Raw files: `other-adapters/tuning/` (desktop, laptop, host2). Browser kernels were re-checked after this change: unrolled TPI 4, 8, 16 and 32 all pass the three correctness checks in Chrome (including the 175 KB TPI 4 kernel); the rolled kernel was measured in the earlier browser run and not re-run after this commit.
+Raw files: `other-adapters/tuning/` (desktop, laptop, Xeon server). Browser kernels were re-checked after this change: unrolled TPI 4, 8, 16 and 32 all pass the three correctness checks in Chrome (including the 175 KB TPI 4 kernel); the rolled kernel was measured in the earlier browser run and not re-run after this commit.
 
 ## 2. What the tuning pass did and did not do
 

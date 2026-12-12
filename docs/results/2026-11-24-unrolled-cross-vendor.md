@@ -10,9 +10,9 @@ Code: commit `713cf93` (the unrolled generator from `aa6fcdb`, verification harn
 | RX 6700 XT (Windows, Vulkan) | TPI 8, wg 64 | 81,774,171 | 40,303 | 4,881,358 | 17x | `unrolled/raw-desktop-vulkan-verified.txt` |
 | RX 6700 XT (Windows, Dx12 + dxcompiler) | TPI 8, wg 128 | 75,445,418 | 37,184 | 5,021,299 | 15x | `unrolled/raw-desktop-dx12-dxc-verified.txt` |
 | Radeon 780M (Linux, Mesa RADV) | TPI 8, wg 128 | 23,128,599 | 11,399 | 7,996,262 | 2.9x | `unrolled/raw-laptop-vulkan-verified.txt` |
-| Quadro P4000 (Linux, shared GPU) | TPI 8, wg 256 | 13,482,301 | 6,645 | 948,491 | 14x | `unrolled/raw-host2-ct104-verified.txt` |
+| Quadro P4000 (Linux, shared GPU) | TPI 8, wg 256 | 13,482,301 | 6,645 | 948,491 | 14x | `unrolled/raw-xeon-p4000-verified.txt` |
 | llvmpipe on Ryzen 7 7840HS (software, 16 threads) | TPI 8, wg 64 | 5,164,997 | 2,546 | 250,333 | 21x | `unrolled/raw-laptop-vulkan-verified.txt` |
-| llvmpipe in CT 104 (4 shared Xeon vCPUs) | TPI 8, wg 64 | 34,638 | 17 | 22,201 | 1.6x | `unrolled/raw-host2-ct104-verified.txt` |
+| llvmpipe in the Xeon container (4 shared Xeon vCPUs) | TPI 8, wg 64 | 34,638 | 17 | 22,201 | 1.6x | `unrolled/raw-xeon-p4000-verified.txt` |
 
 Rolled figures are from `other-adapters/amortised/` and the first addendum; they were measured at 8 squarings per dispatch, which the skeptical review showed does not disadvantage the rolled kernel (its slope column is 2 to 6% above its long-dispatch rate).
 

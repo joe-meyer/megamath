@@ -1,4 +1,4 @@
-# cmd: target/release/bigmont out/cand_2048.bin out/cpu.verdict --backend cpu | host: bigmont-test (CT 104 on host2, 4 vCPU shared) | date: 2026-11-24T22:48:57+00:00 | commit 60b671a
+# cmd: target/release/bigmont out/cand_2048.bin out/cpu.verdict --backend cpu | host: Xeon E5-2690 v2 container (4 vCPU shared) | date: 2026-11-24T22:48:57+00:00 | commit 60b671a
 bigmont: CPU: 4 threads
 bigmont: CPU: 4 threads | tests 2048 (gpu 0, cpu 2048) | 4.23 s (0.00 s tuning) | 484.3 tests/s excluding tuning | PRP 7 | disagreements: prp 0, composite 0 | rechecks 0 | gpu errors 0
 exit code: 0

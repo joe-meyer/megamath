@@ -18,13 +18,13 @@ Code under test: commit `63ae502` (same kernels, runner and sweep as the main re
 | Laptop | RTX 4070 Laptop (Vulkan) | all 5 pass | `raw-tests-laptop-vulkan.txt` |
 | Laptop | Radeon 780M iGPU (Vulkan) | all 5 pass | `raw-tests-laptop-vulkan.txt` |
 | Laptop | llvmpipe, Ryzen 7 7840HS (Vulkan, CPU) | TPI 1 and 8 pass; 16, 32 skip (subgroup 8) | `raw-tests-laptop-vulkan.txt` |
-| host2 (CT 104) | Quadro P4000 (Vulkan) | all 5 pass | `raw-tests-host2-ct104-p4000-vulkan.txt` |
-| host2 (CT 104) | llvmpipe, Xeon E5-2690 v2 (Vulkan, CPU) | TPI 1 and 8 pass; 16, 32 skip (subgroup 8) | `raw-tests-host2-ct104-llvmpipe.txt` |
-| host1 | GeForce 9800 GT (2008, DX10-class, nouveau) | **cannot run, not executed**: no compute-capable API (nouveau has no Vulkan; OpenGL 3.3 has no compute; DX12 needs feature level 11_0). Judged from the wgpu source and the card's generation, not from a run on host1 | none |
-| host1 | Intel HD Graphics 4000 (i7-3770K iGPU) | **not testable**: disabled in the BIOS, no PCI device 00:02.0 | none |
-| host1 | llvmpipe on the i7-3770K (AVX only, no AVX2) | **not run**: host1 has no Vulkan stack, Rust or test container | none |
+| Xeon server (container) | Quadro P4000 (Vulkan) | all 5 pass | `raw-tests-xeon-p4000-vulkan.txt` |
+| Xeon server (container) | llvmpipe, Xeon E5-2690 v2 (Vulkan, CPU) | TPI 1 and 8 pass; 16, 32 skip (subgroup 8) | `raw-tests-xeon-llvmpipe.txt` |
+| i7-3770K server | GeForce 9800 GT (2008, DX10-class, nouveau) | **cannot run, not executed**: no compute-capable API (nouveau has no Vulkan; OpenGL 3.3 has no compute; DX12 needs feature level 11_0). Judged from the wgpu source and the card's generation, not from a run on that server | none |
+| i7-3770K server | Intel HD Graphics 4000 (i7-3770K iGPU) | **not testable**: disabled in the BIOS, no PCI device 00:02.0 | none |
+| i7-3770K server | llvmpipe on the i7-3770K (AVX only, no AVX2) | **not run**: that server has no Vulkan stack, Rust or test container | none |
 
-Not covered anywhere: any Intel GPU, wave64, browsers, OpenGL on the laptop and host2 GPUs, and the Windows Dx12 default path beyond the one-thread kernel.
+Not covered anywhere: any Intel GPU, wave64, browsers, OpenGL on the laptop and Xeon-server GPUs, and the Windows Dx12 default path beyond the one-thread kernel.
 
 ## 1. Where it ran
 
@@ -34,9 +34,9 @@ Not covered anywhere: any Intel GPU, wave64, browsers, OpenGL on the laptop and 
 | same | AMD Radeon 780M iGPU (RADV, Mesa) | Vulkan | 32..64 | same files |
 | same | llvmpipe (Mesa software Vulkan, LLVM 21.1.8: a CPU adapter) | Vulkan | 8..8 | same files |
 | Windows desktop | Microsoft Basic Render Driver (WARP, CPU) | Dx12 | no SUBGROUP feature | `raw-tests-warp-dx12.txt` (tests only) |
-| `host2` (Proxmox), new container CT 104 `bigmont-test` (Ubuntu 26.04, unprivileged LXC) | Quadro P4000 (Pascal, 8 GB, shared with three other containers; driver 580.178.04) | Vulkan | 32..32 | `raw-tests-host2-ct104-p4000-vulkan.txt`, `raw-sweep-host2-ct104-p4000-vulkan.txt` (commit `7ad9a4c`) |
+| Xeon E5-2690 v2 server, a new container on it (Ubuntu 26.04, unprivileged LXC) | Quadro P4000 (Pascal, 8 GB, shared with three other containers; driver 580.178.04) | Vulkan | 32..32 | `raw-tests-xeon-p4000-vulkan.txt`, `raw-sweep-xeon-p4000-vulkan.txt` (commit `7ad9a4c`) |
 
-Rust 1.100.0 was installed user-level on the laptop with rustup (no sudo) to build there, and as root inside the new container on host2. CT 104 was created for this test at the owner's request with the same `/dev/nvidia*` device entries as the existing plex, frigate and llm containers. Getting the NVIDIA Vulkan driver to initialise there needed `libnvidia-gl-580` (same version as the host driver), `libvulkan1` and `libegl1` (without libegl1 the driver fails at init). `vulkaninfo` itself exits with a segfault at teardown in that container; the wgpu test and sweep binaries exited with status 0.
+Rust 1.100.0 was installed user-level on the laptop with rustup (no sudo) to build there, and as root inside the new container on the Xeon server. The container was created for this test at the owner's request with the same `/dev/nvidia*` device entries as the server's existing GPU containers. Getting the NVIDIA Vulkan driver to initialise there needed `libnvidia-gl-580` (same version as the host driver), `libvulkan1` and `libegl1` (without libegl1 the driver fails at init). `vulkaninfo` itself exits with a segfault at teardown in that container; the wgpu test and sweep binaries exited with status 0.
 
 ## 2. Correctness (the strict test suite, no skips allowed except where stated)
 
@@ -46,7 +46,7 @@ Each run is the `bigmont-core` suite: 133 instances of random 2029-bit moduli pl
 |---|---|---|---|---|
 | RTX 4070 Laptop (Vulkan) | pass | pass | pass | pass / pass / pass |
 | Radeon 780M (Vulkan) | pass | pass | pass | pass / pass / pass |
-| Quadro P4000 (Vulkan, in CT 104 on host2) | pass | pass | pass | pass / pass / pass |
+| Quadro P4000 (Vulkan, in a container on the Xeon server) | pass | pass | pass | pass / pass / pass |
 | llvmpipe (Vulkan, `BIGMONT_ALLOW_SKIP=1`) | pass | pass | skipped: subgroup size 8 is not a multiple of 16 | skipped (all three), same reason |
 | WARP (Dx12, `BIGMONT_ALLOW_SKIP=1`) | pass | skipped: no SUBGROUP | skipped | skipped |
 
@@ -70,7 +70,7 @@ Full tables are in `other-adapters/raw-sweep-laptop-vulkan.txt`.
 
 ## 3a. Re-timed with long dispatches (commits `0ca00ef` and `071f396`); supersedes section 3 and the main doc's tables for speed
 
-Each configuration is now also timed at progressively longer dispatches (2 up to 256 squarings, stopping once one dispatch takes 0.2 s, and never planned beyond 0.4 s). "sq/s @long" is total squarings divided by the long dispatch's time; "sq/s slope" is the marginal rate between the 2-squaring and the long dispatch, which removes any fixed per-dispatch cost. Raw files: `other-adapters/amortised/` (`raw-laptop-vulkan.txt`, `raw-host2-ct104.txt`, `raw-desktop-vulkan.txt`, `raw-desktop-dx12-dxc.txt`, and the same-batch comparison `raw-laptop-fixed-count.txt`). Every row validated against the oracle first.
+Each configuration is now also timed at progressively longer dispatches (2 up to 256 squarings, stopping once one dispatch takes 0.2 s, and never planned beyond 0.4 s). "sq/s @long" is total squarings divided by the long dispatch's time; "sq/s slope" is the marginal rate between the 2-squaring and the long dispatch, which removes any fixed per-dispatch cost. Raw files: `other-adapters/amortised/` (`raw-laptop-vulkan.txt`, `raw-xeon-p4000.txt`, `raw-desktop-vulkan.txt`, `raw-desktop-dx12-dxc.txt`, and the same-batch comparison `raw-laptop-fixed-count.txt`). Every row validated against the oracle first.
 
 | Adapter | One-thread (TPI 1), squarings/s (projected tests/s*) | Best cooperative row | squarings/s @long | projected tests/s* | fixed cost per dispatch (slope) |
 |---|---|---|---|---|---|
@@ -80,7 +80,7 @@ Each configuration is now also timed at progressively longer dispatches (2 up to
 | RTX 4070 Laptop, Vulkan (Linux, NVIDIA) | 471,641 (232) | TPI 32, wg 128 (all wg within 0.1%) | 3,413,011 | 1,682 | 0.1 to 2.3 ms |
 | Quadro P4000, Vulkan (shared, Linux) | 125,585 (62) | TPI 32, wg 256 | 948,491 | 467 | 0 to 6 ms |
 | llvmpipe on Ryzen 7 7840HS (CPU) | 57,282 (28) | TPI 8, wg 64 | 250,333 | 123 | about 8 ms |
-| llvmpipe in CT 104 on host2 (4 shared Xeon vCPUs) | 5,939 (3) | TPI 8, wg 64 | 22,201 | 11 | about 2 ms |
+| llvmpipe in a container on the Xeon server (4 shared Xeon vCPUs) | 5,939 (3) | TPI 8, wg 64 | 22,201 | 11 | about 2 ms |
 
 \* projected tests/s = squarings/s / 2029, a projection (see the main doc), not a measured full test.
 
@@ -102,7 +102,7 @@ What this changes and what it does not:
 
 ## 5. Not tested
 
-- **Intel GPUs: none exist on any machine used here.** The laptop's CPU is an AMD Ryzen 7 7840HS and its only graphics devices are the RTX 4070 and the AMD Radeon 780M; the Windows desktop shows only the RX 6700 XT and WARP; host2 has the P4000 and a Matrox console chip. Intel (subgroup sizes 8 to 32) therefore remains untested. The closest stand-in here is llvmpipe (subgroup 8), which exercises the small-subgroup path (TPI 8 = one instance per subgroup) but says nothing about Intel's compiler or hardware.
+- **Intel GPUs: none exist on any machine used here.** The laptop's CPU is an AMD Ryzen 7 7840HS and its only graphics devices are the RTX 4070 and the AMD Radeon 780M; the Windows desktop shows only the RX 6700 XT and WARP; the Xeon server has the P4000 and a Matrox console chip. Intel (subgroup sizes 8 to 32) therefore remains untested. The closest stand-in here is llvmpipe (subgroup 8), which exercises the small-subgroup path (TPI 8 = one instance per subgroup) but says nothing about Intel's compiler or hardware.
 - The P4000 sweep was `--quick` (wg 64 only, TPI 32 skipped by the workgroup-count rule at cap 131072), run while the GPU was shared: at the start the host showed 1% utilisation, SM clock 1,202 MHz, 4.6 GB in use by the other containers' processes; at the end 14% and 1,708 MHz. The clock rise suggests the card was still ramping up, so those first P4000 rows were low-confidence. The full re-timed sweep (all widths and workgroup sizes, start state 0% utilisation, SM clock 1,202 MHz) is in section 3a: best TPI 32 at 0.95 M squarings/s, projected 467. The GPU was still shared with the other containers during that run. The correctness result is unaffected.
 - RX 6700 XT under Linux (to separate compiler from hardware, item 2 above).
 - Wave64 mode (no run has observed subgroup size 64).
@@ -110,11 +110,11 @@ What this changes and what it does not:
 - CGBN on any card; a full Fermat test.
 - Only llvmpipe on Linux and WARP on Windows were tried as CPU adapters. They show the kernels run without a GPU. They are not a performance fallback (llvmpipe: about 0.25 M squarings/s, projected 122 tests/s).
 
-## 5a. A native CPU baseline (host1, Intel i7-3770K, a 2012 quad-core) — an estimate, not a run of our code
+## 5a. A native CPU baseline (an Intel i7-3770K server, a 2012 quad-core) — an estimate, not a run of our code
 
-Raw: `other-adapters/raw-openssl-host1-i7-3770k.txt`. One core of the 3770K does an RSA-2048 signature in 0.915 ms (OpenSSL 3.5.9, measured). An RSA-2048 signature is two 1,024-bit modular exponentiations (CRT). A single 2,048-bit modular exponentiation with a 2,048-bit exponent, which is the shape of one Fermat test, costs about 8 times one of those (cubic scaling assumed, not measured), so roughly 3.7 ms, about 270 tests/s per core. With four cores, and hyper-threading assumed to add about 20% (also an assumption), that is **roughly 1,000 to 1,300 tests/s for the whole CPU, using optimised native code**.
+Raw: `other-adapters/raw-openssl-i7-3770k.txt`. One core of the 3770K does an RSA-2048 signature in 0.915 ms (OpenSSL 3.5.9, measured). An RSA-2048 signature is two 1,024-bit modular exponentiations (CRT). A single 2,048-bit modular exponentiation with a 2,048-bit exponent, which is the shape of one Fermat test, costs about 8 times one of those (cubic scaling assumed, not measured), so roughly 3.7 ms, about 270 tests/s per core. With four cores, and hyper-threading assumed to add about 20% (also an assumption), that is **roughly 1,000 to 1,300 tests/s for the whole CPU, using optimised native code**.
 
-**Measured with GMP (added after the estimate above).** `tools/cpu-baseline/gmp_modexp.c` times GMP 6.3.0's `mpz_powm` for one base-2 Fermat exponentiation 2^(n-1) mod n on random odd 2,029-bit n. It ran inside CT 104 on host2, on an Intel Xeon E5-2690 v2 (Ivy Bridge-EP, the same generation as the 3770K; the host was carrying a load average of about 3.7 from other guests, so this is conservative). Raw: `tools/cpu-baseline/raw-gmp-host2-ct104-xeon-e5-2690v2.txt`.
+**Measured with GMP (added after the estimate above).** `tools/cpu-baseline/gmp_modexp.c` times GMP 6.3.0's `mpz_powm` for one base-2 Fermat exponentiation 2^(n-1) mod n on random odd 2,029-bit n. It ran inside the container on the Xeon server, an Intel Xeon E5-2690 v2 (Ivy Bridge-EP, the same generation as the 3770K; the host was carrying a load average of about 3.7 from other guests, so this is conservative). Raw: `tools/cpu-baseline/raw-gmp-xeon-e5-2690v2.txt`.
 - One thread: 3.70 to 3.85 ms per test, **about 260 to 270 tests/s per core** (three runs of 100 tests; a 2,048-bit run gave 262.7).
 - Four processes in parallel (the container's four vCPUs): 268 to 273 tests/s each, **about 1,085 tests/s in total**.
 - This agrees with the OpenSSL-derived figure for the 3770K (3.7 ms per test), so the estimate above held up. It was not run on the 3770K itself and not on the laptop (no GMP headers there, and installing them needs sudo).
@@ -130,5 +130,5 @@ How to read it:
 
 1. (Done, section 3a: long-dispatch re-timing on all four GPUs and the CPU adapters. Still open: the 4070's slow TPI 16 and its wg 128/256 TPI 8 penalty.)
 2. Run the 6700 XT under Linux (a USB-booted Linux or a spare machine; not available here today).
-3. Re-run the P4000 sweep when the other containers are idle and with the full set of workgroup sizes (CT 104 exists for this).
+3. Re-run the P4000 sweep when the other containers are idle and with the full set of workgroup sizes (the container exists for this).
 4. Find an Intel GPU (a laptop or mini-PC with an Intel iGPU or Arc card) for the small-subgroup, different-compiler case.

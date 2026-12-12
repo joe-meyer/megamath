@@ -1,4 +1,4 @@
-host2 load before: 3.75 3.42 3.47
+host load before: 3.75 3.42 3.47
 Version: 2:6.3.0+dfsg-5ubuntu2
 built
 CPU(s):                                  40
