@@ -1,4 +1,4 @@
-# cmd: target/release/bigmont canary big_2048.bin big_expected.bin --backend cpu | host: bigmont-test (CT 104 on host2, 4 vCPU shared) | date: 2026-11-24T22:49:45+00:00 | commit 60b671a
+# cmd: target/release/bigmont canary big_2048.bin big_expected.bin --backend cpu | host: Xeon E5-2690 v2 container (4 vCPU shared) | date: 2026-11-24T22:49:45+00:00 | commit 60b671a
 bigmont: CPU: 4 threads
 bigmont: CPU: 4 threads | tests 32000 (gpu 0, cpu 32000) | 61.45 s (0.00 s tuning) | 520.7 tests/s excluding tuning | PRP 16000 | disagreements: prp 0, composite 0 | rechecks 0 | gpu errors 0
 bigmont: canary ok: all 32000 verdicts match

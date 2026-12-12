@@ -1,6 +1,6 @@
 # Tuning pass, Task 1: cheaper Montgomery factor and TPI 4 (2026-11-24)
 
-Machine: AMD Radeon RX 6700 XT (Vulkan and Dx12 with DXC), subgroup 32..64. Same sweep settings as the earlier verified rows: `spike --variant unrolled --max-count 131070`, every timed output compared with the oracle (no row failed, none printed `FAILED`, `REJECTED` or `TIMED OUTPUT FAILED ORACLE`). Laptop and host2 GPUs are not covered here (the controller runs those).
+Machine: AMD Radeon RX 6700 XT (Vulkan and Dx12 with DXC), subgroup 32..64. Same sweep settings as the earlier verified rows: `spike --variant unrolled --max-count 131070`, every timed output compared with the oracle (no row failed, none printed `FAILED`, `REJECTED` or `TIMED OUTPUT FAILED ORACLE`). Laptop and Xeon-server GPUs are not covered here (the controller runs those).
 
 Raw outputs: `other-adapters/tuning/raw-desktop-vulkan.txt`, `raw-desktop-dx12-dxc.txt` (final kernel), `raw-desktop-vulkan-literal-a.txt` (intermediate kernel, see below), ISA for TPI 4 and 8 in `other-adapters/tuning/unrolled_tpi{4,8}_wg64_wgpu.isa.txt`. "Before" rows are `other-adapters/unrolled/raw-desktop-vulkan-verified.txt` and `raw-desktop-dx12-dxc-verified.txt` (previous commit, same machine).
 
@@ -79,4 +79,4 @@ TPI 4 is faster than TPI 8 at every row and is now the best unrolled row on both
 - Measured: the literal `((p & MASK) * ninv) & MASK` change alone does not remove the 32-bit multiply and is 1% to 4% slower on Vulkan. With `ninv` masked at load it removes it; the gain is 2% to 7% on Vulkan, about 3% at TPI 16/32 and within noise at TPI 8 on Dx12.
 - Measured: TPI 4 beats TPI 8 by 11% to 13% on Vulkan and by 15% to 18% on Dx12 at wg 64 and 128 on this GPU; at Dx12 wg 256 the margin is 3%.
 - Not measured: the browser. The generated source adds no new WGSL constructs (the kernel is still parsed and validated by naga in the tests), but it was not run with the `enable subgroups;` and `diagnostic(off, subgroup_uniformity);` lines in front, since naga 30 rejects the `enable` line. The light passes inside the loop body use the same subgroup shuffles as before, in uniform control flow.
-- Other GPUs (laptop 780M, host2 P4000) have not been run for this change.
+- Other GPUs (laptop 780M, Xeon-server P4000) have not been run for this change.

@@ -1,4 +1,4 @@
-# cmd: BIGMONT_ADAPTER=P4000 target/release/examples/fermat_stats out/cand_16384.bin | host: bigmont-test | adapter: P4000 | date: 2026-11-24T22:46:02+00:00 | commit 60b671a
+# cmd: BIGMONT_ADAPTER=P4000 target/release/examples/fermat_stats out/cand_16384.bin | host: Xeon E5-2690 v2 container | adapter: P4000 | date: 2026-11-24T22:46:02+00:00 | commit 60b671a
 adapter: Quadro P4000 [Vulkan, DiscreteGpu] subgroup 32..32
 tune KernelConfig { tpi: 4, wg: 64, variant: Unrolled, limbs: 160 }: 4114483 squarings/s
 tune KernelConfig { tpi: 4, wg: 128, variant: Unrolled, limbs: 160 }: 4188503 squarings/s

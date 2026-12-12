@@ -1,5 +1,5 @@
-commit f9eb09d (code unchanged since 63ae502); CT104 on host2; 2026-11-24T15:40:59Z
-######## strict tests, adapter=llvmpipe backend=vulkan allow_skip=1 (host2 CPU)
+commit f9eb09d (code unchanged since 63ae502); Xeon E5-2690 v2 container; 2026-11-24T15:40:59Z
+######## strict tests, adapter=llvmpipe backend=vulkan allow_skip=1 (Xeon CPU)
 Model name:                              Intel(R) Xeon(R) CPU E5-2690 v2 @ 3.00GHz
 running 5 tests
 test tpi16_matches_oracle ... SKIP KernelConfig { tpi: 16, wg: 64 }: subgroup size 8..8 is not a multiple of tpi 16

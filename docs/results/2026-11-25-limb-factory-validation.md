@@ -31,7 +31,7 @@ experiments that led here, `results/phase1/schemes/` and `results/2026-11-24-lim
 |---|---|---|
 | RTX 4070 Laptop (Linux, NVIDIA 580.178.04) | Vulkan | 163 passed, 0 failed |
 | RX 6700 XT (Windows) | Vulkan | 163 passed, 0 failed |
-| Quadro P4000 (host2 container, shared) | Vulkan | 163 passed, 0 failed |
+| Quadro P4000 (Xeon server container, shared) | Vulkan | 163 passed, 0 failed |
 
 (`workspace-tests-*-final.txt`; `cargo test --release --workspace --no-fail-fast -- --test-threads=1`.)
 
@@ -79,7 +79,7 @@ and 6700 XT used a 131,075-candidate file, the P4000 a 16,387-candidate file (co
 
 - One to three runs per cell, no variance estimates. The 6700 XT is the desktop the user also uses: its 13-bit
   figures varied from 27.5 k to 32.9 k and its first Auto run gave 24.3 k. The P4000 shares its card with three other
-  guests (plex, frigate, llm), so its speeds are noisy; its correctness results are clean. GPU clocks were not locked.
+  guests, so its speeds are noisy; its correctness results are clean. GPU clocks were not locked.
 - The engine speeds were measured at `4dce4ec` for all three machines; the 4070 Auto run was repeated at the final
   commit (`bc10df3`, same results). The two later commits change the cache key and add the retarget self-test, which
   does not trigger at 2,029 bits (the retargeted kernel has the same limb count), so they do not change these

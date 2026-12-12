@@ -20,7 +20,7 @@ Derived or projected (not measured):
 
 Not measured by this task:
 
-- The RTX 4070 laptop GPU and host2 (P4000): the controller runs those. Nothing here says the speed-up carries over to NVIDIA.
+- The RTX 4070 laptop GPU and the Xeon server's P4000: the controller runs those. Nothing here says the speed-up carries over to NVIDIA.
 - Any CPU or CUDA/CGBN baseline, any full primality test, any modulus size other than 2029 bits, any batch below 16384 instances, power, clocks or temperature.
 - (Corrected in Task 3, section 6.) The Task 2 text said the subgroup size wgpu used was unknown and that the ISA was from a compile reporting subgroup size 64. Task 3 measured the size through wgpu (32 on Vulkan and Dx12) and found that the Task 2 ISA was compiled in a different mode (wave64, no wgpu stage flag) from the one wgpu uses (wave32). The ISA tables in section 3 are therefore for wave64 code that wgpu does not run; section 6 has the matching-mode counts.
 
