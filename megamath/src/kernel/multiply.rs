@@ -24,23 +24,63 @@ pub fn requires() -> Caps {
     }
 }
 
+/// Words in the parameter block of the transform stages ([`Stage::Load`], [`Stage::Dif`],
+/// [`Stage::Pointwise`], [`Stage::Dit`]): `count, log2n, log2h, m, len_a, len_b, log2t, 0`, then the
+/// three primes and a zero, then their `-p^-1 mod 2^32` and a zero. `count` is the invocations the
+/// dispatch covers (every stage returns past it), `n = 2^log2n` the transform length (at least 2),
+/// `len_a` and `len_b` the operand lengths, `2^log2t` the size of each twiddle table (see
+/// [`twiddle_tables`]).
+pub const PARAM_WORDS: usize = 16;
+
+/// The twiddle tables of one product, every prime's in one buffer: per prime `4 T` words with `T =
+/// 2^log2t`, `log2t = ceil((log2n - 1) / 2)`, holding `w^k`, `w^(k T)`, `w^-k` and `w^(-k T)` for `k <
+/// T` in Montgomery form (zero past the `n / 2` powers a table needs). A stage takes `w^t` for `t < n /
+/// 2` as the Montgomery product of `w^(t mod T)` and `w^((t div T) T)`, which is exactly the canonical
+/// `w^t R mod p` of a full table. Returns the words and `log2t`.
+pub fn twiddle_tables(log2n: u32) -> (Vec<u32>, u32) {
+    use crate::arith::hugeint::ntt::PRIMES;
+    let log2t = log2n.saturating_sub(1).div_ceil(2);
+    let t = 1usize << log2t;
+    let mut words = Vec::with_capacity(12 * t);
+    for prime in &PRIMES {
+        let w = prime.root_of_unity(log2n);
+        let w_inv = prime.pow(w, u64::from(prime.p) - 2);
+        for root in [w, w_inv] {
+            let lo = prime.to_mont(root);
+            let hi = prime.to_mont(prime.pow(root, t as u64));
+            for step in [lo, hi] {
+                let mut cur = prime.r;
+                for _ in 0..t {
+                    words.push(cur);
+                    cur = prime.mont(cur, step);
+                }
+            }
+        }
+    }
+    (words, log2t)
+}
+
 /// One stage of the multiply.
+///
+/// The transform stages work on all three primes at once, and [`Stage::Load`] and [`Stage::Dif`] on
+/// both operands: one dispatch covers every transform, the first invocations the first transform, the
+/// next the second, and so on (transform `g` is operand `g / 3`, prime `g mod 3`). Their parameters
+/// are [`PARAM_WORDS`] words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
-    /// `tab[i] = w^i` in Montgomery form for `i < count`. Params (8 words, see [`Stage::Load`]):
-    /// `count`, `w` is the root in Montgomery form. Bindings: 1 `tab` (read-write).
-    Twiddles,
-    /// `dst[i] = src[i] mod p` for `i < len`, else 0, for `i < count`. Params: `count, log2n, log2h,
-    /// p, ninv, r, len, w` (8 words). Bindings: 1 `src` (read), 2 `dst` (read-write).
+    /// `a_q[i] = a[i] mod p_q` and `b_q[i] = b[i] mod p_q` for `i < count = n` (0 past each operand).
+    /// Bindings: 1 `src_a`, 2 `src_b` (read), 3, 4, 5 `a0, a1, a2`, 6, 7, 8 `b0, b1, b2` (read-write).
     Load,
-    /// One decimation-in-frequency stage with half-size `2^log2h` on `data`, over `count = n / 2`
-    /// butterflies. Params as [`Stage::Load`]. Bindings: 1 `data` (read-write), 2 `tab` (read).
+    /// One decimation-in-frequency stage with half-size `2^log2h` on all six transforms, `n / 2`
+    /// butterflies each (`count = 3 n`). Bindings: 1..=3 `a0..a2`, 4..=6 `b0..b2` (read-write), 7
+    /// `tw` (read, [`twiddle_tables`]).
     Dif,
-    /// One decimation-in-time stage (inverse), same parameters and bindings as [`Stage::Dif`].
-    Dit,
-    /// `a[i] = a[i] b[i] R^-1 mod p` for `i < count`. Params as [`Stage::Load`]. Bindings: 1 `a`
-    /// (read-write), 2 `b` (read).
+    /// `a_q[i] = a_q[i] b_q[i] R^-1 mod p_q` for `i < n` and every prime (`count = 3 n`). Bindings: 1..=3
+    /// `a0..a2` (read-write), 4..=6 `b0..b2` (read).
     Pointwise,
+    /// One decimation-in-time stage (inverse) with half-size `2^log2h` on the three transforms of
+    /// `a` (`count = 3 n / 2`). Bindings: 1..=3 `a0..a2` (read-write), 4 `tw` (read).
+    Dit,
     /// From the three scaled residues to `l` (the low word of each position's carry-free total) and
     /// the carry bit `g`. Params (16 words): `n_pos, n_len, p0, p1, p2, ninv0, ninv1, ninv2, k0, k1,
     /// k2, c1m, p0m2, c2m, p01lo, p01hi`. Bindings: 1, 2, 3 residues of the three primes (read), 4
@@ -60,12 +100,11 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage.
-    pub const ALL: [Stage; 9] = [
-        Stage::Twiddles,
+    pub const ALL: [Stage; 8] = [
         Stage::Load,
         Stage::Dif,
-        Stage::Dit,
         Stage::Pointwise,
+        Stage::Dit,
         Stage::Crt,
         Stage::CarryChunks,
         Stage::CarryScan,
@@ -75,11 +114,10 @@ impl Stage {
     /// A short name for labels and messages.
     pub fn name(self) -> &'static str {
         match self {
-            Stage::Twiddles => "twiddles",
             Stage::Load => "load",
             Stage::Dif => "dif",
-            Stage::Dit => "dit",
             Stage::Pointwise => "pointwise",
+            Stage::Dit => "dit",
             Stage::Crt => "crt",
             Stage::CarryChunks => "carry_chunks",
             Stage::CarryScan => "carry_scan",
@@ -90,54 +128,82 @@ impl Stage {
     /// The complete shader source of the stage. It starts with `enable wgpu_int64;`.
     pub fn source(self) -> String {
         let body = match self {
-            Stage::Twiddles => ntt_stage(
-                "@group(0) @binding(1) var<storage, read_write> tab: array<u32>;",
-                "    var r = prm.r;
-    var b = prm.w;
-    var e = i;
-    while (e != 0u) {
-        if ((e & 1u) != 0u) { r = mmul(r, b); }
-        b = mmul(b, b);
-        e = e >> 1u;
-    }
-    tab[i] = r;",
-            ),
             Stage::Load => ntt_stage(
-                "@group(0) @binding(1) var<storage, read> src: array<u32>;
-@group(0) @binding(2) var<storage, read_write> dst: array<u32>;",
-                "    var v = 0u;
-    if (i < prm.len) { v = src[i] % prm.p; }
-    dst[i] = v;",
+                "@group(0) @binding(1) var<storage, read> src_a: array<u32>;
+@group(0) @binding(2) var<storage, read> src_b: array<u32>;
+@group(0) @binding(3) var<storage, read_write> a0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> a1: array<u32>;
+@group(0) @binding(5) var<storage, read_write> a2: array<u32>;
+@group(0) @binding(6) var<storage, read_write> b0: array<u32>;
+@group(0) @binding(7) var<storage, read_write> b1: array<u32>;
+@group(0) @binding(8) var<storage, read_write> b2: array<u32>;",
+                "    let i = lin;
+    var va = 0u;
+    if (i < prm.len_a) { va = src_a[i]; }
+    var vb = 0u;
+    if (i < prm.len_b) { vb = src_b[i]; }
+    a0[i] = va % prm.p.x;
+    a1[i] = va % prm.p.y;
+    a2[i] = va % prm.p.z;
+    b0[i] = vb % prm.p.x;
+    b1[i] = vb % prm.p.y;
+    b2[i] = vb % prm.p.z;",
             ),
             Stage::Dif => ntt_stage(
-                "@group(0) @binding(1) var<storage, read_write> data: array<u32>;
-@group(0) @binding(2) var<storage, read> tab: array<u32>;",
-                "    // Pair (i0, i0 + h) inside a block of 2h; the twiddle is w_2h^j = w_n^(j n / 2h).
+                &format!("{}{}", data_bindings(true, false), table_binding(7)),
+                &format!(
+                    "    // Transform g, butterfly i: pair (i0, i0 + h) inside a block of 2h; the twiddle is
+    // w_2h^j = w_n^(j n / 2h).
+    let g = lin >> (prm.log2n - 1u);
+    let i = lin & ((1u << (prm.log2n - 1u)) - 1u);
+    let q = g % 3u;
+    use_prime(q);
     let h = 1u << prm.log2h;
     let j = i & (h - 1u);
     let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
     let i1 = i0 + h;
-    let u = data[i0];
-    let v = data[i1];
-    data[i0] = madd(u, v);
-    data[i1] = mmul(msub(u, v), tab[j << (prm.log2n - 1u - prm.log2h)]);",
+    let w = twiddle(q, 0u, j << (prm.log2n - 1u - prm.log2h));
+{}",
+                    per_transform(
+                        6,
+                        "        let u = BUF[i0];
+        let v = BUF[i1];
+        BUF[i0] = madd(u, v);
+        BUF[i1] = mmul(msub(u, v), w);"
+                    )
+                ),
+            ),
+            Stage::Pointwise => ntt_stage(
+                &data_bindings(true, true),
+                &format!(
+                    "    let q = lin >> prm.log2n;
+    let i = lin & ((1u << prm.log2n) - 1u);
+    use_prime(q);
+{}",
+                    per_prime("        BUFA[i] = mmul(BUFA[i], BUFB[i]);")
+                ),
             ),
             Stage::Dit => ntt_stage(
-                "@group(0) @binding(1) var<storage, read_write> data: array<u32>;
-@group(0) @binding(2) var<storage, read> tab: array<u32>;",
-                "    let h = 1u << prm.log2h;
+                &format!("{}{}", data_bindings(false, false), table_binding(4)),
+                &format!(
+                    "    let g = lin >> (prm.log2n - 1u);
+    let q = g;
+    let i = lin & ((1u << (prm.log2n - 1u)) - 1u);
+    use_prime(q);
+    let h = 1u << prm.log2h;
     let j = i & (h - 1u);
     let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
     let i1 = i0 + h;
-    let u = data[i0];
-    let v = mmul(data[i1], tab[j << (prm.log2n - 1u - prm.log2h)]);
-    data[i0] = madd(u, v);
-    data[i1] = msub(u, v);",
-            ),
-            Stage::Pointwise => ntt_stage(
-                "@group(0) @binding(1) var<storage, read_write> a: array<u32>;
-@group(0) @binding(2) var<storage, read> b: array<u32>;",
-                "    a[i] = mmul(a[i], b[i]);",
+    let w = twiddle(q, 1u, j << (prm.log2n - 1u - prm.log2h));
+{}",
+                    per_transform(
+                        3,
+                        "        let u = BUF[i0];
+        let v = mmul(BUF[i1], w);
+        BUF[i0] = madd(u, v);
+        BUF[i1] = msub(u, v);"
+                    )
+                ),
             ),
             Stage::Crt => CRT.to_string(),
             Stage::CarryChunks => format!("{CARRY_HEADER}{CARRY_CHUNKS_BODY}"),
@@ -148,37 +214,125 @@ impl Stage {
     }
 }
 
-/// The shared head of the transform stages: the parameter block, the Montgomery helpers, and the
-/// entry point that recovers the linear index `i` and returns past `count`.
+/// The names of the six transform buffers: `a0, a1, a2, b0, b1, b2` (transform `g` is `NAMES[g]`).
+const NAMES: [&str; 6] = ["a0", "a1", "a2", "b0", "b1", "b2"];
+
+/// The bindings of `a0..a2` (1..=3, read-write) and, with `b`, `b0..b2` (4..=6, read-write unless
+/// `b_read`).
+fn data_bindings(b: bool, b_read: bool) -> String {
+    let count = if b { 6 } else { 3 };
+    (0..count)
+        .map(|g| {
+            let access = if g >= 3 && b_read {
+                "read"
+            } else {
+                "read_write"
+            };
+            format!(
+                "@group(0) @binding({}) var<storage, {access}> {}: array<u32>;\n",
+                g + 1,
+                NAMES[g]
+            )
+        })
+        .collect()
+}
+
+/// The twiddle tables at `binding`.
+fn table_binding(binding: u32) -> String {
+    format!("@group(0) @binding({binding}) var<storage, read> tw: array<u32>;")
+}
+
+/// `body` once per transform `g < count`, with `BUF` naming its buffer, chosen by `g`.
+fn per_transform(count: usize, body: &str) -> String {
+    let mut out = String::new();
+    for (g, name) in NAMES.iter().enumerate().take(count) {
+        let cond = if g + 1 == count {
+            " else {\n".to_string()
+        } else if g == 0 {
+            format!("    if (g == {g}u) {{\n")
+        } else {
+            format!(" else if (g == {g}u) {{\n")
+        };
+        out.push_str(&cond);
+        out.push_str(&body.replace("BUF", name));
+        out.push_str("\n    }");
+    }
+    out
+}
+
+/// `body` once per prime `q`, with `BUFA` and `BUFB` naming its buffers of `a` and `b`, chosen by `q`.
+fn per_prime(body: &str) -> String {
+    let mut out = String::new();
+    for q in 0..3 {
+        let cond = match q {
+            0 => "    if (q == 0u) {\n".to_string(),
+            2 => " else {\n".to_string(),
+            _ => format!(" else if (q == {q}u) {{\n"),
+        };
+        out.push_str(&cond);
+        out.push_str(&body.replace("BUFA", NAMES[q]).replace("BUFB", NAMES[q + 3]));
+        out.push_str("\n    }");
+    }
+    out
+}
+
+/// The shared head of the transform stages: the parameter block, the Montgomery helpers over the
+/// prime chosen by `use_prime`, the twiddle lookup, and the entry point that recovers the linear
+/// invocation index `lin` and returns past `count`.
 fn ntt_stage(bindings: &str, body: &str) -> String {
+    let twiddle = if bindings.contains(" tw:") {
+        "
+// The twiddle w^t (Montgomery form) of prime q for t < n / 2, from the two-level tables (inverse when
+// inv is 1): w^(t mod T) w^((t div T) T) R^-1, the canonical w^t R mod p.
+fn twiddle(q: u32, inv: u32, t: u32) -> u32 {
+    let size = 1u << prm.log2t;
+    let base = (q * 4u + inv * 2u) * size;
+    return mmul(tw[base + (t & (size - 1u))], tw[base + size + (t >> prm.log2t)]);
+}
+"
+    } else {
+        ""
+    };
     format!(
-        "struct P {{ count: u32, log2n: u32, log2h: u32, p: u32, ninv: u32, r: u32, len: u32, w: u32 }}
+        "struct P {{
+    count: u32, log2n: u32, log2h: u32, m: u32,
+    len_a: u32, len_b: u32, log2t: u32, pad: u32,
+    p: vec4<u32>, ninv: vec4<u32>,
+}}
 @group(0) @binding(0) var<uniform> prm: P;
 {bindings}
+
+// The prime of this invocation's transform and its -p^-1 mod 2^32.
+var<private> mp: u32;
+var<private> mninv: u32;
+fn use_prime(q: u32) {{
+    mp = prm.p[q];
+    mninv = prm.ninv[q];
+}}
 
 // a b R^-1 mod p for a, b < p < 2^31. t + m p is divisible by 2^32 and below 2^63 + 2^63, so it does
 // not overflow, and the quotient is below 2 p.
 fn mmul(a: u32, b: u32) -> u32 {{
     let t = u64(a) * u64(b);
-    let m = u32(t) * prm.ninv;
-    var u = u32((t + u64(m) * u64(prm.p)) >> 32u);
-    if (u >= prm.p) {{ u = u - prm.p; }}
+    let m = u32(t) * mninv;
+    var u = u32((t + u64(m) * u64(mp)) >> 32u);
+    if (u >= mp) {{ u = u - mp; }}
     return u;
 }}
 fn madd(a: u32, b: u32) -> u32 {{
     let s = a + b;
-    if (s >= prm.p) {{ return s - prm.p; }}
+    if (s >= mp) {{ return s - mp; }}
     return s;
 }}
 fn msub(a: u32, b: u32) -> u32 {{
     if (a >= b) {{ return a - b; }}
-    return a + prm.p - b;
+    return a + mp - b;
 }}
-
+{twiddle}
 @compute @workgroup_size({WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {{
-    let i = gid.y * (nwg.x * {WORKGROUP}u) + gid.x;
-    if (i >= prm.count) {{ return; }}
+    let lin = gid.y * (nwg.x * {WORKGROUP}u) + gid.x;
+    if (lin >= prm.count) {{ return; }}
 {body}
 }}
 "
@@ -412,6 +566,43 @@ mod tests {
                 validates(&stage.source(), false).is_err(),
                 needs,
                 "{}",
+                stage.name()
+            );
+        }
+    }
+
+    #[test]
+    fn the_two_level_twiddles_equal_the_full_tables() {
+        use crate::arith::hugeint::ntt::{PRIMES, twiddle_table};
+        for log2n in 1..=13 {
+            let (words, log2t) = twiddle_tables(log2n);
+            let t = 1usize << log2t;
+            assert_eq!(words.len(), 12 * t);
+            assert!(t * t >= 1 << (log2n - 1), "log2n {log2n}");
+            for (q, prime) in PRIMES.iter().enumerate() {
+                let w = prime.root_of_unity(log2n);
+                let w_inv = prime.pow(w, u64::from(prime.p) - 2);
+                for (inv, root) in [w, w_inv].into_iter().enumerate() {
+                    let full = twiddle_table(prime, root, 1 << (log2n - 1));
+                    let base = (q * 4 + inv * 2) * t;
+                    for (k, &want) in full.iter().enumerate() {
+                        let got = prime.mont(words[base + k % t], words[base + t + k / t]);
+                        assert_eq!(got, want, "log2n {log2n} prime {q} inv {inv} k {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_transform_stages_fit_the_default_binding_limits() {
+        let limits = wgpu::Limits::default();
+        for stage in Stage::ALL {
+            let src = stage.source();
+            let storage = src.matches("var<storage").count() as u32;
+            assert!(
+                storage <= limits.max_storage_buffers_per_shader_stage,
+                "{}: {storage}",
                 stage.name()
             );
         }

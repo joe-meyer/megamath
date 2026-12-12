@@ -3,24 +3,29 @@
 //! theorem and carried in parallel.
 //!
 //! The arithmetic is the CPU's [`crate::arith::hugeint::ntt`] step for step; the kernels are
-//! [`crate::kernel::multiply`]. Per prime, the operands are loaded as residues, transformed forward
-//! (decimation in frequency, `log2 n` dispatches of `n / 2` butterflies in global memory), multiplied
-//! pointwise in bit-reversed order, and transformed back (decimation in time). The three residue
-//! vectors are then combined position by position, and a hierarchical scan resolves the carries.
+//! [`crate::kernel::multiply`]. The operands are loaded as residues modulo each prime, transformed
+//! forward (decimation in frequency, one dispatch per stage covering all six transforms), multiplied
+//! pointwise in bit-reversed order, and transformed back (decimation in time, one dispatch per stage
+//! for the three primes). The three residue vectors are then combined position by position, and a
+//! hierarchical scan resolves the carries: `2 log2 n + 6` dispatches a product, and one wait, for the
+//! result. The twiddles are computed on the host once per plan, in two small tables per root (see
+//! [`crate::kernel::multiply::twiddle_tables`]).
 //!
 //! **Limits.** One storage binding is at most `max_storage_buffer_binding_size` (128 MiB on every
 //! adapter measured), which is 2^25 words there. The result has `la + lb` limbs and must fit one
 //! binding, so two operands of 10,381,026 limbs (1e8 digits) fit, and two of 2^24 limbs do. Anything
-//! longer is an error naming the limit. Device memory is about `7 n` words for a transform of `n`
-//! points (about 940 MB at `n = 2^25`). That total is not checked up front, only the binding and
+//! longer is an error naming the limit. Device memory is about `8 n` words for a transform of `n`
+//! points (about 1.07 GB at `n = 2^25`). That total is not checked up front, only the binding and
 //! buffer sizes: an allocation the device refuses comes back as an `Err` (the buffers are created
 //! under error scopes), but that path was not run on a small-memory adapter. Needs `SHADER_INT64`.
 
 use super::compute::Program;
 use super::{Gpu, guarded};
-use crate::arith::hugeint::ntt::{self, Garner, NttPrime, PRIMES};
+use crate::arith::hugeint::ntt::{self, Garner, PRIMES};
 use crate::arith::hugeint::{HugeInt, Thresholds};
-use crate::kernel::multiply::{CARRY_CHUNK, Stage, WORKGROUP, requires};
+use crate::kernel::multiply::{
+    CARRY_CHUNK, PARAM_WORDS, Stage, WORKGROUP, requires, twiddle_tables,
+};
 use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
 
@@ -32,7 +37,7 @@ const SLOT_BYTES: u64 = 256;
 ///
 /// It keeps the buffers and bind groups of the last product size it ran, so a chain of products of
 /// one size (a squaring loop) builds them once. They hold the device memory of that product (about
-/// `7 n` words for a transform of `n` points) until a product of another size replaces them or the
+/// `8 n` words for a transform of `n` points) until a product of another size replaces them or the
 /// `HugeMul` is dropped.
 pub struct HugeMul {
     stages: Vec<(Stage, Program)>,
@@ -222,14 +227,11 @@ impl HugeMul {
                     Some(what) => format!("{what}: {e}"),
                     None => e,
                 })?;
-            if submission.wait {
-                gpu.wait_async().await?;
-            }
         }
         let n_pos = a.len() + b.len();
         let bytes = words(n_pos);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&plan.buffers.scratch, 0, &plan.buffers.staging, 0, bytes);
+        enc.copy_buffer_to_buffer(&plan.buffers.b[0], 0, &plan.buffers.staging, 0, bytes);
         queue.submit([enc.finish()]);
         let mut out = gpu.read_back_async(&plan.buffers.staging, bytes).await?;
         out.truncate(n_pos);
@@ -250,52 +252,32 @@ impl HugeMul {
         let chunks = n_pos.div_ceil(CARRY_CHUNK as usize);
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let garner = Garner::new();
+        let (tables, log2t) = twiddle_tables(log2n);
 
         // The parameter blocks of every dispatch, in the order the steps are recorded.
         let mut slots = Slots::new(alignment);
-        let p_block = |count: usize, log2h: u32, prime: &NttPrime, len: usize, w: u32| {
-            [
+        let mut block = |count: usize, log2h: u32| {
+            let mut b = [0u32; PARAM_WORDS];
+            b[..7].copy_from_slice(&[
                 count as u32,
                 log2n,
                 log2h,
-                prime.p,
-                prime.ninv,
-                prime.r,
-                len as u32,
-                w,
-            ]
+                0,
+                lens.0 as u32,
+                lens.1 as u32,
+                log2t,
+            ]);
+            for (q, prime) in PRIMES.iter().enumerate() {
+                b[8 + q] = prime.p;
+                b[12 + q] = prime.ninv;
+            }
+            slots.push(&b)
         };
-        struct PrimePlan {
-            twiddles: [(u64, u64); 2],
-            load: [(u64, u64); 2],
-            dif: Vec<(u64, u64)>,
-            pointwise: (u64, u64),
-            dit: Vec<(u64, u64)>,
-        }
-        let mut plans = Vec::new();
-        for prime in &PRIMES {
-            let w = prime.root_of_unity(log2n);
-            let w_inv = prime.pow(w, u64::from(prime.p) - 2);
-            let half = n / 2;
-            plans.push(PrimePlan {
-                twiddles: [
-                    slots.push(&p_block(half, 0, prime, 0, prime.to_mont(w))),
-                    slots.push(&p_block(half, 0, prime, 0, prime.to_mont(w_inv))),
-                ],
-                load: [
-                    slots.push(&p_block(n, 0, prime, lens.0, 0)),
-                    slots.push(&p_block(n, 0, prime, lens.1, 0)),
-                ],
-                dif: (0..log2n)
-                    .rev()
-                    .map(|h| slots.push(&p_block(half, h, prime, 0, 0)))
-                    .collect(),
-                pointwise: slots.push(&p_block(n, 0, prime, 0, 0)),
-                dit: (0..log2n)
-                    .map(|h| slots.push(&p_block(half, h, prime, 0, 0)))
-                    .collect(),
-            });
-        }
+        let half = n / 2;
+        let load_slot = block(n, 0);
+        let dif_slots: Vec<_> = (0..log2n).rev().map(|h| block(6 * half, h)).collect();
+        let pointwise_slot = block(3 * n, 0);
+        let dit_slots: Vec<_> = (0..log2n).map(|h| block(3 * half, h)).collect();
         let crt_slot = slots.push(&[
             n_pos as u32,
             n as u32,
@@ -337,22 +319,31 @@ impl HugeMul {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             );
             queue.write_buffer(&params, 0, bytemuck::cast_slice(&slots.words));
+            let twiddles = make(
+                "twiddles",
+                tables.len(),
+                storage | wgpu::BufferUsages::COPY_DST,
+            );
+            queue.write_buffer(&twiddles, 0, bytemuck::cast_slice(&tables));
             Buffers {
                 params,
                 input_a: make("a", lens.0, storage | wgpu::BufferUsages::COPY_DST),
                 input_b: make("b", lens.1, storage | wgpu::BufferUsages::COPY_DST),
-                residues: [
-                    make("residues 0", n, storage),
-                    make("residues 1", n, storage),
-                    make("residues 2", n, storage),
+                a: [
+                    make("a mod p0", n, storage),
+                    make("a mod p1", n, storage),
+                    make("a mod p2", n, storage),
                 ],
-                scratch: make(
-                    "scratch and result",
-                    n.max(n_pos),
-                    storage | wgpu::BufferUsages::COPY_SRC,
-                ),
-                forward_table: make("forward twiddles", n / 2, storage),
-                inverse_table: make("inverse twiddles", n / 2, storage),
+                b: [
+                    make(
+                        "b mod p0, then the result",
+                        n.max(n_pos),
+                        storage | wgpu::BufferUsages::COPY_SRC,
+                    ),
+                    make("b mod p1", n, storage),
+                    make("b mod p2", n, storage),
+                ],
+                twiddles,
                 carries: make("carry bits", n_pos.div_ceil(32), storage),
                 summaries: make("carry summaries", chunks, storage),
                 staging: make(
@@ -364,118 +355,73 @@ impl HugeMul {
         })
         .await?;
 
-        // The steps of every submission, in order. One submission per transform keeps every
-        // submission short (no watchdog trips on a slow device), and a wait after each prime bounds
-        // what is queued and surfaces a failure there.
-        let mut recorded: Vec<(Vec<Step<'_>>, Option<&'static str>, bool)> = Vec::new();
-        for (i, plan) in plans.iter().enumerate() {
-            let res = &buffers.residues[i];
-            let half = (n / 2) as u64;
-            let half_grid = grid(half);
-            let full_grid = grid(n as u64);
-            recorded.push((
-                vec![
-                    Step {
-                        stage: Stage::Twiddles,
-                        buffers: vec![&buffers.forward_table],
-                        slot: plan.twiddles[0],
-                        grid: half_grid,
-                    },
-                    Step {
-                        stage: Stage::Twiddles,
-                        buffers: vec![&buffers.inverse_table],
-                        slot: plan.twiddles[1],
-                        grid: half_grid,
-                    },
-                    Step {
-                        stage: Stage::Load,
-                        buffers: vec![&buffers.input_a, res],
-                        slot: plan.load[0],
-                        grid: full_grid,
-                    },
-                    Step {
-                        stage: Stage::Load,
-                        buffers: vec![&buffers.input_b, &buffers.scratch],
-                        slot: plan.load[1],
-                        grid: full_grid,
-                    },
-                ],
-                None,
-                false,
-            ));
-            for (target, what) in [
-                (res, "forward transform of a"),
-                (&buffers.scratch, "forward transform of b"),
-            ] {
-                let steps = plan
-                    .dif
-                    .iter()
-                    .map(|&slot| Step {
-                        stage: Stage::Dif,
-                        buffers: vec![target, &buffers.forward_table],
-                        slot,
-                        grid: half_grid,
-                    })
-                    .collect();
-                recorded.push((steps, Some(what), false));
-            }
-            let mut steps = vec![Step {
-                stage: Stage::Pointwise,
-                buffers: vec![res, &buffers.scratch],
-                slot: plan.pointwise,
-                grid: full_grid,
-            }];
-            steps.extend(plan.dit.iter().map(|&slot| Step {
-                stage: Stage::Dit,
-                buffers: vec![res, &buffers.inverse_table],
-                slot,
-                grid: half_grid,
-            }));
-            recorded.push((steps, None, true));
-        }
-
+        // The steps of every submission, in order: the forward transforms, the pointwise product
+        // with the inverse transforms, and the reconstruction. Splitting keeps every submission short
+        // (no watchdog trips on a slow device) and names the failing part in an error.
+        let [a0, a1, a2] = &buffers.a;
+        let [b0, b1, b2] = &buffers.b;
+        let tw = &buffers.twiddles;
+        let mut forward = vec![Step {
+            stage: Stage::Load,
+            buffers: vec![&buffers.input_a, &buffers.input_b, a0, a1, a2, b0, b1, b2],
+            slot: load_slot,
+            grid: grid(n as u64),
+        }];
+        forward.extend(dif_slots.iter().map(|&slot| Step {
+            stage: Stage::Dif,
+            buffers: vec![a0, a1, a2, b0, b1, b2, tw],
+            slot,
+            grid: grid(6 * half as u64),
+        }));
+        let mut inverse = vec![Step {
+            stage: Stage::Pointwise,
+            buffers: vec![a0, a1, a2, b0, b1, b2],
+            slot: pointwise_slot,
+            grid: grid(3 * n as u64),
+        }];
+        inverse.extend(dit_slots.iter().map(|&slot| Step {
+            stage: Stage::Dit,
+            buffers: vec![a0, a1, a2, tw],
+            slot,
+            grid: grid(3 * half as u64),
+        }));
         let chunk_grid = grid(chunks as u64);
-        recorded.push((
-            vec![
-                Step {
-                    stage: Stage::Crt,
-                    buffers: vec![
-                        &buffers.residues[0],
-                        &buffers.residues[1],
-                        &buffers.residues[2],
-                        &buffers.scratch,
-                        &buffers.carries,
-                    ],
-                    slot: crt_slot,
-                    grid: grid(n_pos as u64),
-                },
-                Step {
-                    stage: Stage::CarryChunks,
-                    buffers: vec![&buffers.scratch, &buffers.carries, &buffers.summaries],
-                    slot: carry_slots[0],
-                    grid: chunk_grid,
-                },
-                Step {
-                    stage: Stage::CarryScan,
-                    buffers: vec![&buffers.summaries],
-                    slot: carry_slots[1],
-                    grid: (1, 1),
-                },
-                Step {
-                    stage: Stage::CarryApply,
-                    buffers: vec![&buffers.scratch, &buffers.carries, &buffers.summaries],
-                    slot: carry_slots[2],
-                    grid: chunk_grid,
-                },
-            ],
-            None,
-            false,
-        ));
+        let reconstruct = vec![
+            Step {
+                stage: Stage::Crt,
+                buffers: vec![a0, a1, a2, b0, &buffers.carries],
+                slot: crt_slot,
+                grid: grid(n_pos as u64),
+            },
+            Step {
+                stage: Stage::CarryChunks,
+                buffers: vec![b0, &buffers.carries, &buffers.summaries],
+                slot: carry_slots[0],
+                grid: chunk_grid,
+            },
+            Step {
+                stage: Stage::CarryScan,
+                buffers: vec![&buffers.summaries],
+                slot: carry_slots[1],
+                grid: (1, 1),
+            },
+            Step {
+                stage: Stage::CarryApply,
+                buffers: vec![b0, &buffers.carries, &buffers.summaries],
+                slot: carry_slots[2],
+                grid: chunk_grid,
+            },
+        ];
+        let recorded: Vec<(Vec<Step<'_>>, Option<&'static str>)> = vec![
+            (forward, Some("forward transforms")),
+            (inverse, Some("inverse transforms")),
+            (reconstruct, Some("reconstruction")),
+        ];
 
         let submissions = guarded(device, "huge multiply bind groups", || {
             recorded
                 .iter()
-                .map(|(steps, context, wait)| Submission {
+                .map(|(steps, context)| Submission {
                     dispatches: steps
                         .iter()
                         .map(|step| {
@@ -487,7 +433,6 @@ impl HugeMul {
                         })
                         .collect(),
                     context: *context,
-                    wait: *wait,
                 })
                 .collect::<Vec<_>>()
         })
@@ -503,7 +448,7 @@ impl HugeMul {
     }
 
     /// Timing only, for `examples/hugemul_probe.rs`: records the dispatches of `reps` products of
-    /// `lens` limbs back to back, with no wait between them (a multiply waits after each prime), and
+    /// `lens` limbs back to back, with no wait between them (a multiply waits for its result), and
     /// waits once at the end. Nothing is uploaded or read back, so the result is meaningless. With
     /// `idle`, the first word of every parameter block (the count every stage bounds its work by) is
     /// zero for the run, so every workgroup returns at once: the same dispatches, grids and bind
@@ -616,10 +561,11 @@ type Dispatch = (Stage, wgpu::BindGroup, (u32, u32));
 
 /// The work of one product size, built once and reused while the size repeats.
 ///
-/// The bind groups are what matters: a multiply records `9 log2 n + 19` dispatches, each with its own
-/// bind group. Creating and freeing that many per product made the NVIDIA Vulkan driver spin at process
-/// exit, for longer than linearly in the number of products (16 s after 10,000 products of 679 limbs
-/// on an RTX 4070); reused, they cost nothing there.
+/// The bind groups are what matters: a multiply records `2 log2 n + 6` dispatches (`9 log2 n + 19`
+/// before the primes shared their dispatches), each with its own bind group. Creating and freeing
+/// that many per product made the NVIDIA Vulkan driver spin at process exit, for longer than
+/// linearly in the number of products (16 s after 10,000 products of 679 limbs on an RTX 4070);
+/// reused, they cost nothing there.
 struct Plan {
     /// The operand lengths the plan was built for.
     lens: (usize, usize),
@@ -636,8 +582,6 @@ struct Submission {
     dispatches: Vec<Dispatch>,
     /// What the submission does, for its error message.
     context: Option<&'static str>,
-    /// Whether to wait for the device after it.
-    wait: bool,
 }
 
 /// Every device buffer of one multiply.
@@ -645,11 +589,13 @@ struct Buffers {
     params: wgpu::Buffer,
     input_a: wgpu::Buffer,
     input_b: wgpu::Buffer,
-    residues: [wgpu::Buffer; 3],
-    /// The second operand's transform, then (after the reconstruction) the result.
-    scratch: wgpu::Buffer,
-    forward_table: wgpu::Buffer,
-    inverse_table: wgpu::Buffer,
+    /// The first operand modulo each prime, transformed, multiplied and transformed back.
+    a: [wgpu::Buffer; 3],
+    /// The second operand modulo each prime and its transform; the first, after the
+    /// reconstruction, holds the result.
+    b: [wgpu::Buffer; 3],
+    /// [`twiddle_tables`], written once per plan.
+    twiddles: wgpu::Buffer,
     carries: wgpu::Buffer,
     summaries: wgpu::Buffer,
     staging: wgpu::Buffer,
