@@ -21,8 +21,11 @@ fn check_size(cfg: KernelConfig, squarings: u32) {
     let sparse = (BigUint::one() << (bits - 1)) + 1u32;
     values.push((sparse.clone(), &sparse - 1u32));
     let batch = Batch::from_values_n(&values, limbs);
-    let result =
-        pollster::block_on(run_async(&gpu, cfg, &batch, squarings, 1)).expect("run failed");
+    let Some(result) = common::run_or_skip_compile_failure(&format!("{cfg:?}"), || {
+        pollster::block_on(run_async(&gpu, cfg, &batch, squarings, 1))
+    }) else {
+        return;
+    };
     for (i, (n, x0)) in values.iter().enumerate() {
         let got_limbs = &result.x[i * limbs..(i + 1) * limbs];
         assert!(
@@ -99,6 +102,41 @@ const SIZES32: &[(u32, u32)] = &[
     (8, 24),
     (8, 64),
 ];
+
+/// The error CI's macOS runner returned for the 264-limb kernel (userInfo elided).
+const METAL_COMPILE_FAILURE: &str = "compute pipeline for KernelConfig { tpi: 4, wg: 64, variant: Unrolled, limbs: 264, scheme: Limb13, squaring: Symmetric, packing: Limbs } rejected: Validation Error\n\nCaused by:\n  In Device::create_compute_pipeline, label = 'mont'\n    Internal error in ShaderStages { features_webgpu: ShaderStagesWebGPU(COMPUTE), features_wgpu: ShaderStagesWGPU(0x0) } shader: new_compute_pipeline_state: NSError { code: 2, localizedDescription: \"Compilation failed\", domain: \"CompilerError\", .. }\n";
+
+#[test]
+fn only_a_platform_compiler_failure_is_retried_or_skipped() {
+    assert!(common::is_platform_compile_failure(METAL_COMPILE_FAILURE));
+    for other in [
+        "compute pipeline for KernelConfig { .. } rejected: Validation Error",
+        "shader module for KernelConfig { .. } rejected: Validation Error: Compilation failed",
+        "buffer creation rejected: Parent device is lost",
+        "instance 3: wrong value",
+    ] {
+        assert!(!common::is_platform_compile_failure(other), "{other}");
+    }
+    // A compile failure that clears is retried and its result used, and no skip is recorded.
+    let mut calls = 0;
+    let got = common::run_or_skip_compile_failure("retry", || {
+        calls += 1;
+        if calls < common::COMPILE_ATTEMPTS {
+            Err(METAL_COMPILE_FAILURE.to_string())
+        } else {
+            Ok(calls)
+        }
+    });
+    assert_eq!(got, Some(common::COMPILE_ATTEMPTS));
+}
+
+#[test]
+#[should_panic(expected = "device is lost")]
+fn any_other_error_still_fails_the_run() {
+    common::run_or_skip_compile_failure::<()>("other", || {
+        Err("buffer creation rejected: Parent device is lost".into())
+    });
+}
 
 #[test]
 fn limb32_size_classes_match_oracle() {
