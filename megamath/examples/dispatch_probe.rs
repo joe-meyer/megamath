@@ -39,8 +39,8 @@ enum Mode {
 #[derive(Clone, Copy)]
 enum Kind {
     Load,
-    Butterfly { wide: bool },
-    Square { wide: bool },
+    Butterfly,
+    Square,
     Carry1,
     Carry2,
 }
@@ -51,13 +51,23 @@ fn grid(threads: u64) -> (u32, u32) {
     (x as u32, groups.div_ceil(x) as u32)
 }
 
+/// Both fields in one dispatch, as `kernel::mersenne` splits it: invocation `i < count / 2` calls
+/// `{f}31(i)`, the rest `{f}61(i - count / 2)`.
+fn by_field(f: &str) -> String {
+    format!(
+        "    let half = prm.count / 2u;
+    if (i < half) {{ {f}31(i); }} else {{ {f}61(i - half); }}"
+    )
+}
+
 /// Stand-in WGSL for one stage: the same bindings (types, access) as the real stage.
 fn source(kind: Kind, mode: Mode) -> String {
     let (decls, body) = match kind {
         Kind::Load => (
             "@group(0) @binding(1) var<storage, read> words: array<i32>;
 @group(0) @binding(2) var<storage, read_write> f31: array<u32>;
-@group(0) @binding(3) var<storage, read_write> f61: array<u64>;",
+@group(0) @binding(3) var<storage, read_write> f61: array<u64>;"
+                .to_string(),
             "    let d = words[i] ^ i32(prm.zero);
     f31[2u * i] = u32(d);
     f31[2u * i + 1u] = prm.zero;
@@ -65,52 +75,60 @@ fn source(kind: Kind, mode: Mode) -> String {
     f61[2u * i + 1u] = u64(prm.zero);"
                 .to_string(),
         ),
-        Kind::Butterfly { wide, .. } => (
-            if wide {
-                "@group(0) @binding(1) var<storage, read_write> data: array<u64>;
-@group(0) @binding(2) var<storage, read> tab: array<u64>;"
-            } else {
-                "@group(0) @binding(1) var<storage, read_write> data: array<u32>;
-@group(0) @binding(2) var<storage, read> tab: array<u32>;"
-            },
-            format!(
-                "    let h = 1u << prm.log2h;
+        // Both fields in one dispatch, split by invocation as in the real stages.
+        Kind::Butterfly => {
+            let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
+@group(0) @binding(2) var<storage, read> tab31: array<u32>;
+@group(0) @binding(3) var<storage, read_write> data61: array<u64>;
+@group(0) @binding(4) var<storage, read> tab61: array<u64>;"
+                .to_string();
+            for (q, w) in [("31", "u32"), ("61", "u64")] {
+                decls.push_str(&format!(
+                    "
+fn butterfly{q}(i: u32) {{
+    let h = 1u << prm.log2h;
     let j = i & (h - 1u);
     let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
     let i1 = i0 + h;
     let t = j << (prm.log2n - 1u - prm.log2h);
     let z = {w}(prm.zero);
-    let wre = tab[2u * t] & z;
-    let wim = tab[2u * t + 1u] & z;
-    let ure = data[2u * i0];
-    let uim = data[2u * i0 + 1u];
-    let vre = data[2u * i1];
-    let vim = data[2u * i1 + 1u];
-    data[2u * i0] = ure ^ wre;
-    data[2u * i0 + 1u] = uim ^ wim;
-    data[2u * i1] = vre ^ wre;
-    data[2u * i1 + 1u] = vim ^ wim;",
-                w = if wide { "u64" } else { "u32" }
-            ),
-        ),
-        Kind::Square { wide } => (
-            if wide {
-                "@group(0) @binding(1) var<storage, read_write> data: array<u64>;"
-            } else {
-                "@group(0) @binding(1) var<storage, read_write> data: array<u32>;"
-            },
-            format!(
-                "    let z = {w}(prm.zero);
-    data[2u * i] = data[2u * i] ^ z;
-    data[2u * i + 1u] = data[2u * i + 1u] ^ z;",
-                w = if wide { "u64" } else { "u32" }
-            ),
-        ),
+    let wre = tab{q}[2u * t] & z;
+    let wim = tab{q}[2u * t + 1u] & z;
+    let ure = data{q}[2u * i0];
+    let uim = data{q}[2u * i0 + 1u];
+    let vre = data{q}[2u * i1];
+    let vim = data{q}[2u * i1 + 1u];
+    data{q}[2u * i0] = ure ^ wre;
+    data{q}[2u * i0 + 1u] = uim ^ wim;
+    data{q}[2u * i1] = vre ^ wre;
+    data{q}[2u * i1 + 1u] = vim ^ wim;
+}}"
+                ));
+            }
+            (decls, by_field("butterfly"))
+        }
+        Kind::Square => {
+            let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
+@group(0) @binding(2) var<storage, read_write> data61: array<u64>;"
+                .to_string();
+            for (q, w) in [("31", "u32"), ("61", "u64")] {
+                decls.push_str(&format!(
+                    "
+fn square{q}(i: u32) {{
+    let z = {w}(prm.zero);
+    data{q}[2u * i] = data{q}[2u * i] ^ z;
+    data{q}[2u * i + 1u] = data{q}[2u * i + 1u] ^ z;
+}}"
+                ));
+            }
+            (decls, by_field("square"))
+        }
         Kind::Carry1 => (
             "@group(0) @binding(1) var<storage, read> f31: array<u32>;
 @group(0) @binding(2) var<storage, read> f61: array<u64>;
 @group(0) @binding(3) var<storage, read_write> words: array<i32>;
-@group(0) @binding(4) var<storage, read_write> carries: array<i64>;",
+@group(0) @binding(4) var<storage, read_write> carries: array<i64>;"
+                .to_string(),
             format!(
                 "    let j0 = i * {CARRY_CHUNK}u;
     let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
@@ -126,7 +144,8 @@ fn source(kind: Kind, mode: Mode) -> String {
         Kind::Carry2 => (
             "@group(0) @binding(1) var<storage, read_write> words: array<i32>;
 @group(0) @binding(2) var<storage, read> carries: array<i64>;
-@group(0) @binding(3) var<storage, read_write> flag: array<u32>;",
+@group(0) @binding(3) var<storage, read_write> flag: array<u32>;"
+                .to_string(),
             format!(
                 "    let chunks = (prm.n + {CARRY_CHUNK}u - 1u) / {CARRY_CHUNK}u;
     let carry = carries[(i + chunks - 1u) % chunks];
@@ -204,7 +223,8 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
         b
     };
     let full = params(n, 0);
-    let halves: Vec<wgpu::Buffer> = (0..log2n).map(|h| params(n / 2, h)).collect();
+    let stages: Vec<wgpu::Buffer> = (0..log2n).map(|h| params(n, h)).collect();
+    let double = params(2 * n, 0);
     let per_chunk = params(chunks, 0);
 
     let mut cache: Vec<(String, wgpu::ComputePipeline)> = Vec::new();
@@ -255,19 +275,14 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
     };
 
     let mut steps = vec![step(Kind::Load, &full, &[&words, &f31, &f61], n)];
-    for (data, fwd, inv, wide) in [
-        (&f31, &tabs[0], &tabs[1], false),
-        (&f61, &tabs[2], &tabs[3], true),
-    ] {
-        for h in (0..log2n).rev() {
-            let k = Kind::Butterfly { wide };
-            steps.push(step(k, &halves[h as usize], &[data, fwd], n / 2));
-        }
-        steps.push(step(Kind::Square { wide }, &full, &[data], n));
-        for h in 0..log2n {
-            let k = Kind::Butterfly { wide };
-            steps.push(step(k, &halves[h as usize], &[data, inv], n / 2));
-        }
+    let fwd = [&f31, &tabs[0], &f61, &tabs[2]];
+    let inv = [&f31, &tabs[1], &f61, &tabs[3]];
+    for h in (0..log2n).rev() {
+        steps.push(step(Kind::Butterfly, &stages[h as usize], &fwd, n));
+    }
+    steps.push(step(Kind::Square, &double, &[&f31, &f61], 2 * n));
+    for h in 0..log2n {
+        steps.push(step(Kind::Butterfly, &stages[h as usize], &inv, n));
     }
     steps.push(step(
         Kind::Carry1,

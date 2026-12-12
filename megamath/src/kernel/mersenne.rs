@@ -119,24 +119,19 @@ fn split(hi: i64, lo: i64, b: u32) -> Split {
 }
 ";
 
-/// One stage of the engine.
+/// One stage of the engine. The transform stages work in both fields in one dispatch: the first half
+/// of the invocations in GF(M31^2), the second half in GF(M61^2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     /// Words to both fields, weighted. `count = n`. Bindings: `words` (read), `f31`, `f61`.
     Load,
-    /// One decimation-in-frequency stage of half-size `2^log2h` in GF(M31^2). `count = n / 2`.
-    /// Bindings: `data`, `tab` (read).
-    Dif31,
-    /// Squares every element in GF(M31^2). `count = n`. Binding: `data`.
-    Square31,
-    /// One decimation-in-time stage in GF(M31^2). As `Dif31`.
-    Dit31,
-    /// As `Dif31`, in GF(M61^2).
-    Dif61,
-    /// As `Square31`, in GF(M61^2).
-    Square61,
-    /// As `Dit31`, in GF(M61^2).
-    Dit61,
+    /// One decimation-in-frequency stage of half-size `2^log2h` in both fields: `n / 2` butterflies
+    /// in each, so `count = n`. Bindings: `data31`, `tab31` (read), `data61`, `tab61` (read).
+    Dif,
+    /// Squares every element of both fields. `count = 2 n`. Bindings: `data31`, `data61`.
+    Square,
+    /// One decimation-in-time stage in both fields. As `Dif`.
+    Dit,
     /// Unweight, CRT and carry pass 1, per chunk. `count = chunks`. Bindings: `f31` (read), `f61`
     /// (read), `words`, `carries`.
     Carry1,
@@ -147,14 +142,11 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in the order one squaring first uses them.
-    pub const ALL: [Stage; 9] = [
+    pub const ALL: [Stage; 6] = [
         Stage::Load,
-        Stage::Dif31,
-        Stage::Square31,
-        Stage::Dit31,
-        Stage::Dif61,
-        Stage::Square61,
-        Stage::Dit61,
+        Stage::Dif,
+        Stage::Square,
+        Stage::Dit,
         Stage::Carry1,
         Stage::Carry2,
     ];
@@ -163,12 +155,9 @@ impl Stage {
     pub fn name(self) -> &'static str {
         match self {
             Stage::Load => "mersenne load",
-            Stage::Dif31 => "mersenne dif31",
-            Stage::Square31 => "mersenne square31",
-            Stage::Dit31 => "mersenne dit31",
-            Stage::Dif61 => "mersenne dif61",
-            Stage::Square61 => "mersenne square61",
-            Stage::Dit61 => "mersenne dit61",
+            Stage::Dif => "mersenne dif",
+            Stage::Square => "mersenne square",
+            Stage::Dit => "mersenne dit",
             Stage::Carry1 => "mersenne carry1",
             Stage::Carry2 => "mersenne carry2",
         }
@@ -178,8 +167,8 @@ impl Stage {
     pub fn bindings(self) -> &'static [&'static str] {
         match self {
             Stage::Load => &["words", "f31", "f61"],
-            Stage::Dif31 | Stage::Dit31 | Stage::Dif61 | Stage::Dit61 => &["data", "tab"],
-            Stage::Square31 | Stage::Square61 => &["data"],
+            Stage::Dif | Stage::Dit => &["data31", "tab31", "data61", "tab61"],
+            Stage::Square => &["data31", "data61"],
             Stage::Carry1 => &["f31", "f61", "words", "carries"],
             Stage::Carry2 => &["words", "carries", "flag"],
         }
@@ -206,12 +195,9 @@ impl Stage {
     f61[2u * i + 1u] = u64(0u);"
                     .to_string(),
             ),
-            Stage::Dif31 => butterfly("31", "u32", false),
-            Stage::Dit31 => butterfly("31", "u32", true),
-            Stage::Dif61 => butterfly("61", "u64", false),
-            Stage::Dit61 => butterfly("61", "u64", true),
-            Stage::Square31 => square("31", "u32"),
-            Stage::Square61 => square("61", "u64"),
+            Stage::Dif => butterflies(false),
+            Stage::Dit => butterflies(true),
+            Stage::Square => square(),
             Stage::Carry1 => (
                 "@group(0) @binding(1) var<storage, read> f31: array<u32>;
 @group(0) @binding(2) var<storage, read> f61: array<u64>;
@@ -267,53 +253,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     }
 }
 
-/// A radix-2 stage of half-size `2^log2h` (twin of `arith::mersenne::{forward, inverse}`): the pair
-/// `(i0, i0 + h)`, twiddle `w^(j n / 2h)`.
-fn butterfly(q: &str, word: &str, dit: bool) -> (String, String) {
-    let decls = format!(
-        "@group(0) @binding(1) var<storage, read_write> data: array<{word}>;
-@group(0) @binding(2) var<storage, read> tab: array<{word}>;"
-    );
-    let step = if dit {
-        format!(
-            "    let v = cmul{q}(C{q}(data[2u * i1], data[2u * i1 + 1u]), w);
+/// Both fields' work in one dispatch of `count` invocations: invocation `i < count / 2` calls
+/// `{f}31(i)`, the rest `{f}61(i - count / 2)`. `count / 2` is `n / 2` or `n`, a multiple of
+/// [`WORKGROUP`] once `n >= 512`, so then every workgroup works in one field and the branch never
+/// splits a workgroup (below that it may, which is only slower).
+fn by_field(f: &str) -> String {
+    format!(
+        "    let half = prm.count / 2u;
+    if (i < half) {{ {f}31(i); }} else {{ {f}61(i - half); }}"
+    )
+}
+
+/// A radix-2 stage of half-size `2^log2h` in both fields (twin of `arith::mersenne::{forward,
+/// inverse}`): in each, the pair `(i0, i0 + h)`, twiddle `w^(j n / 2h)`.
+fn butterflies(dit: bool) -> (String, String) {
+    let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
+@group(0) @binding(2) var<storage, read> tab31: array<u32>;
+@group(0) @binding(3) var<storage, read_write> data61: array<u64>;
+@group(0) @binding(4) var<storage, read> tab61: array<u64>;
+"
+    .to_string();
+    for q in ["31", "61"] {
+        let step = if dit {
+            format!(
+                "    let v = cmul{q}(C{q}(data{q}[2u * i1], data{q}[2u * i1 + 1u]), w);
     let s = cadd{q}(u, v);
     let r = csub{q}(u, v);"
-        )
-    } else {
-        format!(
-            "    let v = C{q}(data[2u * i1], data[2u * i1 + 1u]);
+            )
+        } else {
+            format!(
+                "    let v = C{q}(data{q}[2u * i1], data{q}[2u * i1 + 1u]);
     let s = cadd{q}(u, v);
     let r = cmul{q}(csub{q}(u, v), w);"
-        )
-    };
-    let body = format!(
-        "    let h = 1u << prm.log2h;
+            )
+        };
+        decls.push_str(&format!(
+            "
+fn butterfly{q}(i: u32) {{
+    let h = 1u << prm.log2h;
     let j = i & (h - 1u);
     let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
     let i1 = i0 + h;
     let t = j << (prm.log2n - 1u - prm.log2h);
-    let w = C{q}(tab[2u * t], tab[2u * t + 1u]);
-    let u = C{q}(data[2u * i0], data[2u * i0 + 1u]);
+    let w = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+    let u = C{q}(data{q}[2u * i0], data{q}[2u * i0 + 1u]);
 {step}
-    data[2u * i0] = s.re;
-    data[2u * i0 + 1u] = s.im;
-    data[2u * i1] = r.re;
-    data[2u * i1 + 1u] = r.im;"
-    );
-    (decls, body)
+    data{q}[2u * i0] = s.re;
+    data{q}[2u * i0 + 1u] = s.im;
+    data{q}[2u * i1] = r.re;
+    data{q}[2u * i1 + 1u] = r.im;
+}}
+"
+        ));
+    }
+    (decls, by_field("butterfly"))
 }
 
-/// Squares every element (twin of the `csq` loop in `Ibdwt::square`).
-fn square(q: &str, word: &str) -> (String, String) {
-    (
-        format!("@group(0) @binding(1) var<storage, read_write> data: array<{word}>;"),
-        format!(
-            "    let c = csq{q}(C{q}(data[2u * i], data[2u * i + 1u]));
-    data[2u * i] = c.re;
-    data[2u * i + 1u] = c.im;"
-        ),
-    )
+/// Squares every element of both fields (twin of the `csq` loop in `Ibdwt::square`).
+fn square() -> (String, String) {
+    let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
+@group(0) @binding(2) var<storage, read_write> data61: array<u64>;
+"
+    .to_string();
+    for q in ["31", "61"] {
+        decls.push_str(&format!(
+            "
+fn square{q}(i: u32) {{
+    let c = csq{q}(C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
+    data{q}[2u * i] = c.re;
+    data{q}[2u * i + 1u] = c.im;
+}}
+"
+        ));
+    }
+    (decls, by_field("square"))
 }
 
 #[cfg(test)]
