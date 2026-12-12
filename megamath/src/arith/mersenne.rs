@@ -36,6 +36,9 @@ pub fn max_bits(log2n: u32) -> u32 {
 pub struct Ibdwt {
     p: u32,
     log2n: u32,
+    /// [`Ibdwt::e`] in GF(M31) and GF(M61), computed once: every weight needs it.
+    e31: u32,
+    e61: u32,
 }
 
 /// Twiddle tables of one field: `w^j` and `w^-j` for `j < n / 2`, `w` a primitive `n`-th root of unity.
@@ -44,6 +47,17 @@ pub struct Twiddles {
     pub forward: Vec<Complex>,
     /// `w^-j`, for the inverse transform.
     pub inverse: Vec<Complex>,
+}
+
+/// `2^-log2n mod q`, by Fermat (`q` is prime).
+fn inverse_of_n(f: Mersenne, log2n: u32) -> u32 {
+    let q = u64::from(f.q());
+    let two_n = (0..log2n).fold(1u64, |a, _| a * 2 % q);
+    let mut r = 1u64;
+    for _ in 0..q - 2 {
+        r = r * two_n % q;
+    }
+    r as u32
 }
 
 impl Ibdwt {
@@ -78,7 +92,12 @@ impl Ibdwt {
                 max_bits(log2n)
             ));
         }
-        Ok(Ibdwt { p, log2n })
+        Ok(Ibdwt {
+            p,
+            log2n,
+            e31: inverse_of_n(M31, log2n),
+            e61: inverse_of_n(M61, log2n),
+        })
     }
 
     /// The exponent `p` of `2^p - 1`.
@@ -118,13 +137,8 @@ impl Ibdwt {
 
     /// `e = n^-1 mod q`: in GF(M_q), `(2^e)^n = 2`.
     pub fn e(&self, f: Mersenne) -> u32 {
-        let q = u64::from(f.q());
-        let two_n = (0..self.log2n).fold(1u64, |a, _| a * 2 % q);
-        let mut r = 1u64;
-        for _ in 0..q - 2 {
-            r = r * two_n % q;
-        }
-        r as u32
+        // M31 and M61 are the only fields there are.
+        if f == M31 { self.e31 } else { self.e61 }
     }
 
     /// The weight of word `j` in `f`, as a left rotation: `(s_j e) mod q`.

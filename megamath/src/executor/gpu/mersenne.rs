@@ -37,6 +37,29 @@ fn grid(threads: u64) -> (u32, u32) {
     (x as u32, groups.div_ceil(x) as u32)
 }
 
+/// Bytes of the largest buffer the engine binds: the GF(M61^2) vector, 16 bytes a point.
+fn largest_binding(t: &Ibdwt) -> u64 {
+    16 * t.n() as u64
+}
+
+/// An error, before anything is allocated, if the largest buffer exceeds the adapter's limits (the
+/// defaults allow 2^23 points exactly; some adapters allow less).
+fn check_limits(limits: &wgpu::Limits, t: &Ibdwt) -> Result<(), String> {
+    let need = largest_binding(t);
+    let limit = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    if need > limit {
+        return Err(format!(
+            "2^{} - 1 needs a transform of 2^{} points, whose GF(M61^2) vector is {need} bytes, but \
+             the adapter binds at most {limit} bytes in one storage buffer",
+            t.p(),
+            t.log2n()
+        ));
+    }
+    Ok(())
+}
+
 /// A dispatch recorded once and replayed by every squaring.
 struct Recorded {
     pipeline: wgpu::ComputePipeline,
@@ -89,6 +112,7 @@ impl MersenneEngine {
             ));
         }
         let t = Ibdwt::new(p)?;
+        check_limits(&gpu.device.limits(), &t)?;
         gpu.check_health()?;
         Self::build(gpu, t).await.map_err(|e| gpu.explain(e))
     }
@@ -131,6 +155,8 @@ impl MersenneEngine {
         let stage_slots: Vec<(u64, u64)> = (0..log2n).map(|h| slot(n / 2, h)).collect();
         let chunk_slot = slot(chunks, 0);
 
+        // Millions of sequential multiplies on this thread at the largest lengths: fine natively, the
+        // only target (the engine needs `SHADER_INT64`), but not a pattern for wasm-reachable code.
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let storage = wgpu::BufferUsages::STORAGE;
         let n64 = n as u64;
@@ -443,4 +469,25 @@ pub async fn prp3_async(
         progress(done, total);
     }
     Ok(engine.ibdwt().value(&last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_largest_transform_fits_the_default_limits_and_a_smaller_limit_is_an_error() {
+        let t = Ibdwt::with_log2n(250_000_000, 23).expect("a 2^23-point transform");
+        let defaults = wgpu::Limits::default();
+        assert_eq!(check_limits(&defaults, &t), Ok(()));
+        let small = wgpu::Limits {
+            max_storage_buffer_binding_size: 64 << 20,
+            ..defaults
+        };
+        let err = check_limits(&small, &t).expect_err("128 MiB does not fit 64 MiB");
+        assert!(
+            err.contains("2^23 points") && err.contains("67108864"),
+            "{err}"
+        );
+    }
 }

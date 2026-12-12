@@ -140,6 +140,10 @@ fn main() {
             digits.first().copied().unwrap_or(0),
             secs * 1000.0 / p as f64
         );
+        println!(
+            "  not verified: the engine checks only its carry flag, so a wrong value that stays in range \
+             (a GPU or driver fault) gives a wrong verdict; no Gerbicz-Li check yet"
+        );
         return;
     }
     let cpu_only = args.iter().any(|a| a == "--cpu");
