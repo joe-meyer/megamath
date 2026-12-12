@@ -163,7 +163,9 @@ fn main() {
     pollster::block_on(async {
         println!("32-bit Montgomery multiply (p = {P}), {THREADS} threads x {ITERS} iterations:");
         if gpu.has_int64 {
-            rate(&gpu, "native (u64 product)", template("", NATIVE_MMUL)).await;
+            // naga accepts `u64` only after `enable wgpu_int64;`, which must open the module.
+            let src = format!("enable wgpu_int64;\n{}", template("", NATIVE_MMUL));
+            rate(&gpu, "native (u64 product)", src).await;
         } else {
             println!("  native (u64 product): adapter lacks SHADER_INT64");
         }

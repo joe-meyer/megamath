@@ -1,7 +1,7 @@
 mod common;
 use megamath::arith::hugeint::limbs as host;
 use megamath::executor::gpu::limb_ops::run_batch_async;
-use megamath::kernel::limb_ops::{BatchOp, LimbOpsScheme, batch_kernel, library};
+use megamath::kernel::limb_ops::{BatchOp, LimbOpsScheme, batch_kernel, directives, library};
 use megamath::scheme::Caps;
 use megamath_support::XorShift64;
 use num_bigint::{BigInt, BigUint};
@@ -265,7 +265,10 @@ fn every_generated_source_validates_with_exactly_its_schemes_capabilities() {
         let lib = library(scheme, &[(4, 4)], &[(3, 5)], &[4]).unwrap();
         // A library on its own has no entry point; wrap it so the validator sees a complete module.
         validates(
-            &format!("{lib}\n@compute @workgroup_size(1) fn main() {{}}\n"),
+            &format!(
+                "{}{lib}\n@compute @workgroup_size(1) fn main() {{}}\n",
+                directives(scheme)
+            ),
             scheme.requires(),
         )
         .unwrap();

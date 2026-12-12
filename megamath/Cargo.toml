@@ -18,10 +18,11 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 num-bigint = "0.5"
 num-traits = "0.2"
 web-time = "1"
-# Pinned to wgpu trunk for gfx-rs/wgpu#10265 (merged 2026-10-10): the web backend maps the browser's
-# `subgroups` feature to `Features::SUBGROUP`, which the browser build needs. Released wgpu 30.0.2 lacks it.
-# Go back to a crates.io version (`wgpu = "31"` or the first release with #10265) once one ships.
-wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163" }
+# Pinned to wgpu trunk for gfx-rs/wgpu#11155 (merged 2026-12-08): WGSL that uses `u64`/`i64` must start
+# with `enable wgpu_int64;`, which our 32-bit-limb kernels now emit and released wgpu 31.0.1 rejects.
+# Go back to a crates.io version (the first release after 31.0.1 with #11155) once one ships, and move
+# the `naga` dev-dependency in megamath/Cargo.toml with it.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "866211c609bb0c2021de2e0d6cbe76889eded92f" }
 
 # Only for `Gpu::open`, which holds the open lock while it blocks on `open_async` (a browser cannot
 # block, so it gets none). Everything else in this crate is async; callers block themselves.
@@ -35,4 +36,5 @@ megamath = { path = ".", features = ["fault-injection"] }
 # Test ground truth (exact references and random generators); never used at run time.
 megamath-support = { path = "../tests/support" }
 ash = "0.38"
-naga = { version = "30.0.2", features = ["wgsl-in", "spv-out"] }
+# The naga that the pinned wgpu uses (same commit), so `pipeline_stats` writes the SPIR-V wgpu would.
+naga = { git = "https://github.com/gfx-rs/wgpu", rev = "866211c609bb0c2021de2e0d6cbe76889eded92f", features = ["wgsl-in", "spv-out"] }

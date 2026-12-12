@@ -15,6 +15,11 @@ mod unrolledsq;
 
 const TEMPLATE: &str = include_str!("mont.wgsl");
 
+/// The directive every native module that uses `u64` or `i64` must start with: naga accepts 64-bit
+/// integer types only after `enable wgpu_int64;` (gfx-rs/wgpu#11155), and only on a device with
+/// `wgpu::Features::SHADER_INT64`. Browsers reject it, as they reject 64-bit integers.
+pub(crate) const ENABLE_INT64: &str = "enable wgpu_int64;\n";
+
 /// Scalar helpers for TPI = 1: no cross-lane traffic at all.
 const SCALAR_HELPERS: &str = "
 fn bcast(v: u32, src_lane: u32, base: u32) -> u32 { return v; }
@@ -42,7 +47,7 @@ pub enum Variant {
 
 /// Where the generated WGSL will run. Browsers require `enable subgroups;`, and Chrome's uniformity
 /// analysis cannot prove the loop exits uniform, so the browser prelude also switches that
-/// diagnostic off. naga 30 (native wgpu) rejects `enable subgroups;` as unimplemented (the subgroup
+/// diagnostic off. Native naga (wgpu 31 and the pinned trunk) rejects `enable subgroups;` as unimplemented (the subgroup
 /// built-ins need no directive there and are gated by `wgpu::Features::SUBGROUP` at device
 /// creation), so native source has no prelude.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

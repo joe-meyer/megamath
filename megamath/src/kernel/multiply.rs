@@ -87,9 +87,9 @@ impl Stage {
         }
     }
 
-    /// The complete shader source of the stage.
+    /// The complete shader source of the stage. It starts with `enable wgpu_int64;`.
     pub fn source(self) -> String {
-        match self {
+        let body = match self {
             Stage::Twiddles => ntt_stage(
                 "@group(0) @binding(1) var<storage, read_write> tab: array<u32>;",
                 "    var r = prm.r;
@@ -143,7 +143,8 @@ impl Stage {
             Stage::CarryChunks => format!("{CARRY_HEADER}{CARRY_CHUNKS_BODY}"),
             Stage::CarryScan => format!("{CARRY_HEADER}{CARRY_SCAN_BODY}"),
             Stage::CarryApply => format!("{CARRY_HEADER}{CARRY_APPLY_BODY}"),
-        }
+        };
+        format!("{}{body}", super::ENABLE_INT64)
     }
 }
 

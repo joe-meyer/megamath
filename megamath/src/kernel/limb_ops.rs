@@ -56,8 +56,19 @@ fn check_width(what: &str, n: u32) -> Result<(), String> {
     }
 }
 
+/// The directives a module that includes this scheme's functions must start with, before any of its
+/// own declarations: `enable wgpu_int64;` for [`LimbOpsScheme::Native32`] (naga accepts `u64` only after
+/// it), nothing for [`LimbOpsScheme::Portable16`]. [`prelude`] and [`library`] are fragments to paste
+/// into a module and cannot carry them, because WGSL allows directives only at the top.
+pub fn directives(scheme: LimbOpsScheme) -> &'static str {
+    match scheme {
+        LimbOpsScheme::Native32 => super::ENABLE_INT64,
+        LimbOpsScheme::Portable16 => "",
+    }
+}
+
 /// Defines `mm_mul32(x, y) -> vec2<u32>`: the low word (`.x`) and high word (`.y`) of the 64-bit
-/// product of two 32-bit values. Include it once per module.
+/// product of two 32-bit values. Include it once per module, which must start with [`directives`].
 pub fn prelude(scheme: LimbOpsScheme) -> String {
     match scheme {
         LimbOpsScheme::Native32 => "fn mm_mul32(x: u32, y: u32) -> vec2<u32> {
@@ -197,7 +208,8 @@ pub fn neg_fn(n: u32) -> Result<String, String> {
     ))
 }
 
-/// The [`prelude`] and every requested function with its dependencies, each defined once:
+/// The [`prelude`] and every requested function with its dependencies, each defined once (a fragment:
+/// the module it goes into must start with [`directives`]):
 /// `muls` are `(a, b)` unsigned products, `smuls` signed ones, `addsubs` widths that get
 /// `mm_add_n`, `mm_sub_n` and `mm_neg_n`.
 pub fn library(
@@ -282,7 +294,7 @@ pub fn batch_kernel(scheme: LimbOpsScheme, op: BatchOp, a: u32, b: u32) -> Resul
         BatchOp::Neg => format!("mm_neg_{a}(x)"),
     };
     let r = op.out_limbs(a, b);
-    let mut s = String::new();
+    let mut s = String::from(directives(scheme));
     let _ = writeln!(
         s,
         "struct Params {{ count: u32, pad0: u32, pad1: u32, pad2: u32 }}"

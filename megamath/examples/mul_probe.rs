@@ -65,8 +65,10 @@ fn shader(body: &str, int64: bool) -> String {
         .collect::<Vec<_>>()
         .join(" ^ ");
     let c64 = if int64 { "let c64 = u64(c);" } else { "" };
+    // naga accepts `u64` only after `enable wgpu_int64;`, which must open the module.
+    let enable = if int64 { "enable wgpu_int64;\n" } else { "" };
     format!(
-        "@group(0) @binding(0) var<storage, read_write> buf: array<u32>;
+        "{enable}@group(0) @binding(0) var<storage, read_write> buf: array<u32>;
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let c = buf[0] | 0x8000001u;
