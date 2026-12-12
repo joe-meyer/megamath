@@ -20,6 +20,32 @@ pub const TILE_WORDS: u32 = 4096;
 /// The tail transforms blocks of `2^TAIL_LOG2B` points: one block of each operand fills the tile.
 pub const TAIL_LOG2B: u32 = 11;
 
+/// The most butterfly stages one [`Stage::Dif`] or [`Stage::Dit`] pass runs. A pass's tile is `2^m`
+/// rows of `TILE_WORDS / 2^m` consecutive points, so `m <= 7` keeps every row at least 32 points:
+/// 128 bytes, whole memory transactions.
+pub const HEAD_MAX_STAGES: u32 = 7;
+
+/// The passes of the forward transforms before the tail, as `(lo, m)`: `m` stages of half-size
+/// `2^(lo + m - 1)` down to `2^lo`, first pass first. They cover half-sizes `2^b` to `2^(log2 n - 1)`
+/// with `b = min(TAIL_LOG2B, log2 n)` in as few passes of at most [`HEAD_MAX_STAGES`] stages as
+/// possible, split as evenly as possible (larger passes first). The inverse transform after the tail
+/// runs the same passes in reverse order. Empty when `log2 n <= TAIL_LOG2B`.
+pub fn head_passes(log2n: u32) -> Vec<(u32, u32)> {
+    let b = TAIL_LOG2B.min(log2n);
+    let stages = log2n - b;
+    let passes = stages.div_ceil(HEAD_MAX_STAGES);
+    let mut out = Vec::new();
+    let mut top = log2n;
+    for k in 0..passes {
+        // The first `stages % passes` passes take one stage more.
+        let m = stages / passes + u32::from(k < stages % passes);
+        out.push((top - m, m));
+        top -= m;
+    }
+    debug_assert_eq!(top, b);
+    out
+}
+
 /// Positions one invocation handles in the carry stages.
 pub const CARRY_CHUNK: u32 = 64;
 
@@ -78,9 +104,11 @@ pub enum Stage {
     /// `a_q[i] = a[i] mod p_q` and `b_q[i] = b[i] mod p_q` for `i < count = n` (0 past each operand).
     /// Bindings: 1 `src_a`, 2 `src_b` (read), 3, 4, 5 `a0, a1, a2`, 6, 7, 8 `b0, b1, b2` (read-write).
     Load,
-    /// One decimation-in-frequency stage with half-size `2^log2h` on all six transforms, `n / 2`
-    /// butterflies each (`count = 3 n`). Bindings: 1..=3 `a0..a2`, 4..=6 `b0..b2` (read-write), 7
-    /// `tw` (read, [`twiddle_tables`]).
+    /// One pass of the forward transforms on all six: the `m` decimation-in-frequency stages of
+    /// half-size `2^(lo + m - 1)` down to `2^lo` (`lo = log2h`, a pass of [`head_passes`]), in
+    /// workgroup memory. One workgroup per tile of [`TILE_WORDS`] points, `count = n / TILE_WORDS`
+    /// tiles a transform (workgroup `g` is transform `g / count`). Bindings: 1..=3 `a0..a2`, 4..=6
+    /// `b0..b2` (read-write), 7 `tw` (read, [`twiddle_tables`]).
     Dif,
     /// The transform's tail in workgroup memory: per prime and block of `2^log2h` points (`log2h =
     /// min(TAIL_LOG2B, log2n)`), the decimation-in-frequency stages of half-size below `2^log2h` on
@@ -88,8 +116,9 @@ pub enum Stage {
     /// `2^log2h`, the result in `a_q`. One workgroup per block and prime, `count = n / 2^log2h`
     /// blocks a prime (workgroup `g` is prime `g / count`). Bindings as [`Stage::Dif`].
     Tail,
-    /// One decimation-in-time stage (inverse) with half-size `2^log2h` on the three transforms of
-    /// `a` (`count = 3 n / 2`). Bindings: 1..=3 `a0..a2` (read-write), 4 `tw` (read).
+    /// One pass of the inverse transforms of `a`: the decimation-in-time stages of half-size `2^lo`
+    /// up to `2^(lo + m - 1)`, three transforms (`count` as [`Stage::Dif`]). Bindings: 1..=3
+    /// `a0..a2` (read-write), 4 `tw` (read).
     Dit,
     /// From the three scaled residues to `l` (the low word of each position's carry-free total) and
     /// the carry bit `g`. Params (16 words): `n_pos, n_len, p0, p1, p2, ninv0, ninv1, ninv2, k0, k1,
@@ -159,53 +188,9 @@ impl Stage {
     b1[i] = vb % prm.p.y;
     b2[i] = vb % prm.p.z;",
             ),
-            Stage::Dif => ntt_stage(
-                &format!("{}{}", data_bindings(true, false), table_binding(7)),
-                &format!(
-                    "    // Transform g, butterfly i: pair (i0, i0 + h) inside a block of 2h; the twiddle is
-    // w_2h^j = w_n^(j n / 2h).
-    let g = lin >> (prm.log2n - 1u);
-    let i = lin & ((1u << (prm.log2n - 1u)) - 1u);
-    let q = g % 3u;
-    use_prime(q);
-    let h = 1u << prm.log2h;
-    let j = i & (h - 1u);
-    let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
-    let i1 = i0 + h;
-    let w = twiddle(q, 0u, j << (prm.log2n - 1u - prm.log2h));
-{}",
-                    per_transform(
-                        6,
-                        "        let u = BUF[i0];
-        let v = BUF[i1];
-        BUF[i0] = madd(u, v);
-        BUF[i1] = mmul(msub(u, v), w);"
-                    )
-                ),
-            ),
+            Stage::Dif => head(false),
             Stage::Tail => tail(),
-            Stage::Dit => ntt_stage(
-                &format!("{}{}", data_bindings(false, false), table_binding(4)),
-                &format!(
-                    "    let g = lin >> (prm.log2n - 1u);
-    let q = g;
-    let i = lin & ((1u << (prm.log2n - 1u)) - 1u);
-    use_prime(q);
-    let h = 1u << prm.log2h;
-    let j = i & (h - 1u);
-    let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
-    let i1 = i0 + h;
-    let w = twiddle(q, 1u, j << (prm.log2n - 1u - prm.log2h));
-{}",
-                    per_transform(
-                        3,
-                        "        let u = BUF[i0];
-        let v = mmul(BUF[i1], w);
-        BUF[i0] = madd(u, v);
-        BUF[i1] = msub(u, v);"
-                    )
-                ),
-            ),
+            Stage::Dit => head(true),
             Stage::Crt => CRT.to_string(),
             Stage::CarryChunks => format!("{CARRY_HEADER}{CARRY_CHUNKS_BODY}"),
             Stage::CarryScan => format!("{CARRY_HEADER}{CARRY_SCAN_BODY}"),
@@ -243,22 +228,91 @@ fn table_binding(binding: u32) -> String {
     format!("@group(0) @binding({binding}) var<storage, read> tw: array<u32>;")
 }
 
-/// `body` once per transform `g < count`, with `BUF` naming its buffer, chosen by `g`.
-fn per_transform(count: usize, body: &str) -> String {
-    let mut out = String::new();
-    for (g, name) in NAMES.iter().enumerate().take(count) {
-        let cond = if g + 1 == count {
-            " else {\n".to_string()
-        } else if g == 0 {
-            format!("    if (g == {g}u) {{\n")
-        } else {
-            format!(" else if (g == {g}u) {{\n")
-        };
-        out.push_str(&cond);
-        out.push_str(&body.replace("BUF", name));
-        out.push_str("\n    }");
+/// The [`Stage::Dif`] or [`Stage::Dit`] shader: one pass of `m` stages over tiles of strided rows.
+fn head(dit: bool) -> String {
+    let (stages, step, inv, transforms) = if dit {
+        (
+            "for (var s = 1u; s <= m; s = s + 1u)",
+            "let u = tile[e0];
+            let v = mmul(tile[e1], w);
+            tile[e0] = madd(u, v);
+            tile[e1] = msub(u, v);",
+            1,
+            3,
+        )
+    } else {
+        (
+            "for (var s = m; s > 0u; s = s - 1u)",
+            "let u = tile[e0];
+            let v = tile[e1];
+            tile[e0] = madd(u, v);
+            tile[e1] = mmul(msub(u, v), w);",
+            0,
+            6,
+        )
+    };
+    let order = if dit {
+        "half-size 2^lo up to 2^(lo + m - 1)"
+    } else {
+        "half-size 2^(lo + m - 1) down to 2^lo"
+    };
+    let log2tile = TILE_WORDS.trailing_zeros();
+    let mut fns = String::new();
+    for (t, name) in NAMES.iter().enumerate().take(transforms) {
+        fns.push_str(&format!(
+            "
+// Tile g of transform {t} ({name}): rows r < 2^m at stride 2^lo, each 2^lw consecutive points from
+// column c0; tile element e = r 2^lw + x is point hi + r 2^lo + c0 + x. A row is lw >= 5 bits wide
+// and starts at a multiple of 2^lw, and lo >= TAIL_LOG2B >= lw, so c0 + x < 2^lo. The {order}
+// stages only pair rows r0 and r0 + 2^(s - 1) of one column, with the twiddle of the separate stage:
+// j = (point index) mod 2^(lo + s - 1) = jr 2^lo + c0 + x, w^(j n / 2^(lo + s)).
+fn head{t}(g: u32, lid: u32) {{
+    use_prime({q}u);
+    let m = prm.m;
+    let lo = prm.log2h;
+    let lw = {log2tile}u - m;
+    let cols = lo - lw;
+    let c0 = (g & ((1u << cols) - 1u)) << lw;
+    let hi = (g >> cols) << (lo + m);
+    for (var e = lid; e < {TILE_WORDS}u; e = e + {WORKGROUP}u) {{
+        tile[e] = {name}[hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u))];
+    }}
+    workgroupBarrier();
+    {stages} {{
+        let hr = 1u << (s - 1u);
+        for (var k = lid; k < {half}u; k = k + {WORKGROUP}u) {{
+            let x = k & ((1u << lw) - 1u);
+            let rk = k >> lw;
+            let jr = rk & (hr - 1u);
+            let r0 = ((rk >> (s - 1u)) << s) + jr;
+            let e0 = (r0 << lw) + x;
+            let e1 = e0 + (hr << lw);
+            let w = twiddle({q}u, {inv}u, ((jr << lo) + c0 + x) << (prm.log2n - lo - s));
+            {step}
+        }}
+        workgroupBarrier();
+    }}
+    for (var e = lid; e < {TILE_WORDS}u; e = e + {WORKGROUP}u) {{
+        {name}[hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u))] = tile[e];
+    }}
+}}
+",
+            q = t % 3,
+            half = TILE_WORDS / 2,
+        ));
     }
-    out
+    let table = if dit { 4 } else { 7 };
+    format!(
+        "{header}
+var<workgroup> tile: array<u32, {TILE_WORDS}>;
+{fns}{main}",
+        header = header(&format!(
+            "{}{}",
+            data_bindings(!dit, false),
+            table_binding(table)
+        )),
+        main = by_workgroup("head", transforms as u32),
+    )
 }
 
 /// The [`Stage::Tail`] shader. Its entry point branches on the workgroup, not the invocation, so
@@ -702,6 +756,25 @@ mod tests {
                 "{}: {storage}",
                 stage.name()
             );
+        }
+    }
+
+    #[test]
+    fn the_head_passes_cover_every_stage_above_the_tail() {
+        assert!(head_passes(TAIL_LOG2B).is_empty());
+        assert_eq!(head_passes(17), vec![(11, 6)]);
+        assert_eq!(head_passes(18), vec![(11, 7)]);
+        assert_eq!(head_passes(19), vec![(15, 4), (11, 4)]);
+        assert_eq!(head_passes(25), vec![(18, 7), (11, 7)]);
+        for log2n in 1..=26 {
+            let passes = head_passes(log2n);
+            let mut top = log2n;
+            for &(lo, m) in &passes {
+                assert!((1..=HEAD_MAX_STAGES).contains(&m));
+                assert_eq!(lo + m, top, "log2n {log2n}");
+                top = lo;
+            }
+            assert_eq!(top, TAIL_LOG2B.min(log2n));
         }
     }
 
