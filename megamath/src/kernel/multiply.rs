@@ -13,6 +13,13 @@ use crate::scheme::Caps;
 /// Invocations per workgroup in every stage.
 pub const WORKGROUP: u32 = 256;
 
+/// `u32` words of the workgroup tile of [`Stage::Tail`]: 16 KiB, the default
+/// `max_compute_workgroup_storage_size`.
+pub const TILE_WORDS: u32 = 4096;
+
+/// The tail transforms blocks of `2^TAIL_LOG2B` points: one block of each operand fills the tile.
+pub const TAIL_LOG2B: u32 = 11;
+
 /// Positions one invocation handles in the carry stages.
 pub const CARRY_CHUNK: u32 = 64;
 
@@ -25,7 +32,7 @@ pub fn requires() -> Caps {
 }
 
 /// Words in the parameter block of the transform stages ([`Stage::Load`], [`Stage::Dif`],
-/// [`Stage::Pointwise`], [`Stage::Dit`]): `count, log2n, log2h, m, len_a, len_b, log2t, 0`, then the
+/// [`Stage::Tail`], [`Stage::Dit`]): `count, log2n, log2h, m, len_a, len_b, log2t, 0`, then the
 /// three primes and a zero, then their `-p^-1 mod 2^32` and a zero. `count` is the invocations the
 /// dispatch covers (every stage returns past it), `n = 2^log2n` the transform length (at least 2),
 /// `len_a` and `len_b` the operand lengths, `2^log2t` the size of each twiddle table (see
@@ -75,9 +82,12 @@ pub enum Stage {
     /// butterflies each (`count = 3 n`). Bindings: 1..=3 `a0..a2`, 4..=6 `b0..b2` (read-write), 7
     /// `tw` (read, [`twiddle_tables`]).
     Dif,
-    /// `a_q[i] = a_q[i] b_q[i] R^-1 mod p_q` for `i < n` and every prime (`count = 3 n`). Bindings: 1..=3
-    /// `a0..a2` (read-write), 4..=6 `b0..b2` (read).
-    Pointwise,
+    /// The transform's tail in workgroup memory: per prime and block of `2^log2h` points (`log2h =
+    /// min(TAIL_LOG2B, log2n)`), the decimation-in-frequency stages of half-size below `2^log2h` on
+    /// both operands, the pointwise product, and the decimation-in-time stages of half-size below
+    /// `2^log2h`, the result in `a_q`. One workgroup per block and prime, `count = n / 2^log2h`
+    /// blocks a prime (workgroup `g` is prime `g / count`). Bindings as [`Stage::Dif`].
+    Tail,
     /// One decimation-in-time stage (inverse) with half-size `2^log2h` on the three transforms of
     /// `a` (`count = 3 n / 2`). Bindings: 1..=3 `a0..a2` (read-write), 4 `tw` (read).
     Dit,
@@ -103,7 +113,7 @@ impl Stage {
     pub const ALL: [Stage; 8] = [
         Stage::Load,
         Stage::Dif,
-        Stage::Pointwise,
+        Stage::Tail,
         Stage::Dit,
         Stage::Crt,
         Stage::CarryChunks,
@@ -116,7 +126,7 @@ impl Stage {
         match self {
             Stage::Load => "load",
             Stage::Dif => "dif",
-            Stage::Pointwise => "pointwise",
+            Stage::Tail => "tail",
             Stage::Dit => "dit",
             Stage::Crt => "crt",
             Stage::CarryChunks => "carry_chunks",
@@ -173,16 +183,7 @@ impl Stage {
                     )
                 ),
             ),
-            Stage::Pointwise => ntt_stage(
-                &data_bindings(true, true),
-                &format!(
-                    "    let q = lin >> prm.log2n;
-    let i = lin & ((1u << prm.log2n) - 1u);
-    use_prime(q);
-{}",
-                    per_prime("        BUFA[i] = mmul(BUFA[i], BUFB[i]);")
-                ),
-            ),
+            Stage::Tail => tail(),
             Stage::Dit => ntt_stage(
                 &format!("{}{}", data_bindings(false, false), table_binding(4)),
                 &format!(
@@ -260,26 +261,129 @@ fn per_transform(count: usize, body: &str) -> String {
     out
 }
 
-/// `body` once per prime `q`, with `BUFA` and `BUFB` naming its buffers of `a` and `b`, chosen by `q`.
-fn per_prime(body: &str) -> String {
-    let mut out = String::new();
+/// The [`Stage::Tail`] shader. Its entry point branches on the workgroup, not the invocation, so
+/// every invocation of a workgroup reaches every barrier.
+fn tail() -> String {
+    let b_off = TILE_WORDS / 2;
+    let mut fns = String::new();
     for q in 0..3 {
-        let cond = match q {
-            0 => "    if (q == 0u) {\n".to_string(),
-            2 => " else {\n".to_string(),
-            _ => format!(" else if (q == {q}u) {{\n"),
-        };
-        out.push_str(&cond);
-        out.push_str(&body.replace("BUFA", NAMES[q]).replace("BUFB", NAMES[q + 3]));
-        out.push_str("\n    }");
+        fns.push_str(
+            &format!(
+                "
+// Block `block` of prime {q}: 2^log2b points of a at tile[0..], of b at tile[{b_off}..], with the
+// butterflies, twiddles and order the separate stages and the pointwise product would apply.
+fn tail{q}(block: u32, lid: u32) {{
+    use_prime({q}u);
+    let lb = prm.log2h;
+    let size = 1u << lb;
+    let base = block * size;
+    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+        tile[e] = BUFA[base + e];
+        tile[{b_off}u + e] = BUFB[base + e];
+    }}
+    workgroupBarrier();
+    // Decimation in frequency on both operands, half-size 2^(s - 1) for s = log2b down to 1: k
+    // below size / 2 is a butterfly of a, from size / 2 one of b.
+    for (var s = lb; s > 0u; s = s - 1u) {{
+        let h = 1u << (s - 1u);
+        for (var k = lid; k < size; k = k + {WORKGROUP}u) {{
+            let kk = k & ((size >> 1u) - 1u);
+            let off = (k >> (lb - 1u)) * {b_off}u;
+            let j = kk & (h - 1u);
+            let i0 = off + ((kk >> (s - 1u)) << s) + j;
+            let w = twiddle({q}u, 0u, j << (prm.log2n - s));
+            let u = tile[i0];
+            let v = tile[i0 + h];
+            tile[i0] = madd(u, v);
+            tile[i0 + h] = mmul(msub(u, v), w);
+        }}
+        workgroupBarrier();
+    }}
+    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+        tile[e] = mmul(tile[e], tile[{b_off}u + e]);
+    }}
+    workgroupBarrier();
+    // Decimation in time on the product, half-size 2^(s - 1) for s = 1 up to log2b.
+    for (var s = 1u; s <= lb; s = s + 1u) {{
+        let h = 1u << (s - 1u);
+        for (var k = lid; k < (size >> 1u); k = k + {WORKGROUP}u) {{
+            let j = k & (h - 1u);
+            let i0 = ((k >> (s - 1u)) << s) + j;
+            let w = twiddle({q}u, 1u, j << (prm.log2n - s));
+            let u = tile[i0];
+            let v = mmul(tile[i0 + h], w);
+            tile[i0] = madd(u, v);
+            tile[i0 + h] = msub(u, v);
+        }}
+        workgroupBarrier();
+    }}
+    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+        BUFA[base + e] = tile[e];
+    }}
+}}
+"
+            )
+            .replace("BUFA", NAMES[q])
+            .replace("BUFB", NAMES[q + 3]),
+        );
     }
-    out
+    format!(
+        "{header}
+var<workgroup> tile: array<u32, {TILE_WORDS}>;
+{fns}{main}",
+        header = header(&format!(
+            "{}{}",
+            data_bindings(true, false),
+            table_binding(7)
+        )),
+        main = by_workgroup("tail", 3),
+    )
 }
 
-/// The shared head of the transform stages: the parameter block, the Montgomery helpers over the
-/// prime chosen by `use_prime`, the twiddle lookup, and the entry point that recovers the linear
+/// The entry point of a workgroup-memory stage: workgroup `g` with `t count <= g < (t + 1) count`
+/// works on piece `g - t count` of transform `t` (`{f}t`), for `t < transforms`; the rest (grid
+/// rounding) on nothing. `g` depends only on the workgroup, so the branch is uniform and every
+/// barrier is reached by the whole workgroup.
+fn by_workgroup(f: &str, transforms: u32) -> String {
+    let mut arms = String::new();
+    for t in 0..transforms {
+        let cond = if t == 0 { "    if" } else { " else if" };
+        arms.push_str(&format!(
+            "{cond} (g < {}u * prm.count) {{\n        {f}{t}(g - {t}u * prm.count, lid);\n    }}",
+            t + 1
+        ));
+    }
+    format!(
+        "
+@compute @workgroup_size({WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+{arms}
+}}
+"
+    )
+}
+
+/// A transform stage over invocations: [`header`] and the entry point that recovers the linear
 /// invocation index `lin` and returns past `count`.
 fn ntt_stage(bindings: &str, body: &str) -> String {
+    format!(
+        "{}
+@compute @workgroup_size({WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {{
+    let lin = gid.y * (nwg.x * {WORKGROUP}u) + gid.x;
+    if (lin >= prm.count) {{ return; }}
+{body}
+}}
+",
+        header(bindings)
+    )
+}
+
+/// The shared head of the transform stages: the parameter block, the bindings, the Montgomery
+/// helpers over the prime chosen by `use_prime`, and the twiddle lookup when `tw` is bound.
+fn header(bindings: &str) -> String {
     let twiddle = if bindings.contains(" tw:") {
         "
 // The twiddle w^t (Montgomery form) of prime q for t < n / 2, from the two-level tables (inverse when
@@ -328,14 +432,7 @@ fn msub(a: u32, b: u32) -> u32 {{
     if (a >= b) {{ return a - b; }}
     return a + mp - b;
 }}
-{twiddle}
-@compute @workgroup_size({WORKGROUP})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {{
-    let lin = gid.y * (nwg.x * {WORKGROUP}u) + gid.x;
-    if (lin >= prm.count) {{ return; }}
-{body}
-}}
-"
+{twiddle}"
     )
 }
 
@@ -606,6 +703,18 @@ mod tests {
                 stage.name()
             );
         }
+    }
+
+    #[test]
+    fn the_tile_fits_the_default_workgroup_memory_and_holds_a_block_of_each_operand() {
+        let limits = wgpu::Limits::default();
+        assert!(4 * TILE_WORDS <= limits.max_compute_workgroup_storage_size);
+        assert_eq!(2 << TAIL_LOG2B, TILE_WORDS);
+        assert!(
+            Stage::Tail
+                .source()
+                .contains(&format!("array<u32, {TILE_WORDS}>"))
+        );
     }
 
     #[test]

@@ -3,12 +3,15 @@
 //! theorem and carried in parallel.
 //!
 //! The arithmetic is the CPU's [`crate::arith::hugeint::ntt`] step for step; the kernels are
-//! [`crate::kernel::multiply`]. The operands are loaded as residues modulo each prime, transformed
-//! forward (decimation in frequency, one dispatch per stage covering all six transforms), multiplied
-//! pointwise in bit-reversed order, and transformed back (decimation in time, one dispatch per stage
-//! for the three primes). The three residue vectors are then combined position by position, and a
-//! hierarchical scan resolves the carries: `2 log2 n + 6` dispatches a product, and one wait, for the
-//! result. The twiddles are computed on the host once per plan, in two small tables per root (see
+//! [`crate::kernel::multiply`]. One dispatch loads the operands as residues modulo each prime. The
+//! forward transforms (decimation in frequency) run one dispatch per stage, all six transforms (two
+//! operands, three primes) in each, down to blocks of `2^TAIL_LOG2B` points. One dispatch then does
+//! the rest per block and prime in workgroup memory: the last forward stages of both operands, the
+//! pointwise product (in bit-reversed order) and the first inverse stages. The inverse transforms
+//! (decimation in time) finish one dispatch per stage for the three primes. The three residue
+//! vectors are then combined position by position, and a hierarchical scan resolves the carries:
+//! `2 (log2 n - 11) + 6` dispatches a product (6 up to `n = 2^11`), and one wait, for the result.
+//! The twiddles are computed on the host once per plan, in two small tables per root (see
 //! [`crate::kernel::multiply::twiddle_tables`]).
 //!
 //! **Limits.** One storage binding is at most `max_storage_buffer_binding_size` (128 MiB on every
@@ -24,7 +27,7 @@ use super::{Gpu, guarded};
 use crate::arith::hugeint::ntt::{self, Garner, PRIMES};
 use crate::arith::hugeint::{HugeInt, Thresholds};
 use crate::kernel::multiply::{
-    CARRY_CHUNK, PARAM_WORDS, Stage, WORKGROUP, requires, twiddle_tables,
+    CARRY_CHUNK, PARAM_WORDS, Stage, TAIL_LOG2B, WORKGROUP, requires, twiddle_tables,
 };
 use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
@@ -274,10 +277,12 @@ impl HugeMul {
             slots.push(&b)
         };
         let half = n / 2;
+        let log2b = TAIL_LOG2B.min(log2n);
+        let blocks = n >> log2b;
         let load_slot = block(n, 0);
-        let dif_slots: Vec<_> = (0..log2n).rev().map(|h| block(6 * half, h)).collect();
-        let pointwise_slot = block(3 * n, 0);
-        let dit_slots: Vec<_> = (0..log2n).map(|h| block(3 * half, h)).collect();
+        let dif_slots: Vec<_> = (log2b..log2n).rev().map(|h| block(6 * half, h)).collect();
+        let tail_slot = block(blocks, log2b);
+        let dit_slots: Vec<_> = (log2b..log2n).map(|h| block(3 * half, h)).collect();
         let crt_slot = slots.push(&[
             n_pos as u32,
             n as u32,
@@ -355,8 +360,9 @@ impl HugeMul {
         })
         .await?;
 
-        // The steps of every submission, in order: the forward transforms, the pointwise product
-        // with the inverse transforms, and the reconstruction. Splitting keeps every submission short
+        // The steps of every submission, in order: the forward transforms down to the tail, the tail
+        // (the last forward stages, the pointwise product and the first inverse ones) with the rest
+        // of the inverse transforms, and the reconstruction. Splitting keeps every submission short
         // (no watchdog trips on a slow device) and names the failing part in an error.
         let [a0, a1, a2] = &buffers.a;
         let [b0, b1, b2] = &buffers.b;
@@ -374,10 +380,10 @@ impl HugeMul {
             grid: grid(6 * half as u64),
         }));
         let mut inverse = vec![Step {
-            stage: Stage::Pointwise,
-            buffers: vec![a0, a1, a2, b0, b1, b2],
-            slot: pointwise_slot,
-            grid: grid(3 * n as u64),
+            stage: Stage::Tail,
+            buffers: vec![a0, a1, a2, b0, b1, b2, tw],
+            slot: tail_slot,
+            grid: grid(3 * blocks as u64 * u64::from(WORKGROUP)),
         }];
         inverse.extend(dit_slots.iter().map(|&slot| Step {
             stage: Stage::Dit,
@@ -561,11 +567,11 @@ type Dispatch = (Stage, wgpu::BindGroup, (u32, u32));
 
 /// The work of one product size, built once and reused while the size repeats.
 ///
-/// The bind groups are what matters: a multiply records `2 log2 n + 6` dispatches (`9 log2 n + 19`
-/// before the primes shared their dispatches), each with its own bind group. Creating and freeing
-/// that many per product made the NVIDIA Vulkan driver spin at process exit, for longer than
-/// linearly in the number of products (16 s after 10,000 products of 679 limbs on an RTX 4070);
-/// reused, they cost nothing there.
+/// The bind groups are what matters: a multiply records `2 log2 n - 16` (at least 6) dispatches (`9
+/// log2 n + 19` before the primes shared their dispatches), each with its own bind group. Creating
+/// and freeing that many per product made the NVIDIA Vulkan driver spin at process exit, for longer
+/// than linearly in the number of products (16 s after 10,000 products of 679 limbs on an RTX
+/// 4070); reused, they cost nothing there.
 struct Plan {
     /// The operand lengths the plan was built for.
     lens: (usize, usize),
