@@ -215,6 +215,11 @@ mod tests {
         assert!(!fermat.contains("u64"));
         let native = generate("matrix/limb32_native_fermat_b2029_tpi8_wg64").unwrap();
         assert!(native.contains("u64"));
+        assert!(
+            native.starts_with("enable wgpu_int64;"),
+            "{}",
+            &native[..60]
+        );
     }
 
     #[test]

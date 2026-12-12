@@ -221,6 +221,7 @@ fn main() {
                                 descriptor_set: 0,
                                 binding: b,
                                 binding_array_size: None,
+                                external_texture: false,
                             },
                         )
                     })

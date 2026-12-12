@@ -173,7 +173,7 @@ fn header(
     k: u32,
     in_body: bool,
 ) {
-    // Native source has no prelude (naga 30 rejects `enable subgroups;`); browsers require it.
+    // Native source has no prelude (native naga rejects `enable subgroups;`); browsers require it.
     let prelude = target.prelude();
     if !prelude.is_empty() {
         g.raw(prelude.trim_end());

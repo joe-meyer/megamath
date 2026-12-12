@@ -4,7 +4,7 @@ use megamath::scheme::{Caps, LimbScheme};
 const PRELUDE: &str = "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n";
 
 fn validate(src: &str, caps: Caps) -> Result<(), String> {
-    let src = src.strip_prefix(PRELUDE).unwrap_or(src); // naga 30 rejects the browser-only directives
+    let src = src.strip_prefix(PRELUDE).unwrap_or(src); // native naga rejects the browser-only directives
     let module = naga::front::wgsl::parse_str(src).map_err(|e| e.emit_to_string(src))?;
     let mut c = naga::valid::Capabilities::empty();
     if caps.subgroups {
