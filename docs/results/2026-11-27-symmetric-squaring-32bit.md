@@ -3,7 +3,8 @@
 Issue #2. A Montgomery squaring needs about three quarters of the limb products of a general multiply, because `x_i * x_j`
 appears twice in `x^2`. This note covers the first cooperative kernel that uses it: `Squaring::Symmetric` for the 32-bit limb
 scheme (`crates/bigmont-core/src/limb32sq.rs`), offered to the autotuner as an extra candidate next to the existing fused loop.
-The one-thread experiment that preceded it is in `2026-11-26-gpu-squaring-symmetry.md`.
+The one-thread experiment that preceded it was written up in #49, closed without merging; the note and its raw outputs stay on
+that PR's branch, `docs/gpu-squaring-symmetry-results`.
 
 **Result in short.** (This change also fixes the tuner's workgroup choice, section 5, worth about 6% on the laptop.) On the RTX 4070 Laptop the symmetric kernel is 5.6% (TPI 4) and 3.8% (TPI 8) faster than the fused one at
 2,029 bits in the kernel-only benchmark, and 0.9% to 1.8% (TPI 4) and 2.4% to 3.9% (TPI 8) faster end to end through the real
