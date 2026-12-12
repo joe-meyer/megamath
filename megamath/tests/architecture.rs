@@ -1,5 +1,5 @@
 //! The dependency direction of the library: a module may use modules at its own layer or below, never
-//! above (the layers are compile-time structure, `docs/library-structure.md` sections 4 and 8).
+//! above (the layers are compile-time structure, listed lowest first in `RANKS` below).
 //!
 //! The test reads `src/**/*.rs` (without comments and without the unit tests at the end of a file) and
 //! looks at every `crate::module` it names. Three things fail it:
