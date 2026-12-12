@@ -208,6 +208,13 @@ impl Stage {
         }
     }
 
+    /// Whether the stage reads its workgroup memory only after writing it: true for the tile stages
+    /// ([`Stage::Dif`], [`Stage::Dit`], [`Stage::Tail`]), whose first loop stores every tile element
+    /// they later read. A runner may then skip the zero-fill WGSL otherwise requires.
+    pub fn writes_workgroup_memory_first(self) -> bool {
+        matches!(self, Stage::Dif | Stage::Dit | Stage::Tail)
+    }
+
     /// The storage buffers bound after the parameters, in binding order.
     pub fn bindings(self) -> &'static [&'static str] {
         match self {

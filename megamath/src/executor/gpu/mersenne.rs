@@ -130,7 +130,13 @@ impl MersenneEngine {
         for stage in Stage::ALL {
             programs.push((
                 stage,
-                Program::compile_async(gpu, stage.name(), stage.source()).await?,
+                Program::compile_with_async(
+                    gpu,
+                    stage.name(),
+                    stage.source(),
+                    !stage.writes_workgroup_memory_first(),
+                )
+                .await?,
             ));
         }
         let program = |s: Stage| &programs.iter().find(|(x, _)| *x == s).expect("compiled").1;

@@ -357,7 +357,11 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
             layout: None,
             module: &module,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            // Like the engine's tile stages, the tile stand-ins skip the workgroup-memory zero-fill.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: !matches!(kind, Kind::Head | Kind::Tail),
+                ..Default::default()
+            },
             cache: None,
         });
         cache.push((src, p.clone()));
