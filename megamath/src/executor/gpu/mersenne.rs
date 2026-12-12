@@ -372,7 +372,7 @@ impl MersenneEngine {
         Ok(())
     }
 
-    /// Squares the state `iterations` times. Submits batches of at most 2^20 / n squarings and at
+    /// Squares the state `iterations` times. Submits batches of at most 2^23 / n squarings and at
     /// most 2^14 dispatches (`4 log2 n + 5` a squaring), at least one squaring, and waits after each,
     /// so no submission runs long and a failure surfaces promptly.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
@@ -389,7 +389,7 @@ impl MersenneEngine {
 
     async fn run(&self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         let per_squaring = self.iteration.len() as u64;
-        let batch = ((1u64 << 20) >> self.t.log2n())
+        let batch = ((1u64 << 23) >> self.t.log2n())
             .min(DISPATCH_BUDGET / per_squaring)
             .max(1);
         let mut done = 0;

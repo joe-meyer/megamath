@@ -1,0 +1,385 @@
+//! Where does a Mersenne-engine squaring spend its time? Replays the engine's exact dispatch schedule
+//! (same count, order, grids, buffer sizes, batching and waits) with stand-in kernels, next to the
+//! real engine:
+//!
+//! - `real`: the engine itself (`MersenneEngine::square_async`).
+//! - `memory`: every dispatch makes the same global-memory reads and writes as the real stage, but
+//!   no field arithmetic (values pass through unchanged).
+//! - `empty`: same dispatches, grids and bindings, but every thread returns at once.
+//! - `tiny`: same dispatches and bindings, one workgroup each: launch and barrier cost only.
+//!
+//!   cargo run --release -p megamath --example dispatch_probe -- 216091 756839
+//!
+//! `PROBE_BATCH=N` makes the stand-in schedules submit `N` squarings at a time instead of the
+//! engine's batch (`2^23 / n`, at most 16,384 dispatches); the real engine keeps its own.
+//!
+//! An experiment, not a benchmark: one device, medians of a few runs.
+
+#[path = "../tests/common/gpu_env.rs"]
+mod gpu_env;
+
+use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt};
+use megamath::executor::gpu::Gpu;
+use megamath::executor::gpu::mersenne::MersenneEngine;
+use megamath::kernel::mersenne::WORKGROUP;
+use num_bigint::BigUint;
+use std::time::Instant;
+
+const DISPATCH_BUDGET: u64 = 1 << 14;
+const SQUARINGS: u64 = 5_000;
+const REPEATS: usize = 5;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Memory,
+    Empty,
+    Tiny,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Load,
+    Butterfly { wide: bool },
+    Square { wide: bool },
+    Carry1,
+    Carry2,
+}
+
+fn grid(threads: u64) -> (u32, u32) {
+    let groups = threads.div_ceil(u64::from(WORKGROUP)).max(1);
+    let x = groups.min(65_535);
+    (x as u32, groups.div_ceil(x) as u32)
+}
+
+/// Stand-in WGSL for one stage: the same bindings (types, access) as the real stage.
+fn source(kind: Kind, mode: Mode) -> String {
+    let (decls, body) = match kind {
+        Kind::Load => (
+            "@group(0) @binding(1) var<storage, read> words: array<i32>;
+@group(0) @binding(2) var<storage, read_write> f31: array<u32>;
+@group(0) @binding(3) var<storage, read_write> f61: array<u64>;",
+            "    let d = words[i] ^ i32(prm.zero);
+    f31[2u * i] = u32(d);
+    f31[2u * i + 1u] = prm.zero;
+    f61[2u * i] = u64(u32(d));
+    f61[2u * i + 1u] = u64(prm.zero);"
+                .to_string(),
+        ),
+        Kind::Butterfly { wide, .. } => (
+            if wide {
+                "@group(0) @binding(1) var<storage, read_write> data: array<u64>;
+@group(0) @binding(2) var<storage, read> tab: array<u64>;"
+            } else {
+                "@group(0) @binding(1) var<storage, read_write> data: array<u32>;
+@group(0) @binding(2) var<storage, read> tab: array<u32>;"
+            },
+            format!(
+                "    let h = 1u << prm.log2h;
+    let j = i & (h - 1u);
+    let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
+    let i1 = i0 + h;
+    let t = j << (prm.log2n - 1u - prm.log2h);
+    let z = {w}(prm.zero);
+    let wre = tab[2u * t] & z;
+    let wim = tab[2u * t + 1u] & z;
+    let ure = data[2u * i0];
+    let uim = data[2u * i0 + 1u];
+    let vre = data[2u * i1];
+    let vim = data[2u * i1 + 1u];
+    data[2u * i0] = ure ^ wre;
+    data[2u * i0 + 1u] = uim ^ wim;
+    data[2u * i1] = vre ^ wre;
+    data[2u * i1 + 1u] = vim ^ wim;",
+                w = if wide { "u64" } else { "u32" }
+            ),
+        ),
+        Kind::Square { wide } => (
+            if wide {
+                "@group(0) @binding(1) var<storage, read_write> data: array<u64>;"
+            } else {
+                "@group(0) @binding(1) var<storage, read_write> data: array<u32>;"
+            },
+            format!(
+                "    let z = {w}(prm.zero);
+    data[2u * i] = data[2u * i] ^ z;
+    data[2u * i + 1u] = data[2u * i + 1u] ^ z;",
+                w = if wide { "u64" } else { "u32" }
+            ),
+        ),
+        Kind::Carry1 => (
+            "@group(0) @binding(1) var<storage, read> f31: array<u32>;
+@group(0) @binding(2) var<storage, read> f61: array<u64>;
+@group(0) @binding(3) var<storage, read_write> words: array<i32>;
+@group(0) @binding(4) var<storage, read_write> carries: array<i64>;",
+            format!(
+                "    let j0 = i * {CARRY_CHUNK}u;
+    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
+    var carry = i64(0);
+    for (var j = j0; j < j1; j = j + 1u) {{
+        let v = i64(f31[2u * j]) ^ i64(f61[2u * j]);
+        words[j] = i32(v) ^ i32(prm.zero);
+        carry = carry ^ (v & i64(prm.zero));
+    }}
+    carries[i] = carry;"
+            ),
+        ),
+        Kind::Carry2 => (
+            "@group(0) @binding(1) var<storage, read_write> words: array<i32>;
+@group(0) @binding(2) var<storage, read> carries: array<i64>;
+@group(0) @binding(3) var<storage, read_write> flag: array<u32>;",
+            format!(
+                "    let chunks = (prm.n + {CARRY_CHUNK}u - 1u) / {CARRY_CHUNK}u;
+    let carry = carries[(i + chunks - 1u) % chunks];
+    let j0 = i * {CARRY_CHUNK}u;
+    words[j0] = words[j0] ^ i32(carry & i64(prm.zero));
+    if (prm.zero != 0u) {{ flag[0] = 1u; }}"
+            ),
+        ),
+    };
+    // `empty` and `tiny` keep every binding live (so the layout and the barriers between dispatches
+    // stay as in the real engine) behind a condition that is never true at run time.
+    let body = match mode {
+        Mode::Memory => body,
+        Mode::Empty | Mode::Tiny => format!("    if (prm.zero == 0u) {{ return; }}\n{body}"),
+    };
+    format!(
+        "enable wgpu_int64;
+struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32 }}
+@group(0) @binding(0) var<uniform> prm: P;
+{decls}
+
+@compute @workgroup_size({WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {{
+    let i = gid.y * (nwg.x * {WORKGROUP}u) + gid.x;
+    if (i >= prm.count) {{ return; }}
+{body}
+}}
+"
+    )
+}
+
+struct Step {
+    pipeline: wgpu::ComputePipeline,
+    group: wgpu::BindGroup,
+    grid: (u32, u32),
+}
+
+/// The engine's schedule for `2^p - 1`, with stand-in kernels.
+fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
+    let device = &gpu.device;
+    let (n, log2n) = (t.n() as u64, t.log2n());
+    let chunks = n.div_ceil(CARRY_CHUNK as u64);
+    let buf = |label: &str, bytes: u64| {
+        let b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.max(16),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Real-looking contents: zeros are fine, the stand-ins do no arithmetic.
+        gpu.queue
+            .write_buffer(&b, 0, &vec![0u8; bytes.max(16) as usize]);
+        b
+    };
+    let words = buf("words", 4 * n);
+    let f31 = buf("f31", 8 * n);
+    let f61 = buf("f61", 16 * n);
+    let tabs = [
+        buf("tw31f", 4 * n),
+        buf("tw31i", 4 * n),
+        buf("tw61f", 8 * n),
+        buf("tw61i", 8 * n),
+    ];
+    let carries = buf("carries", 8 * chunks);
+    let flag = buf("flag", 4);
+    let params = |count: u64, log2h: u32| {
+        let b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let words: [u32; 8] = [count as u32, n as u32, log2n, log2h, 0, 0, 0, 0];
+        gpu.queue.write_buffer(&b, 0, bytemuck::cast_slice(&words));
+        b
+    };
+    let full = params(n, 0);
+    let halves: Vec<wgpu::Buffer> = (0..log2n).map(|h| params(n / 2, h)).collect();
+    let per_chunk = params(chunks, 0);
+
+    let mut cache: Vec<(String, wgpu::ComputePipeline)> = Vec::new();
+    let mut pipeline = |kind: Kind| {
+        let src = source(kind, mode);
+        if let Some((_, p)) = cache.iter().find(|(s, _)| *s == src) {
+            return p.clone();
+        }
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("probe"),
+            source: wgpu::ShaderSource::Wgsl(src.clone().into()),
+        });
+        let p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("probe"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        cache.push((src, p.clone()));
+        p
+    };
+    let tiny = mode == Mode::Tiny;
+    let mut step = |kind: Kind, prm: &wgpu::Buffer, bufs: &[&wgpu::Buffer], threads: u64| {
+        let pipeline = pipeline(kind);
+        let layout = pipeline.get_bind_group_layout(0);
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: prm.as_entire_binding(),
+        }];
+        for (i, b) in bufs.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: i as u32 + 1,
+                resource: b.as_entire_binding(),
+            });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("probe"),
+            layout: &layout,
+            entries: &entries,
+        });
+        Step {
+            pipeline,
+            group,
+            grid: if tiny { (1, 1) } else { grid(threads) },
+        }
+    };
+
+    let mut steps = vec![step(Kind::Load, &full, &[&words, &f31, &f61], n)];
+    for (data, fwd, inv, wide) in [
+        (&f31, &tabs[0], &tabs[1], false),
+        (&f61, &tabs[2], &tabs[3], true),
+    ] {
+        for h in (0..log2n).rev() {
+            let k = Kind::Butterfly { wide };
+            steps.push(step(k, &halves[h as usize], &[data, fwd], n / 2));
+        }
+        steps.push(step(Kind::Square { wide }, &full, &[data], n));
+        for h in 0..log2n {
+            let k = Kind::Butterfly { wide };
+            steps.push(step(k, &halves[h as usize], &[data, inv], n / 2));
+        }
+    }
+    steps.push(step(
+        Kind::Carry1,
+        &per_chunk,
+        &[&f31, &f61, &words, &carries],
+        chunks,
+    ));
+    steps.push(step(
+        Kind::Carry2,
+        &per_chunk,
+        &[&words, &carries, &flag],
+        chunks,
+    ));
+    steps
+}
+
+/// Replays `steps` `iterations` times, batched and waited on as `square_async` does (keep the batch
+/// rule in step with `MersenneEngine::run`).
+fn replay(gpu: &Gpu, steps: &[Step], log2n: u32, iterations: u64) -> f64 {
+    let per = steps.len() as u64;
+    let batch = std::env::var("PROBE_BATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(((1u64 << 23) >> log2n).min(DISPATCH_BUDGET / per).max(1));
+    let start = Instant::now();
+    let mut done = 0;
+    while done < iterations {
+        let count = batch.min(iterations - done);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            for _ in 0..count {
+                for s in steps {
+                    pass.set_pipeline(&s.pipeline);
+                    pass.set_bind_group(0, &s.group, &[]);
+                    pass.dispatch_workgroups(s.grid.0, s.grid.1, 1);
+                }
+            }
+        }
+        gpu.queue.submit([enc.finish()]);
+        pollster::block_on(gpu.wait_async()).expect("wait");
+        done += count;
+    }
+    start.elapsed().as_secs_f64()
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+fn main() {
+    let ps: Vec<u32> = std::env::args()
+        .skip(1)
+        .filter_map(|a| a.parse().ok())
+        .collect();
+    let ps = if ps.is_empty() {
+        vec![216_091, 756_839]
+    } else {
+        ps
+    };
+    let gpu = gpu_env::open().expect("no adapter");
+    println!("adapter: {}", gpu.describe());
+    println!(
+        "{SQUARINGS} squarings per run, median of {REPEATS} runs (variants interleaved), times per squaring"
+    );
+    for p in ps {
+        let t = Ibdwt::new(p).expect("exponent");
+        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let w = engine.ibdwt().to_words(&BigUint::from(3u32));
+        engine.set_words(&gpu, &w).expect("words");
+        let variants = [Mode::Memory, Mode::Empty, Mode::Tiny];
+        let schedules: Vec<Vec<Step>> = variants.iter().map(|&m| build(&gpu, &t, m)).collect();
+        let dispatches = schedules[0].len();
+
+        // Warm up every variant (pipeline creation, clocks).
+        pollster::block_on(engine.square_async(&gpu, 500)).expect("square");
+        for s in &schedules {
+            replay(&gpu, s, t.log2n(), 500);
+        }
+        let mut times: Vec<Vec<f64>> = vec![Vec::new(); 4];
+        for r in 0..REPEATS {
+            for k in 0..4 {
+                let v = (k + r) % 4;
+                let secs = if v == 0 {
+                    let start = Instant::now();
+                    pollster::block_on(engine.square_async(&gpu, SQUARINGS)).expect("square");
+                    start.elapsed().as_secs_f64()
+                } else {
+                    replay(&gpu, &schedules[v - 1], t.log2n(), SQUARINGS)
+                };
+                times[v].push(secs * 1e6 / SQUARINGS as f64);
+            }
+        }
+        // The real engine's state must still be a sane value: read it back (checks the carry flag).
+        pollster::block_on(engine.words_async(&gpu)).expect("carry flag");
+        let real = median(times[0].clone());
+        println!(
+            "\n2^{p} - 1: n = 2^{}, {dispatches} dispatches per squaring",
+            t.log2n()
+        );
+        for (v, name) in ["real", "memory", "empty", "tiny"].iter().enumerate() {
+            let m = median(times[v].clone());
+            let (lo, hi) = (
+                times[v].iter().cloned().fold(f64::MAX, f64::min),
+                times[v].iter().cloned().fold(0.0, f64::max),
+            );
+            println!(
+                "  {name:<7} {m:8.1} us/squaring  ({:5.2} us/dispatch, {:5.1}% of real)  range {lo:.1}..{hi:.1}",
+                m / dispatches as f64,
+                100.0 * m / real
+            );
+        }
+    }
+}
