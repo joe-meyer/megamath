@@ -22,14 +22,22 @@ use crate::arith::hugeint::ntt::{self, Garner, NttPrime, PRIMES};
 use crate::arith::hugeint::{HugeInt, Thresholds};
 use crate::kernel::multiply::{CARRY_CHUNK, Stage, WORKGROUP, requires};
 use std::num::NonZeroU64;
+use std::sync::{Mutex, PoisonError};
 
 /// Parameter blocks are laid out in one uniform buffer at this stride at least (the device's
 /// `min_uniform_buffer_offset_alignment` when larger).
 const SLOT_BYTES: u64 = 256;
 
 /// The compiled stages of the huge multiply on one device.
+///
+/// It keeps the buffers and bind groups of the last product size it ran, so a chain of products of
+/// one size (a squaring loop) builds them once. They hold the device memory of that product (about
+/// `7 n` words for a transform of `n` points) until a product of another size replaces them or the
+/// `HugeMul` is dropped.
 pub struct HugeMul {
     stages: Vec<(Stage, Program)>,
+    /// The plan of the last product size, taken out by a multiply while it runs.
+    cached: Mutex<Option<Plan>>,
 }
 
 /// A recorded dispatch: the stage, the bindings after the parameters, the parameter slot and the
@@ -90,7 +98,10 @@ impl HugeMul {
             let program = Program::compile_async(gpu, stage.name(), stage.source()).await?;
             stages.push((stage, program));
         }
-        Ok(HugeMul { stages })
+        Ok(HugeMul {
+            stages,
+            cached: Mutex::new(None),
+        })
     }
 
     /// The most limbs a product (`la + lb`) can have on this device: the largest power of two whose
@@ -187,9 +198,52 @@ impl HugeMul {
     }
 
     async fn run(&self, gpu: &Gpu, a: &[u32], b: &[u32], n: usize) -> Result<Vec<u32>, String> {
+        let lens = (a.len(), b.len());
+        // A plan of another size is dropped before the new one is built, so the device never holds
+        // both. A call that finds the slot empty (another call is using the plan) builds its own.
+        let cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let plan = match cached {
+            Some(plan) if plan.lens == lens => plan,
+            stale => {
+                drop(stale);
+                self.plan(gpu, lens, n).await?
+            }
+        };
+        let queue = &gpu.queue;
+        queue.write_buffer(&plan.buffers.input_a, 0, bytemuck::cast_slice(a));
+        queue.write_buffer(&plan.buffers.input_b, 0, bytemuck::cast_slice(b));
+        for submission in &plan.submissions {
+            self.submit(gpu, &submission.dispatches)
+                .map_err(|e| match submission.context {
+                    Some(what) => format!("{what}: {e}"),
+                    None => e,
+                })?;
+            if submission.wait {
+                gpu.wait_async().await?;
+            }
+        }
+        let n_pos = a.len() + b.len();
+        let bytes = words(n_pos);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&plan.buffers.scratch, 0, &plan.buffers.staging, 0, bytes);
+        queue.submit([enc.finish()]);
+        let mut out = gpu.read_back_async(&plan.buffers.staging, bytes).await?;
+        out.truncate(n_pos);
+        // Only a multiply that finished puts its plan back: after an error it is dropped.
+        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) = Some(plan);
+        Ok(out)
+    }
+
+    /// The buffers, parameter blocks and bind groups of a product of `lens` limbs on a transform of
+    /// `n` points.
+    async fn plan(&self, gpu: &Gpu, lens: (usize, usize), n: usize) -> Result<Plan, String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
         let log2n = n.trailing_zeros();
-        let n_pos = a.len() + b.len();
+        let n_pos = lens.0 + lens.1;
         // The parameter blocks below cast lengths to `u32`: `mul_limbs_async` bounds them by
         // `max_product_limbs`, at most `ntt::MAX_LEN`.
         debug_assert!(n_pos <= ntt::MAX_LEN && n <= ntt::MAX_LEN);
@@ -229,8 +283,8 @@ impl HugeMul {
                     slots.push(&p_block(half, 0, prime, 0, prime.to_mont(w_inv))),
                 ],
                 load: [
-                    slots.push(&p_block(n, 0, prime, a.len(), 0)),
-                    slots.push(&p_block(n, 0, prime, b.len(), 0)),
+                    slots.push(&p_block(n, 0, prime, lens.0, 0)),
+                    slots.push(&p_block(n, 0, prime, lens.1, 0)),
                 ],
                 dif: (0..log2n)
                     .rev()
@@ -267,7 +321,6 @@ impl HugeMul {
             slots.push(&carry_block),
         ];
 
-        let words = |w: usize| (w.max(1) * 4) as u64;
         let storage = wgpu::BufferUsages::STORAGE;
         let buffers = guarded(device, "huge multiply buffers", || {
             let make = |label: &str, w: usize, usage: wgpu::BufferUsages| {
@@ -284,14 +337,10 @@ impl HugeMul {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             );
             queue.write_buffer(&params, 0, bytemuck::cast_slice(&slots.words));
-            let input_a = make("a", a.len(), storage | wgpu::BufferUsages::COPY_DST);
-            queue.write_buffer(&input_a, 0, bytemuck::cast_slice(a));
-            let input_b = make("b", b.len(), storage | wgpu::BufferUsages::COPY_DST);
-            queue.write_buffer(&input_b, 0, bytemuck::cast_slice(b));
             Buffers {
                 params,
-                input_a,
-                input_b,
+                input_a: make("a", lens.0, storage | wgpu::BufferUsages::COPY_DST),
+                input_b: make("b", lens.1, storage | wgpu::BufferUsages::COPY_DST),
                 residues: [
                     make("residues 0", n, storage),
                     make("residues 1", n, storage),
@@ -315,42 +364,50 @@ impl HugeMul {
         })
         .await?;
 
-        // One submission per transform keeps every submission short (no watchdog trips on a slow
-        // device), and a wait after each prime bounds what is queued and surfaces a failure there.
+        // The steps of every submission, in order. One submission per transform keeps every
+        // submission short (no watchdog trips on a slow device), and a wait after each prime bounds
+        // what is queued and surfaces a failure there.
+        let mut recorded: Vec<(Vec<Step<'_>>, Option<&'static str>, bool)> = Vec::new();
         for (i, plan) in plans.iter().enumerate() {
             let res = &buffers.residues[i];
             let half = (n / 2) as u64;
             let half_grid = grid(half);
             let full_grid = grid(n as u64);
-            let mut steps = vec![
-                Step {
-                    stage: Stage::Twiddles,
-                    buffers: vec![&buffers.forward_table],
-                    slot: plan.twiddles[0],
-                    grid: half_grid,
-                },
-                Step {
-                    stage: Stage::Twiddles,
-                    buffers: vec![&buffers.inverse_table],
-                    slot: plan.twiddles[1],
-                    grid: half_grid,
-                },
-                Step {
-                    stage: Stage::Load,
-                    buffers: vec![&buffers.input_a, res],
-                    slot: plan.load[0],
-                    grid: full_grid,
-                },
-                Step {
-                    stage: Stage::Load,
-                    buffers: vec![&buffers.input_b, &buffers.scratch],
-                    slot: plan.load[1],
-                    grid: full_grid,
-                },
-            ];
-            self.submit(gpu, &buffers.params, &steps).await?;
-            for (target, label) in [(res, "a"), (&buffers.scratch, "b")] {
-                steps = plan
+            recorded.push((
+                vec![
+                    Step {
+                        stage: Stage::Twiddles,
+                        buffers: vec![&buffers.forward_table],
+                        slot: plan.twiddles[0],
+                        grid: half_grid,
+                    },
+                    Step {
+                        stage: Stage::Twiddles,
+                        buffers: vec![&buffers.inverse_table],
+                        slot: plan.twiddles[1],
+                        grid: half_grid,
+                    },
+                    Step {
+                        stage: Stage::Load,
+                        buffers: vec![&buffers.input_a, res],
+                        slot: plan.load[0],
+                        grid: full_grid,
+                    },
+                    Step {
+                        stage: Stage::Load,
+                        buffers: vec![&buffers.input_b, &buffers.scratch],
+                        slot: plan.load[1],
+                        grid: full_grid,
+                    },
+                ],
+                None,
+                false,
+            ));
+            for (target, what) in [
+                (res, "forward transform of a"),
+                (&buffers.scratch, "forward transform of b"),
+            ] {
+                let steps = plan
                     .dif
                     .iter()
                     .map(|&slot| Step {
@@ -360,11 +417,9 @@ impl HugeMul {
                         grid: half_grid,
                     })
                     .collect();
-                self.submit(gpu, &buffers.params, &steps)
-                    .await
-                    .map_err(|e| format!("forward transform of {label}: {e}"))?;
+                recorded.push((steps, Some(what), false));
             }
-            steps = vec![Step {
+            let mut steps = vec![Step {
                 stage: Stage::Pointwise,
                 buffers: vec![res, &buffers.scratch],
                 slot: plan.pointwise,
@@ -376,101 +431,144 @@ impl HugeMul {
                 slot,
                 grid: half_grid,
             }));
-            self.submit(gpu, &buffers.params, &steps).await?;
-            gpu.wait_async().await?;
+            recorded.push((steps, None, true));
         }
 
         let chunk_grid = grid(chunks as u64);
-        let steps = vec![
-            Step {
-                stage: Stage::Crt,
-                buffers: vec![
-                    &buffers.residues[0],
-                    &buffers.residues[1],
-                    &buffers.residues[2],
-                    &buffers.scratch,
-                    &buffers.carries,
-                ],
-                slot: crt_slot,
-                grid: grid(n_pos as u64),
-            },
-            Step {
-                stage: Stage::CarryChunks,
-                buffers: vec![&buffers.scratch, &buffers.carries, &buffers.summaries],
-                slot: carry_slots[0],
-                grid: chunk_grid,
-            },
-            Step {
-                stage: Stage::CarryScan,
-                buffers: vec![&buffers.summaries],
-                slot: carry_slots[1],
-                grid: (1, 1),
-            },
-            Step {
-                stage: Stage::CarryApply,
-                buffers: vec![&buffers.scratch, &buffers.carries, &buffers.summaries],
-                slot: carry_slots[2],
-                grid: chunk_grid,
-            },
-        ];
-        self.submit(gpu, &buffers.params, &steps).await?;
-        let mut enc = device.create_command_encoder(&Default::default());
-        let bytes = words(n_pos);
-        enc.copy_buffer_to_buffer(&buffers.scratch, 0, &buffers.staging, 0, bytes);
-        queue.submit([enc.finish()]);
-        let mut out = gpu.read_back_async(&buffers.staging, bytes).await?;
-        out.truncate(n_pos);
-        Ok(out)
-    }
+        recorded.push((
+            vec![
+                Step {
+                    stage: Stage::Crt,
+                    buffers: vec![
+                        &buffers.residues[0],
+                        &buffers.residues[1],
+                        &buffers.residues[2],
+                        &buffers.scratch,
+                        &buffers.carries,
+                    ],
+                    slot: crt_slot,
+                    grid: grid(n_pos as u64),
+                },
+                Step {
+                    stage: Stage::CarryChunks,
+                    buffers: vec![&buffers.scratch, &buffers.carries, &buffers.summaries],
+                    slot: carry_slots[0],
+                    grid: chunk_grid,
+                },
+                Step {
+                    stage: Stage::CarryScan,
+                    buffers: vec![&buffers.summaries],
+                    slot: carry_slots[1],
+                    grid: (1, 1),
+                },
+                Step {
+                    stage: Stage::CarryApply,
+                    buffers: vec![&buffers.scratch, &buffers.carries, &buffers.summaries],
+                    slot: carry_slots[2],
+                    grid: chunk_grid,
+                },
+            ],
+            None,
+            false,
+        ));
 
-    /// Records `steps` in one compute pass and submits them.
-    async fn submit(
-        &self,
-        gpu: &Gpu,
-        params: &wgpu::Buffer,
-        steps: &[Step<'_>],
-    ) -> Result<(), String> {
-        let device = &gpu.device;
-        let groups = guarded(device, "huge multiply bind groups", || {
-            steps
+        let submissions = guarded(device, "huge multiply bind groups", || {
+            recorded
                 .iter()
-                .map(|step| {
-                    let layout = self.program(step.stage).pipeline().get_bind_group_layout(0);
-                    let mut entries = vec![wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: params,
-                            offset: step.slot.0,
-                            size: NonZeroU64::new(step.slot.1),
-                        }),
-                    }];
-                    for (i, buffer) in step.buffers.iter().enumerate() {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: i as u32 + 1,
-                            resource: buffer.as_entire_binding(),
-                        });
-                    }
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some(step.stage.name()),
-                        layout: &layout,
-                        entries: &entries,
-                    })
+                .map(|(steps, context, wait)| Submission {
+                    dispatches: steps
+                        .iter()
+                        .map(|step| {
+                            (
+                                step.stage,
+                                self.bind_group(gpu, &buffers.params, step),
+                                step.grid,
+                            )
+                        })
+                        .collect(),
+                    context: *context,
+                    wait: *wait,
                 })
                 .collect::<Vec<_>>()
         })
         .await?;
-        let mut enc = device.create_command_encoder(&Default::default());
+        drop(recorded);
+        Ok(Plan {
+            lens,
+            buffers,
+            submissions,
+        })
+    }
+
+    /// The bind group of one step: its parameter slot, then its buffers in binding order.
+    fn bind_group(&self, gpu: &Gpu, params: &wgpu::Buffer, step: &Step<'_>) -> wgpu::BindGroup {
+        let layout = self.program(step.stage).pipeline().get_bind_group_layout(0);
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: params,
+                offset: step.slot.0,
+                size: NonZeroU64::new(step.slot.1),
+            }),
+        }];
+        for (i, buffer) in step.buffers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: i as u32 + 1,
+                resource: buffer.as_entire_binding(),
+            });
+        }
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(step.stage.name()),
+            layout: &layout,
+            entries: &entries,
+        })
+    }
+
+    /// Records `dispatches` in one compute pass and submits them.
+    fn submit(&self, gpu: &Gpu, dispatches: &[Dispatch]) -> Result<(), String> {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            for (step, group) in steps.iter().zip(&groups) {
-                pass.set_pipeline(self.program(step.stage).pipeline());
+            for (stage, group, grid) in dispatches {
+                pass.set_pipeline(self.program(*stage).pipeline());
                 pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(step.grid.0, step.grid.1, 1);
+                pass.dispatch_workgroups(grid.0, grid.1, 1);
             }
         }
         gpu.queue.submit([enc.finish()]);
         gpu.check_health()
     }
+}
+
+/// The size in bytes of `w` words (at least one word: a buffer is never empty).
+fn words(w: usize) -> u64 {
+    (w.max(1) * 4) as u64
+}
+
+/// One dispatch of a submission: the stage, its bind group and its grid.
+type Dispatch = (Stage, wgpu::BindGroup, (u32, u32));
+
+/// The work of one product size, built once and reused while the size repeats.
+///
+/// The bind groups are what matters: a multiply records `9 log2 n + 19` dispatches, each with its own
+/// bind group. Creating and freeing that many per product made the NVIDIA Vulkan driver spin at process
+/// exit, for longer than linearly in the number of products (16 s after 10,000 products of 679 limbs
+/// on an RTX 4070); reused, they cost nothing there.
+struct Plan {
+    /// The operand lengths the plan was built for.
+    lens: (usize, usize),
+    buffers: Buffers,
+    /// The submissions of one product, in order.
+    submissions: Vec<Submission>,
+}
+
+/// One queue submission of a multiply.
+struct Submission {
+    dispatches: Vec<Dispatch>,
+    /// What the submission does, for its error message.
+    context: Option<&'static str>,
+    /// Whether to wait for the device after it.
+    wait: bool,
 }
 
 /// Every device buffer of one multiply.

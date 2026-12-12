@@ -4,6 +4,7 @@ pub mod compute;
 pub mod hugemul;
 mod kernel;
 pub mod limb_ops;
+pub mod mersenne;
 pub mod runner;
 
 use kernel::KernelCache;
