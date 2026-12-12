@@ -21,7 +21,7 @@ mod gpu_env;
 use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::MersenneEngine;
-use megamath::kernel::mersenne::WORKGROUP;
+use megamath::kernel::mersenne::{TAIL_LOG2B, WORKGROUP};
 use num_bigint::BigUint;
 use std::time::Instant;
 
@@ -40,7 +40,7 @@ enum Mode {
 enum Kind {
     Load,
     Butterfly,
-    Square,
+    Tail,
     Carry1,
     Carry2,
 }
@@ -107,22 +107,7 @@ fn butterfly{q}(i: u32) {{
             }
             (decls, by_field("butterfly"))
         }
-        Kind::Square => {
-            let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
-@group(0) @binding(2) var<storage, read_write> data61: array<u64>;"
-                .to_string();
-            for (q, w) in [("31", "u32"), ("61", "u64")] {
-                decls.push_str(&format!(
-                    "
-fn square{q}(i: u32) {{
-    let z = {w}(prm.zero);
-    data{q}[2u * i] = data{q}[2u * i] ^ z;
-    data{q}[2u * i + 1u] = data{q}[2u * i + 1u] ^ z;
-}}"
-                ));
-            }
-            (decls, by_field("square"))
-        }
+        Kind::Tail => return tail_source(mode),
         Kind::Carry1 => (
             "@group(0) @binding(1) var<storage, read> f31: array<u32>;
 @group(0) @binding(2) var<storage, read> f61: array<u64>;
@@ -177,6 +162,107 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     )
 }
 
+/// Stand-in for `Stage::Tail`: the same block loads and stores, the same tile, the same per-stage
+/// twiddle reads, tile traffic and barriers, the arithmetic replaced by XORs with zero.
+fn tail_source(mode: Mode) -> String {
+    let mut fields = String::new();
+    for (q, w, b0) in [("31", "u32", 1), ("61", "u64", 4)] {
+        let pass = |tab: &str| {
+            format!(
+                "    for (var s = S0; COND; s = NEXT) {{
+        let h = 1u << (s - 1u);
+        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
+            let j = k & (h - 1u);
+            let i0 = ((k >> (s - 1u)) << s) + j;
+            let t = j << (prm.log2n - s);
+            let w = C{q}({tab}{q}[2u * t] & z, {tab}{q}[2u * t + 1u] & z);
+            let u = get{q}(i0);
+            let v = get{q}(i0 + h);
+            put{q}(i0, C{q}(u.re ^ w.re, u.im ^ w.im));
+            put{q}(i0 + h, C{q}(v.re ^ w.re, v.im ^ w.im));
+        }}
+        workgroupBarrier();
+    }}"
+            )
+        };
+        let dif = pass("fwd")
+            .replace("S0", "prm.log2h")
+            .replace("COND", "s > 0u")
+            .replace("NEXT", "s - 1u");
+        let dit = pass("inv")
+            .replace("S0", "1u")
+            .replace("COND", "s <= prm.log2h")
+            .replace("NEXT", "s + 1u");
+        fields.push_str(&format!(
+            "
+@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{w}>;
+@group(0) @binding({b1}) var<storage, read> fwd{q}: array<{w}>;
+@group(0) @binding({b2}) var<storage, read> inv{q}: array<{w}>;
+fn tail{q}(block: u32, lid: u32) {{
+    let z = {w}(prm.zero);
+    let b = 1u << prm.log2h;
+    let base = block * b;
+    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+        put{q}(e, C{q}(data{q}[2u * (base + e)], data{q}[2u * (base + e) + 1u]));
+    }}
+    workgroupBarrier();
+{dif}
+    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+        let c = get{q}(e);
+        put{q}(e, C{q}(c.re ^ z, c.im ^ z));
+    }}
+    workgroupBarrier();
+{dit}
+    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+        let c = get{q}(e);
+        data{q}[2u * (base + e)] = c.re;
+        data{q}[2u * (base + e) + 1u] = c.im;
+    }}
+}}
+",
+            b1 = b0 + 1,
+            b2 = b0 + 2,
+        ));
+    }
+    let words = 4u32 << TAIL_LOG2B;
+    let skip = match mode {
+        Mode::Memory => "",
+        Mode::Empty | Mode::Tiny => "    if (prm.zero == 0u) { return; }\n",
+    };
+    format!(
+        "enable wgpu_int64;
+struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32 }}
+@group(0) @binding(0) var<uniform> prm: P;
+struct C31 {{ re: u32, im: u32 }}
+struct C61 {{ re: u64, im: u64 }}
+var<workgroup> tile: array<u32, {words}>;
+fn get31(e: u32) -> C31 {{ return C31(tile[2u * e], tile[2u * e + 1u]); }}
+fn put31(e: u32, c: C31) {{ tile[2u * e] = c.re; tile[2u * e + 1u] = c.im; }}
+fn get61(e: u32) -> C61 {{
+    return C61(u64(tile[4u * e]) | (u64(tile[4u * e + 1u]) << 32u),
+               u64(tile[4u * e + 2u]) | (u64(tile[4u * e + 3u]) << 32u));
+}}
+fn put61(e: u32, c: C61) {{
+    tile[4u * e] = u32(c.re);
+    tile[4u * e + 1u] = u32(c.re >> 32u);
+    tile[4u * e + 2u] = u32(c.im);
+    tile[4u * e + 3u] = u32(c.im >> 32u);
+}}
+{fields}
+@compute @workgroup_size({WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+{skip}    let g = wid.y * nwg.x + wid.x;
+    if (g < prm.count) {{
+        tail31(g, lid);
+    }} else if (g < 2u * prm.count) {{
+        tail61(g - prm.count, lid);
+    }}
+}}
+"
+    )
+}
+
 struct Step {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
@@ -224,7 +310,8 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
     };
     let full = params(n, 0);
     let stages: Vec<wgpu::Buffer> = (0..log2n).map(|h| params(n, h)).collect();
-    let double = params(2 * n, 0);
+    let log2b = TAIL_LOG2B.min(log2n);
+    let tail = params(n >> log2b, log2b);
     let per_chunk = params(chunks, 0);
 
     let mut cache: Vec<(String, wgpu::ComputePipeline)> = Vec::new();
@@ -277,11 +364,13 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
     let mut steps = vec![step(Kind::Load, &full, &[&words, &f31, &f61], n)];
     let fwd = [&f31, &tabs[0], &f61, &tabs[2]];
     let inv = [&f31, &tabs[1], &f61, &tabs[3]];
-    for h in (0..log2n).rev() {
+    for h in (log2b..log2n).rev() {
         steps.push(step(Kind::Butterfly, &stages[h as usize], &fwd, n));
     }
-    steps.push(step(Kind::Square, &double, &[&f31, &f61], 2 * n));
-    for h in 0..log2n {
+    let tail_bufs = [&f31, &tabs[0], &tabs[1], &f61, &tabs[2], &tabs[3]];
+    let tail_threads = ((2 * n) >> log2b) * u64::from(WORKGROUP);
+    steps.push(step(Kind::Tail, &tail, &tail_bufs, tail_threads));
+    for h in log2b..log2n {
         steps.push(step(Kind::Butterfly, &stages[h as usize], &inv, n));
     }
     steps.push(step(

@@ -1,5 +1,7 @@
 # Mersenne engine: both fields in one dispatch (2026-12-12)
 
+The next change, the transform's tail in workgroup memory, is in `2026-12-12-mersenne-fused-tail.md`.
+
 `docs/results/2026-12-12-mersenne-dispatch-probe.md` found that up to n = 2^15 most of a squaring is
 per-dispatch overhead, about 1.7 µs a dispatch on the RTX 4070 Laptop even when the dispatch does
 nothing. The engine ran every butterfly stage and the square twice, once in GF(M31^2) and once in

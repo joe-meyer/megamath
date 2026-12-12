@@ -14,6 +14,10 @@ use crate::scheme::Caps;
 /// Invocations per workgroup in every stage.
 pub const WORKGROUP: u32 = 256;
 
+/// [`Stage::Tail`] works on blocks of at most `2^TAIL_LOG2B` points: 1,024 GF(M61^2) points are
+/// 16 KiB, the default `max_compute_workgroup_storage_size`, so every adapter can run it.
+pub const TAIL_LOG2B: u32 = 10;
+
 /// What the stages need from the device.
 pub fn requires() -> Caps {
     Caps {
@@ -120,7 +124,8 @@ fn split(hi: i64, lo: i64, b: u32) -> Split {
 ";
 
 /// One stage of the engine. The transform stages work in both fields in one dispatch: the first half
-/// of the invocations in GF(M31^2), the second half in GF(M61^2).
+/// of the invocations (or workgroups, for [`Stage::Tail`]) in GF(M31^2), the second half in
+/// GF(M61^2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     /// Words to both fields, weighted. `count = n`. Bindings: `words` (read), `f31`, `f61`.
@@ -128,8 +133,14 @@ pub enum Stage {
     /// One decimation-in-frequency stage of half-size `2^log2h` in both fields: `n / 2` butterflies
     /// in each, so `count = n`. Bindings: `data31`, `tab31` (read), `data61`, `tab61` (read).
     Dif,
-    /// Squares every element of both fields. `count = 2 n`. Bindings: `data31`, `data61`.
-    Square,
+    /// The rest of the forward transform, the square and the start of the inverse transform, in
+    /// workgroup memory: each workgroup loads one block of `2^log2b` consecutive points of one field,
+    /// runs the decimation-in-frequency stages of half-size `2^(log2b - 1)` down to 1, squares, runs
+    /// the decimation-in-time stages of half-size 1 up to `2^(log2b - 1)`, and writes the block
+    /// back. `log2b <= min(TAIL_LOG2B, log2 n)` travels in the `log2h` parameter; `count = n /
+    /// 2^log2b` blocks per field, so `2 count` workgroups, the first `count` in GF(M31^2).
+    /// Bindings: `data31`, `fwd31` (read), `inv31` (read), `data61`, `fwd61` (read), `inv61` (read).
+    Tail,
     /// One decimation-in-time stage in both fields. As `Dif`.
     Dit,
     /// Unweight, CRT and carry pass 1, per chunk. `count = chunks`. Bindings: `f31` (read), `f61`
@@ -145,7 +156,7 @@ impl Stage {
     pub const ALL: [Stage; 6] = [
         Stage::Load,
         Stage::Dif,
-        Stage::Square,
+        Stage::Tail,
         Stage::Dit,
         Stage::Carry1,
         Stage::Carry2,
@@ -156,7 +167,7 @@ impl Stage {
         match self {
             Stage::Load => "mersenne load",
             Stage::Dif => "mersenne dif",
-            Stage::Square => "mersenne square",
+            Stage::Tail => "mersenne tail",
             Stage::Dit => "mersenne dit",
             Stage::Carry1 => "mersenne carry1",
             Stage::Carry2 => "mersenne carry2",
@@ -168,7 +179,7 @@ impl Stage {
         match self {
             Stage::Load => &["words", "f31", "f61"],
             Stage::Dif | Stage::Dit => &["data31", "tab31", "data61", "tab61"],
-            Stage::Square => &["data31", "data61"],
+            Stage::Tail => &["data31", "fwd31", "inv31", "data61", "fwd61", "inv61"],
             Stage::Carry1 => &["f31", "f61", "words", "carries"],
             Stage::Carry2 => &["words", "carries", "flag"],
         }
@@ -197,7 +208,7 @@ impl Stage {
             ),
             Stage::Dif => butterflies(false),
             Stage::Dit => butterflies(true),
-            Stage::Square => square(),
+            Stage::Tail => return tail(),
             Stage::Carry1 => (
                 "@group(0) @binding(1) var<storage, read> f31: array<u32>;
 @group(0) @binding(2) var<storage, read> f61: array<u64>;
@@ -254,7 +265,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 
 /// Both fields' work in one dispatch of `count` invocations: invocation `i < count / 2` calls
-/// `{f}31(i)`, the rest `{f}61(i - count / 2)`. `count / 2` is `n / 2` or `n`, a multiple of
+/// `{f}31(i)`, the rest `{f}61(i - count / 2)`. `count / 2` is `n / 2`, a multiple of
 /// [`WORKGROUP`] once `n >= 512`, so then every workgroup works in one field and the branch never
 /// splits a workgroup (below that it may, which is only slower).
 fn by_field(f: &str) -> String {
@@ -309,24 +320,107 @@ fn butterfly{q}(i: u32) {{
     (decls, by_field("butterfly"))
 }
 
-/// Squares every element of both fields (twin of the `csq` loop in `Ibdwt::square`).
-fn square() -> (String, String) {
-    let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
-@group(0) @binding(2) var<storage, read_write> data61: array<u64>;
-"
-    .to_string();
-    for q in ["31", "61"] {
-        decls.push_str(&format!(
+/// The [`Stage::Tail`] shader (its own entry point: it branches on the workgroup, not the
+/// invocation, so every invocation of a workgroup reaches every barrier).
+fn tail() -> String {
+    let mut fields = String::new();
+    for (q, word) in [("31", "u32"), ("61", "u64")] {
+        fields.push_str(&format!(
             "
-fn square{q}(i: u32) {{
-    let c = csq{q}(C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
-    data{q}[2u * i] = c.re;
-    data{q}[2u * i + 1u] = c.im;
+@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{word}>;
+@group(0) @binding({b1}) var<storage, read> fwd{q}: array<{word}>;
+@group(0) @binding({b2}) var<storage, read> inv{q}: array<{word}>;
+
+// One block of 2^log2b points of GF(M{q}^2), the block-th of the vector, transformed in the tile:
+// the same butterflies, twiddles and order as the Dif and Dit stages and the square would apply.
+fn tail{q}(block: u32, lid: u32) {{
+    let b = 1u << prm.log2h;
+    let base = block * b;
+    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+        put{q}(e, C{q}(data{q}[2u * (base + e)], data{q}[2u * (base + e) + 1u]));
+    }}
+    workgroupBarrier();
+    // Decimation in frequency, half-size 2^(s - 1) for s = log2b down to 1.
+    for (var s = prm.log2h; s > 0u; s = s - 1u) {{
+        let h = 1u << (s - 1u);
+        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
+            let j = k & (h - 1u);
+            let i0 = ((k >> (s - 1u)) << s) + j;
+            let t = j << (prm.log2n - s);
+            let w = C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
+            let u = get{q}(i0);
+            let v = get{q}(i0 + h);
+            put{q}(i0, cadd{q}(u, v));
+            put{q}(i0 + h, cmul{q}(csub{q}(u, v), w));
+        }}
+        workgroupBarrier();
+    }}
+    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+        put{q}(e, csq{q}(get{q}(e)));
+    }}
+    workgroupBarrier();
+    // Decimation in time, half-size 2^(s - 1) for s = 1 up to log2b.
+    for (var s = 1u; s <= prm.log2h; s = s + 1u) {{
+        let h = 1u << (s - 1u);
+        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
+            let j = k & (h - 1u);
+            let i0 = ((k >> (s - 1u)) << s) + j;
+            let t = j << (prm.log2n - s);
+            let w = C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
+            let u = get{q}(i0);
+            let v = cmul{q}(get{q}(i0 + h), w);
+            put{q}(i0, cadd{q}(u, v));
+            put{q}(i0 + h, csub{q}(u, v));
+        }}
+        workgroupBarrier();
+    }}
+    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+        let c = get{q}(e);
+        data{q}[2u * (base + e)] = c.re;
+        data{q}[2u * (base + e) + 1u] = c.im;
+    }}
 }}
-"
+",
+            b0 = if q == "31" { 1 } else { 4 },
+            b1 = if q == "31" { 2 } else { 5 },
+            b2 = if q == "31" { 3 } else { 6 },
         ));
     }
-    (decls, by_field("square"))
+    let words = 4u32 << TAIL_LOG2B;
+    format!(
+        "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}
+// The block being transformed, as u32 words: one array for both fields, since the workgroup memory
+// limit counts every declared array (a GF(M31^2) point is 2 words, re and im; a GF(M61^2) point 4,
+// re low and high, im low and high). {words} words = 2^TAIL_LOG2B GF(M61^2) points = 16 KiB.
+var<workgroup> tile: array<u32, {words}>;
+fn get31(e: u32) -> C31 {{ return C31(tile[2u * e], tile[2u * e + 1u]); }}
+fn put31(e: u32, c: C31) {{ tile[2u * e] = c.re; tile[2u * e + 1u] = c.im; }}
+fn get61(e: u32) -> C61 {{
+    return C61(u64(tile[4u * e]) | (u64(tile[4u * e + 1u]) << 32u),
+               u64(tile[4u * e + 2u]) | (u64(tile[4u * e + 3u]) << 32u));
+}}
+fn put61(e: u32, c: C61) {{
+    tile[4u * e] = u32(c.re);
+    tile[4u * e + 1u] = u32(c.re >> 32u);
+    tile[4u * e + 2u] = u32(c.im);
+    tile[4u * e + 3u] = u32(c.im >> 32u);
+}}
+{fields}
+// Workgroup g < count transforms block g of GF(M31^2), count <= g < 2 count block g - count of
+// GF(M61^2), the rest (grid rounding) nothing. g depends only on the workgroup, so the branch is
+// uniform and every barrier is reached by the whole workgroup.
+@compute @workgroup_size({WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+    if (g < prm.count) {{
+        tail31(g, lid);
+    }} else if (g < 2u * prm.count) {{
+        tail61(g - prm.count, lid);
+    }}
+}}
+"
+    )
 }
 
 #[cfg(test)]
@@ -377,6 +471,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_tail_fits_the_default_workgroup_memory() {
+        let words = 4u64 << TAIL_LOG2B;
+        assert!(4 * words <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
+        assert!(
+            Stage::Tail
+                .source()
+                .contains(&format!("array<u32, {words}>"))
+        );
     }
 
     #[test]
