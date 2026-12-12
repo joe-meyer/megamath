@@ -94,8 +94,10 @@ fn mmul(a: u32, b: u32) -> u32 {{
 }
 
 fn source(helpers: &str, init: &str, step: &str, fold: &str) -> String {
+    // naga accepts `u64` only after `enable wgpu_int64;`, which must open the module.
     format!(
-        "{FIELD_WGSL}
+        "enable wgpu_int64;
+{FIELD_WGSL}
 {helpers}
 struct Q {{ k: u32, s0: u32, s1: u32, s2: u32 }}
 @group(0) @binding(0) var<uniform> prm: Q;

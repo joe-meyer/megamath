@@ -7,8 +7,8 @@
 //!
 //! Limits: `p` from 64 to about 2.6e8 (a transform of at most 2^23 points, so one GF(M61^2) vector fits
 //! one 128 MiB storage binding; checked up to 2^23 points, see `tests/mersenne_engine.rs`). Device memory
-//! is about 56.5 `n` bytes in all (words 4, the two field vectors 8 and 16, the four twiddle tables 4 + 4
-//! + 8 + 8 = 24, staging 4, the carries 0.5, per point).
+//! is about 56.5 `n` bytes in all (words 4, the two field vectors 8 and 16, the four twiddle tables
+//! 4 + 4 + 8 + 8 = 24, staging 4, the carries 0.5, per point).
 //! Needs `SHADER_INT64`.
 
 use super::compute::Program;

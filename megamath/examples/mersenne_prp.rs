@@ -59,7 +59,7 @@ fn reduce(mut v: Vec<u32>, p: usize) -> Vec<u32> {
         }
         // Keep the low `p` bits, then add the high part back: 2^p is 1 modulo 2^p - 1.
         v.truncate(width);
-        if p % 32 != 0 && v.len() == width {
+        if !p.is_multiple_of(32) && v.len() == width {
             v[width - 1] &= (1u32 << (p % 32)) - 1;
         }
         let mut carry = 0u64;
@@ -77,7 +77,7 @@ fn reduce(mut v: Vec<u32>, p: usize) -> Vec<u32> {
     }
     v.resize(width, 0);
     // All p bits set is N itself, which is 0 modulo N.
-    let top = if p % 32 == 0 {
+    let top = if p.is_multiple_of(32) {
         u32::MAX
     } else {
         (1u32 << (p % 32)) - 1

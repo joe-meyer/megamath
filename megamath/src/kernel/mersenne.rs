@@ -7,6 +7,7 @@
 //! imaginary parts interleaved), a GF(M61^2) vector `array<u64>` of `2 n`; twiddle tables are the same
 //! layouts with `n / 2` elements; the carries are `array<i64>`, one per chunk; the flag one `u32`.
 
+use super::ENABLE_INT64;
 use crate::arith::mersenne::CARRY_CHUNK;
 use crate::scheme::Caps;
 
@@ -22,7 +23,8 @@ pub fn requires() -> Caps {
 }
 
 /// The field helpers: GF(M31), GF(M61), their complex extensions, rotations. No bindings, so a probe
-/// or another kernel can include them.
+/// or another kernel can include them; they use `u64`, so the module must start with
+/// `enable wgpu_int64;`.
 pub const FIELD_WGSL: &str = "
 const M31: u32 = 0x7fffffffu;
 struct C31 { re: u32, im: u32 }
@@ -183,7 +185,7 @@ impl Stage {
         }
     }
 
-    /// The complete shader source.
+    /// The complete shader source. It starts with `enable wgpu_int64;`.
     pub fn source(self) -> String {
         let (decls, body) = match self {
             Stage::Load => (
@@ -251,7 +253,7 @@ impl Stage {
             ),
         };
         format!(
-            "{FIELD_WGSL}{ENGINE_WGSL}
+            "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}
 {decls}
 
 @compute @workgroup_size({WORKGROUP})
