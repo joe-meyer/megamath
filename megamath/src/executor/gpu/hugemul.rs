@@ -497,7 +497,73 @@ impl HugeMul {
             lens,
             buffers,
             submissions,
+            params: slots.words,
+            stride_words: slots.stride_words,
         })
+    }
+
+    /// Timing only, for `examples/hugemul_probe.rs`: records the dispatches of `reps` products of
+    /// `lens` limbs back to back, with no wait between them (a multiply waits after each prime), and
+    /// waits once at the end. Nothing is uploaded or read back, so the result is meaningless. With
+    /// `idle`, the first word of every parameter block (the count every stage bounds its work by) is
+    /// zero for the run, so every workgroup returns at once: the same dispatches, grids and bind
+    /// groups doing no work. Returns the dispatches of one product.
+    #[doc(hidden)]
+    pub async fn replay_async(
+        &self,
+        gpu: &Gpu,
+        lens: (usize, usize),
+        reps: usize,
+        idle: bool,
+    ) -> Result<usize, String> {
+        let width = lens.0 + lens.1;
+        if lens.0 == 0 || lens.1 == 0 || width > Self::max_product_limbs(gpu) {
+            return Err(format!("no replay of {} by {} limbs", lens.0, lens.1));
+        }
+        let cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let plan = match cached {
+            Some(plan) if plan.lens == lens => plan,
+            stale => {
+                drop(stale);
+                self.plan(gpu, lens, (width - 1).next_power_of_two().max(2))
+                    .await?
+            }
+        };
+        if idle {
+            let mut words = plan.params.clone();
+            for block in words.chunks_mut(plan.stride_words) {
+                block[0] = 0;
+            }
+            gpu.queue
+                .write_buffer(&plan.buffers.params, 0, bytemuck::cast_slice(&words));
+        }
+        // Wait whenever about REPLAY_QUEUE dispatches are in flight: thousands of queued submissions
+        // ran an AMD Vulkan driver (RX 6700 XT, Windows) out of memory. At most one wait per that many
+        // dispatches, so a few microseconds a product at the smallest sizes.
+        const REPLAY_QUEUE: usize = 4096;
+        let per: usize = plan.submissions.iter().map(|s| s.dispatches.len()).sum();
+        let mut queued = 0;
+        for _ in 0..reps {
+            if queued > 0 && queued + per > REPLAY_QUEUE {
+                gpu.wait_async().await?;
+                queued = 0;
+            }
+            for submission in &plan.submissions {
+                self.submit(gpu, &submission.dispatches)?;
+            }
+            queued += per;
+        }
+        if idle {
+            gpu.queue
+                .write_buffer(&plan.buffers.params, 0, bytemuck::cast_slice(&plan.params));
+        }
+        gpu.wait_async().await?;
+        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) = Some(plan);
+        Ok(per)
     }
 
     /// The bind group of one step: its parameter slot, then its buffers in binding order.
@@ -560,6 +626,9 @@ struct Plan {
     buffers: Buffers,
     /// The submissions of one product, in order.
     submissions: Vec<Submission>,
+    /// The parameter words as uploaded, every block at a multiple of `stride_words`.
+    params: Vec<u32>,
+    stride_words: usize,
 }
 
 /// One queue submission of a multiply.

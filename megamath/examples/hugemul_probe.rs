@@ -19,6 +19,13 @@
 //! limbs, and the GPU against `num-bigint` and the CPU transform from 4,096 to 65,536 limbs.
 //!
 //!   cargo run --release -p megamath --example hugemul_probe -- crossover
+//!
+//! With `split` it splits the GPU multiply's time at operands of 2^k limbs each: the wall time of
+//! `mul_limbs_async` (upload, the three primes with a wait after each, readback), the GPU time of
+//! its dispatches replayed back to back with no waits (`chain`), and the same dispatches with every
+//! workgroup returning at once (`idle`: what the launches alone cost). Medians in microseconds.
+//!
+//!   cargo run --release -p megamath --example hugemul_probe -- split
 
 #[path = "../tests/common/gpu_env.rs"]
 mod gpu_env;
@@ -323,7 +330,60 @@ fn unbalanced() {
     }
 }
 
+/// The median of `runs` timings of `f`, in microseconds.
+fn median_us(runs: usize, mut f: impl FnMut() -> f64) -> f64 {
+    let mut t: Vec<f64> = (0..runs).map(|_| f()).collect();
+    t.sort_by(f64::total_cmp);
+    t[runs / 2]
+}
+
+fn split() {
+    let gpu = gpu_env::open().expect("an adapter");
+    let m = pollster::block_on(HugeMul::new_async(&gpu)).expect("the huge multiply");
+    println!("adapter: {}", gpu.describe());
+    // Reach working clocks first.
+    let (a, b) = (limbs(65536, 5), limbs(65536, 6));
+    best_ms(1.5, || {
+        drop(pollster::block_on(m.mul_limbs_async(&gpu, &a, &b)).unwrap())
+    });
+    println!("limbs each | points | dispatches | wall us | chain us | idle us");
+    for k in 8..=22 {
+        let n = 1usize << k;
+        if 2 * n > HugeMul::max_product_limbs(&gpu) {
+            break;
+        }
+        let (a, b) = (limbs(n, 1), limbs(n, 2));
+        // Enough products per timing to cover the clock's resolution and the final wait.
+        let reps = (1usize << 22 >> k).clamp(2, 200);
+        let wall = median_us(7, || {
+            let t = Instant::now();
+            for _ in 0..reps {
+                drop(pollster::block_on(m.mul_limbs_async(&gpu, &a, &b)).unwrap());
+            }
+            t.elapsed().as_secs_f64() * 1e6 / reps as f64
+        });
+        let mut dispatches = 0;
+        let mut replay = |idle: bool| {
+            median_us(7, || {
+                let t = Instant::now();
+                dispatches = pollster::block_on(m.replay_async(&gpu, (n, n), reps, idle)).unwrap();
+                t.elapsed().as_secs_f64() * 1e6 / reps as f64
+            })
+        };
+        let chain = replay(false);
+        let idle = replay(true);
+        println!(
+            "2^{k:<2} {n:>8} | {:>8} | {dispatches:>10} | {wall:>9.1} | {chain:>9.1} | {idle:>8.1}",
+            (2 * n - 1).next_power_of_two()
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "split") {
+        split();
+        return;
+    }
     if std::env::args().any(|a| a == "unbalanced") {
         unbalanced();
         return;
