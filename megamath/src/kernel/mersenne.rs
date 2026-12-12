@@ -18,6 +18,32 @@ pub const WORKGROUP: u32 = 256;
 /// 16 KiB, the default `max_compute_workgroup_storage_size`, so every adapter can run it.
 pub const TAIL_LOG2B: u32 = 10;
 
+/// The most butterfly stages one [`Stage::Dif`] or [`Stage::Dit`] pass runs. A pass's tile is
+/// `2^m` rows of `2^(TAIL_LOG2B - m)` consecutive points, so `m <= 7` keeps every row at least 8
+/// points: 128 bytes of GF(M61^2), 64 of GF(M31^2), whole memory transactions.
+pub const HEAD_MAX_STAGES: u32 = 7;
+
+/// The passes of the forward transform before the tail, as `(lo, m)`: `m` stages of half-size
+/// `2^(lo + m - 1)` down to `2^lo`, first pass first. They cover half-sizes `2^b` to `2^(log2 n - 1)`
+/// with `b = min(TAIL_LOG2B, log2 n)` in as few passes of at most [`HEAD_MAX_STAGES`] stages as
+/// possible, split as evenly as possible (larger passes first). The inverse transform after the tail
+/// runs the same passes in reverse order. Empty when `log2 n <= TAIL_LOG2B`.
+pub fn head_passes(log2n: u32) -> Vec<(u32, u32)> {
+    let b = TAIL_LOG2B.min(log2n);
+    let stages = log2n - b;
+    let passes = stages.div_ceil(HEAD_MAX_STAGES);
+    let mut out = Vec::new();
+    let mut top = log2n;
+    for k in 0..passes {
+        // The first `stages % passes` passes take one stage more.
+        let m = stages / passes + u32::from(k < stages % passes);
+        out.push((top - m, m));
+        top -= m;
+    }
+    debug_assert_eq!(top, b);
+    out
+}
+
 /// What the stages need from the device.
 pub fn requires() -> Caps {
     Caps {
@@ -87,7 +113,7 @@ fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im))
 /// The parameter block, the word layout and weights, the CRT and the split (twins of
 /// `Ibdwt::{start, bits, s, weight_shift, unweight_shift}`, `crt` and `split`).
 const ENGINE_WGSL: &str = "
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, pad0: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: i64, lo: i64 }
@@ -123,15 +149,22 @@ fn split(hi: i64, lo: i64, b: u32) -> Split {
 }
 ";
 
+/// The parameter block's size in bytes (`P` in the shaders: twelve `u32`).
+pub const PARAM_BYTES: u64 = 48;
+
 /// One stage of the engine. The transform stages work in both fields in one dispatch: the first half
-/// of the invocations (or workgroups, for [`Stage::Tail`]) in GF(M31^2), the second half in
-/// GF(M61^2).
+/// of the workgroups in GF(M31^2), the second half in GF(M61^2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     /// Words to both fields, weighted. `count = n`. Bindings: `words` (read), `f31`, `f61`.
     Load,
-    /// One decimation-in-frequency stage of half-size `2^log2h` in both fields: `n / 2` butterflies
-    /// in each, so `count = n`. Bindings: `data31`, `tab31` (read), `data61`, `tab61` (read).
+    /// One pass of the forward transform before the tail ([`head_passes`]), in workgroup memory: the
+    /// `m` decimation-in-frequency stages of half-size `2^(lo + m - 1)` down to `2^lo` only combine
+    /// points that agree outside index bits `lo..lo + m`, so each workgroup loads a tile of `2^m` rows
+    /// (stride `2^lo`) of `2^(TAIL_LOG2B - m)` consecutive points, runs the `m` stages, and writes it
+    /// back. `lo` travels in `log2h`, `m` in `m`; `count = n / 2^TAIL_LOG2B` tiles per field, so
+    /// `2 count` workgroups, the first `count` in GF(M31^2). Needs `log2 n > TAIL_LOG2B`. Bindings:
+    /// `data31`, `tab31` (read), `data61`, `tab61` (read).
     Dif,
     /// The rest of the forward transform, the square and the start of the inverse transform, in
     /// workgroup memory: each workgroup loads one block of `2^log2b` consecutive points of one field,
@@ -141,7 +174,8 @@ pub enum Stage {
     /// 2^log2b` blocks per field, so `2 count` workgroups, the first `count` in GF(M31^2).
     /// Bindings: `data31`, `fwd31` (read), `inv31` (read), `data61`, `fwd61` (read), `inv61` (read).
     Tail,
-    /// One decimation-in-time stage in both fields. As `Dif`.
+    /// One pass of the inverse transform after the tail: the `m` decimation-in-time stages of
+    /// half-size `2^lo` up to `2^(lo + m - 1)`, tiled as `Dif`. As `Dif`.
     Dit,
     /// Unweight, CRT and carry pass 1, per chunk. `count = chunks`. Bindings: `f31` (read), `f61`
     /// (read), `words`, `carries`.
@@ -206,8 +240,8 @@ impl Stage {
     f61[2u * i + 1u] = u64(0u);"
                     .to_string(),
             ),
-            Stage::Dif => butterflies(false),
-            Stage::Dit => butterflies(true),
+            Stage::Dif => return head(false),
+            Stage::Dit => return head(true),
             Stage::Tail => return tail(),
             Stage::Carry1 => (
                 "@group(0) @binding(1) var<storage, read> f31: array<u32>;
@@ -262,62 +296,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 "
         )
     }
-}
-
-/// Both fields' work in one dispatch of `count` invocations: invocation `i < count / 2` calls
-/// `{f}31(i)`, the rest `{f}61(i - count / 2)`. `count / 2` is `n / 2`, a multiple of
-/// [`WORKGROUP`] once `n >= 512`, so then every workgroup works in one field and the branch never
-/// splits a workgroup (below that it may, which is only slower).
-fn by_field(f: &str) -> String {
-    format!(
-        "    let half = prm.count / 2u;
-    if (i < half) {{ {f}31(i); }} else {{ {f}61(i - half); }}"
-    )
-}
-
-/// A radix-2 stage of half-size `2^log2h` in both fields (twin of `arith::mersenne::{forward,
-/// inverse}`): in each, the pair `(i0, i0 + h)`, twiddle `w^(j n / 2h)`.
-fn butterflies(dit: bool) -> (String, String) {
-    let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
-@group(0) @binding(2) var<storage, read> tab31: array<u32>;
-@group(0) @binding(3) var<storage, read_write> data61: array<u64>;
-@group(0) @binding(4) var<storage, read> tab61: array<u64>;
-"
-    .to_string();
-    for q in ["31", "61"] {
-        let step = if dit {
-            format!(
-                "    let v = cmul{q}(C{q}(data{q}[2u * i1], data{q}[2u * i1 + 1u]), w);
-    let s = cadd{q}(u, v);
-    let r = csub{q}(u, v);"
-            )
-        } else {
-            format!(
-                "    let v = C{q}(data{q}[2u * i1], data{q}[2u * i1 + 1u]);
-    let s = cadd{q}(u, v);
-    let r = cmul{q}(csub{q}(u, v), w);"
-            )
-        };
-        decls.push_str(&format!(
-            "
-fn butterfly{q}(i: u32) {{
-    let h = 1u << prm.log2h;
-    let j = i & (h - 1u);
-    let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
-    let i1 = i0 + h;
-    let t = j << (prm.log2n - 1u - prm.log2h);
-    let w = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
-    let u = C{q}(data{q}[2u * i0], data{q}[2u * i0 + 1u]);
-{step}
-    data{q}[2u * i0] = s.re;
-    data{q}[2u * i0 + 1u] = s.im;
-    data{q}[2u * i1] = r.re;
-    data{q}[2u * i1 + 1u] = r.im;
-}}
-"
-        ));
-    }
-    (decls, by_field("butterfly"))
 }
 
 /// The [`Stage::Tail`] shader (its own entry point: it branches on the workgroup, not the
@@ -386,12 +364,21 @@ fn tail{q}(block: u32, lid: u32) {{
             b2 = if q == "31" { 3 } else { 6 },
         ));
     }
+    format!(
+        "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}{tile}{fields}{main}",
+        tile = tile_wgsl(),
+        main = by_workgroup("tail"),
+    )
+}
+
+/// The tile both workgroup-memory stages work in, as `u32` words: one array for both fields, since
+/// the workgroup memory limit counts every declared array (a GF(M31^2) point is 2 words, re and im;
+/// a GF(M61^2) point 4, re low and high, im low and high). `4 2^TAIL_LOG2B` words =
+/// `2^TAIL_LOG2B` GF(M61^2) points = 16 KiB.
+fn tile_wgsl() -> String {
     let words = 4u32 << TAIL_LOG2B;
     format!(
-        "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}
-// The block being transformed, as u32 words: one array for both fields, since the workgroup memory
-// limit counts every declared array (a GF(M31^2) point is 2 words, re and im; a GF(M61^2) point 4,
-// re low and high, im low and high). {words} words = 2^TAIL_LOG2B GF(M61^2) points = 16 KiB.
+        "
 var<workgroup> tile: array<u32, {words}>;
 fn get31(e: u32) -> C31 {{ return C31(tile[2u * e], tile[2u * e + 1u]); }}
 fn put31(e: u32, c: C31) {{ tile[2u * e] = c.re; tile[2u * e + 1u] = c.im; }}
@@ -405,21 +392,115 @@ fn put61(e: u32, c: C61) {{
     tile[4u * e + 2u] = u32(c.im);
     tile[4u * e + 3u] = u32(c.im >> 32u);
 }}
-{fields}
-// Workgroup g < count transforms block g of GF(M31^2), count <= g < 2 count block g - count of
-// GF(M61^2), the rest (grid rounding) nothing. g depends only on the workgroup, so the branch is
-// uniform and every barrier is reached by the whole workgroup.
+"
+    )
+}
+
+/// The entry point of a workgroup-memory stage: workgroup `g < count` works on tile `g` of
+/// GF(M31^2) (`{f}31`), `count <= g < 2 count` on tile `g - count` of GF(M61^2), the rest (grid
+/// rounding) on nothing. `g` depends only on the workgroup, so the branch is uniform and every
+/// barrier is reached by the whole workgroup.
+fn by_workgroup(f: &str) -> String {
+    format!(
+        "
 @compute @workgroup_size({WORKGROUP})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {{
     let g = wid.y * nwg.x + wid.x;
     if (g < prm.count) {{
-        tail31(g, lid);
+        {f}31(g, lid);
     }} else if (g < 2u * prm.count) {{
-        tail61(g - prm.count, lid);
+        {f}61(g - prm.count, lid);
     }}
 }}
 "
+    )
+}
+
+/// The [`Stage::Dif`] or [`Stage::Dit`] shader: one pass of `m` stages over tiles of strided rows.
+fn head(dit: bool) -> String {
+    let mut fields = String::new();
+    for (q, word, b0) in [("31", "u32", 1), ("61", "u64", 3)] {
+        let (stages, step) = if dit {
+            (
+                "for (var s = 1u; s <= m; s = s + 1u)",
+                format!(
+                    "let u = get{q}(e0);
+            let v = cmul{q}(get{q}(e1), w);
+            put{q}(e0, cadd{q}(u, v));
+            put{q}(e1, csub{q}(u, v));"
+                ),
+            )
+        } else {
+            (
+                "for (var s = m; s > 0u; s = s - 1u)",
+                format!(
+                    "let u = get{q}(e0);
+            let v = get{q}(e1);
+            put{q}(e0, cadd{q}(u, v));
+            put{q}(e1, cmul{q}(csub{q}(u, v), w));"
+                ),
+            )
+        };
+        let order = if dit {
+            "half-size 2^lo up to 2^(lo + m - 1)"
+        } else {
+            "half-size 2^(lo + m - 1) down to 2^lo"
+        };
+        fields.push_str(&format!(
+            "
+@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{word}>;
+@group(0) @binding({b1}) var<storage, read> tab{q}: array<{word}>;
+
+// Tile g of GF(M{q}^2): rows r < 2^m at stride 2^lo, each 2^lw consecutive points from column c0;
+// tile element e = r 2^lw + x is point hi + r 2^lo + c0 + x. A row is lw >= 3 bits wide and starts
+// at a multiple of 2^lw, and lo >= TAIL_LOG2B >= lw, so c0 + x < 2^lo. The {order} stages only pair
+// rows r0 and r0 + 2^(s - 1) of one column, with the twiddle of the separate stage: j = (point index)
+// mod 2^(lo + s - 1) = jr 2^lo + c0 + x, w^(j n / 2^(lo + s)).
+fn head{q}(g: u32, lid: u32) {{
+    let m = prm.m;
+    let lo = prm.log2h;
+    let lw = {TAIL_LOG2B}u - m;
+    let cols = lo - lw;
+    let c0 = (g & ((1u << cols) - 1u)) << lw;
+    let hi = (g >> cols) << (lo + m);
+    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
+    }}
+    workgroupBarrier();
+    {stages} {{
+        let hr = 1u << (s - 1u);
+        for (var k = lid; k < {half}u; k = k + {WORKGROUP}u) {{
+            let x = k & ((1u << lw) - 1u);
+            let rk = k >> lw;
+            let jr = rk & (hr - 1u);
+            let r0 = ((rk >> (s - 1u)) << s) + jr;
+            let e0 = (r0 << lw) + x;
+            let e1 = e0 + (hr << lw);
+            let t = ((jr << lo) + c0 + x) << (prm.log2n - lo - s);
+            let w = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+            {step}
+        }}
+        workgroupBarrier();
+    }}
+    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        let c = get{q}(e);
+        data{q}[2u * i] = c.re;
+        data{q}[2u * i + 1u] = c.im;
+    }}
+}}
+",
+            b1 = b0 + 1,
+            points = 1u32 << TAIL_LOG2B,
+            half = 1u32 << (TAIL_LOG2B - 1),
+        ));
+    }
+    format!(
+        "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}{tile}{fields}{main}",
+        tile = tile_wgsl(),
+        main = by_workgroup("head"),
     )
 }
 
@@ -471,6 +552,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_head_passes_cover_every_stage_above_the_tail() {
+        for log2n in crate::arith::mersenne::MIN_LOG2N..=crate::arith::mersenne::MAX_LOG2N {
+            let passes = head_passes(log2n);
+            let b = TAIL_LOG2B.min(log2n);
+            assert_eq!(passes.len() as u32, (log2n - b).div_ceil(HEAD_MAX_STAGES));
+            let mut top = log2n;
+            for &(lo, m) in &passes {
+                assert!((1..=HEAD_MAX_STAGES).contains(&m), "2^{log2n}: m = {m}");
+                assert_eq!(lo + m, top, "2^{log2n}: passes not contiguous");
+                // A row is at least 8 points and fits below the pass's lowest stage bit.
+                assert!(TAIL_LOG2B - m >= 3 && lo >= TAIL_LOG2B - m);
+                top = lo;
+            }
+            assert_eq!(top, b, "2^{log2n}: passes stop at {top}, not {b}");
+        }
+        assert_eq!(head_passes(17), vec![(10, 7)]);
+        assert_eq!(head_passes(23), vec![(16, 7), (10, 6)]);
+        assert!(head_passes(10).is_empty());
     }
 
     #[test]
