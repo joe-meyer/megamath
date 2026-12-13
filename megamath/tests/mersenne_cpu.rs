@@ -1,9 +1,9 @@
 //! The CPU twin of the Mersenne engine against `num-bigint`.
 
 use megamath::arith::gfq::{M31, M61};
-use megamath::arith::mersenne::{self, Ibdwt, crt, split};
+use megamath::arith::mersenne::{self, Ibdwt, WordWidth, crt, split};
 use megamath_support::XorShift64;
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 
 fn random_below(rng: &mut XorShift64, n: &BigUint) -> BigUint {
     let limbs = (n.bits() as usize).div_ceil(32);
@@ -26,12 +26,13 @@ fn crt_recovers_every_signed_value_in_range() {
 fn split_is_exact_and_balanced() {
     let mut rng = XorShift64::new(52);
     for _ in 0..100_000 {
-        let bits = 8 + (rng.next_u64() % 24) as u32;
+        // 8 to 44 bits: every word size the transform allows.
+        let bits = 8 + (rng.next_u64() % 37) as u32;
         // `hi` ranges over +-2^(bits-1), so the true carry always fits an i64.
         let hi = (rng.next_u64() % (1 << bits)) as i64 - (1 << (bits - 1));
         let lo = (rng.next_u64() >> 2) as i64 - (1 << 61);
         let (d, carry) = split(hi, lo, bits);
-        assert!((-(1i64 << (bits - 1))..1i64 << (bits - 1)).contains(&i64::from(d)));
+        assert!((-(1i64 << (bits - 1))..1i64 << (bits - 1)).contains(&d));
         let want = hi as i128 * (1i128 << 61) + lo as i128;
         assert_eq!(i128::from(d) + i128::from(carry) * (1i128 << bits), want);
     }
@@ -40,12 +41,42 @@ fn split_is_exact_and_balanced() {
 #[test]
 fn words_round_trip() {
     let mut rng = XorShift64::new(53);
-    for p in [89u32, 127, 521, 1279, 4423, 86243] {
-        let t = Ibdwt::new(p).unwrap();
+    for (p, log2n) in [
+        (89u32, 2u32),
+        (127, 2),
+        (175, 2),
+        (521, 4),
+        (521, 5),
+        (1279, 5),
+        (4423, 7),
+        (4423, 8),
+        (86243, 12),
+        (1_212_415, 15),
+    ] {
+        let t = Ibdwt::with_log2n(p, log2n).unwrap();
         let n = t.modulus();
         for _ in 0..5 {
             let x = random_below(&mut rng, &n);
             assert_eq!(t.value(&t.to_words(&x)), x, "p {p}");
+        }
+        // The extremes, every word at the bottom or the top of its range: `value` against the sum
+        // `sum w_j 2^start(j)` in big integers.
+        for top in [false, true] {
+            let w: Vec<i64> = (0..t.n())
+                .map(|j| {
+                    let half = 1i64 << (t.bits(j) - 1);
+                    if top { half - 1 } else { -half }
+                })
+                .collect();
+            let m = BigInt::from(n.clone());
+            let sum: BigInt = (0..t.n()).map(|j| BigInt::from(w[j]) << t.start(j)).sum();
+            let want = ((sum % &m + &m) % &m).to_biguint().unwrap();
+            assert_eq!(t.value(&w), want, "p {p} log2n {log2n} top {top}");
+            assert_eq!(
+                t.value(&t.to_words(&want)),
+                want,
+                "p {p} log2n {log2n} top {top}"
+            );
         }
     }
 }
@@ -54,7 +85,7 @@ fn words_round_trip() {
 fn squarings_match_num_bigint_at_every_allowed_length() {
     let mut rng = XorShift64::new(54);
     let mut lengths = 0;
-    for p in [89u32, 127, 521, 1279, 4423] {
+    for p in [89u32, 127, 175, 521, 1279, 4423] {
         let n = (BigUint::from(1u32) << p) - 1u32;
         for log2n in mersenne::MIN_LOG2N..=12 {
             let Ok(t) = Ibdwt::with_log2n(p, log2n) else {
@@ -104,10 +135,25 @@ fn products_match_num_bigint_at_every_allowed_length() {
 fn a_product_of_extreme_words_is_exact_at_the_most_bits_a_word() {
     // Every word at the bottom of its balanced range, in both operands: the largest convolution
     // coefficients the word sizes allow, at transforms with the most bits a word.
-    for (p, log2n) in [(4423u32, 8u32), (86243, 12), (1_000_003, 15)] {
+    // Narrow (31 bits at most) and then wide words at the most bits a word: 44 at 2^2, 41 at 2^8, 39
+    // at 2^12, 37 at 2^15 and 36 at 2^17.
+    for (p, log2n) in [
+        (4423u32, 8u32),
+        (86243, 12),
+        (1_000_003, 15),
+        (175, 2),
+        (10_495, 8),
+        (159_743, 12),
+        (1_212_415, 15),
+        (4_718_591, 17),
+    ] {
         let t = Ibdwt::with_log2n(p, log2n).unwrap();
+        if t.word_width() == WordWidth::Wide {
+            let most = (0..t.n()).map(|j| t.bits(j)).max();
+            assert_eq!(most, Some(mersenne::max_bits(log2n)), "p {p}");
+        }
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
-        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
+        let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
         let v = t.value(&low);
         let mut a = low.clone();
         t.mul(&mut a, &low, &t31, &t61).unwrap();
@@ -130,8 +176,8 @@ fn the_packed_transform_matches_the_unpacked_one_word_for_word() {
             };
             lengths += 1;
             let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
-            let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
-            let high: Vec<i32> = (0..t.n()).map(|j| (1i32 << (t.bits(j) - 1)) - 1).collect();
+            let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+            let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
             let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
             let cases = [
                 (random(&mut rng), random(&mut rng)),
@@ -153,8 +199,9 @@ fn the_packed_transform_matches_the_unpacked_one_word_for_word() {
             }
         }
     }
-    // Two lengths for each p but 127 (one): from 2^2 words (two points) to 2^13.
-    assert_eq!(lengths, 13, "lengths checked");
+    // From 2^2 words (two points) to 2^13: two lengths for 64, 89, 127 and 86243, three for 521,
+    // 1279 and 4423; the shortest for 127, 521, 1279 and 4423 has wide words (more than 31 bits).
+    assert_eq!(lengths, 17, "lengths checked");
 }
 
 #[test]
@@ -181,15 +228,48 @@ fn lengths_follow_the_rules() {
     let t = Ibdwt::new(756_839).unwrap();
     assert_eq!(t.log2n(), 15, "23.1 bits a word");
     assert_eq!(t.points(), 1 << 14, "two words a point");
+    assert_eq!(t.word_width(), WordWidth::Narrow);
+    // 31 bits a word at 2^22 is p = 130,023,424; the bound allows 34 there, so up to 142,606,336 fits
+    // 2^22 words, in 64-bit words.
+    let t = Ibdwt::new(130_023_423).unwrap();
+    assert_eq!((t.log2n(), t.word_width()), (22, WordWidth::Narrow));
+    let t = Ibdwt::new(140_000_023).unwrap();
+    assert_eq!(
+        (t.log2n(), t.word_width()),
+        (22, WordWidth::Wide),
+        "33.4 bits a word"
+    );
+    let t = Ibdwt::new(142_606_336).unwrap();
+    assert_eq!(
+        (t.log2n(), t.word_width()),
+        (22, WordWidth::Wide),
+        "34 bits a word"
+    );
+    assert_eq!(Ibdwt::new(142_606_337).unwrap().log2n(), 23);
     assert_eq!(Ibdwt::new(300_000_000).unwrap().log2n(), 24);
+    assert_eq!(
+        Ibdwt::new(553_648_128).unwrap().log2n(),
+        24,
+        "33 bits a word"
+    );
+    assert!(
+        Ibdwt::new(553_648_129).is_err(),
+        "over 33 bits at 2^24 words"
+    );
     assert!(Ibdwt::new(600_000_000).is_err(), "over 2^24 words");
     assert!(
         Ibdwt::with_log2n(521, 7).is_err(),
         "4 bits a word is under MIN_BITS"
     );
+    // The proven bound: a coefficient of at most 2^(log2n + 2 bits - 1) <= 2^89.
     for log2n in 2..=24 {
-        assert!(mersenne::max_bits(log2n) <= 31 && 2 * mersenne::max_bits(log2n) + log2n <= 90);
+        let b = mersenne::max_bits(log2n);
+        assert!(
+            log2n + 2 * b - 1 <= 89 && log2n + 2 * (b + 1) - 1 > 89,
+            "log2n {log2n}"
+        );
     }
+    assert_eq!((mersenne::max_bits(2), mersenne::max_bits(24)), (44, 33));
 }
 
 #[test]
@@ -208,10 +288,7 @@ fn to_words_is_exact_where_a_carry_crosses_a_chunk() {
         assert_eq!(t.value(&words), x, "p {p}");
         for (j, &w) in words.iter().enumerate() {
             let half = 1i64 << (t.bits(j) - 1);
-            assert!(
-                (-half..half).contains(&i64::from(w)),
-                "p {p} word {j} = {w}"
-            );
+            assert!((-half..half).contains(&w), "p {p} word {j} = {w}");
         }
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         t.square(&mut words, &t31, &t61).unwrap();

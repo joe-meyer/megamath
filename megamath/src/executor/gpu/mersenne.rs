@@ -11,12 +11,18 @@
 //! m - b) / 7) + 4` dispatches (4 up to n = 2^11 words, 6 up to 2^17, 8 up to 2^24), all recorded
 //! once. Many squarings go into one submission; the host reads the words back only when asked.
 //!
-//! Limits: `p` from 64 to about 5.2e8 (at most 2^24 words in 2^23 points, so one GF(M61^2) vector
-//! fits one 128 MiB storage binding; checked up to 2^24 words, see `tests/mersenne_engine.rs`).
+//! Limits: `p` from 64 to 553,648,128 (at most 2^24 words of 33 bits in 2^23 points, so one
+//! GF(M61^2) vector fits one 128 MiB storage binding; checked up to 2^24 words, see
+//! `tests/mersenne_engine.rs`). Words of up to 31 bits are stored as `i32`, wider ones (up to
+//! [`crate::arith::mersenne::max_bits`], 33 to 44 bits) as 64-bit integers ([`WordWidth`]), so an
+//! exponent that needs them runs at half the length 31-bit words would need: from 130.0 to 142.6
+//! million, for example, at 2^22 words instead of 2^23.
+//!
 //! Device memory is about 32.5 bytes a word in all (words 4, the two field vectors 4 and 8, the four
-//! twiddle tables 2 + 2 + 4 + 4 = 12, staging 4, the carries 0.5); the Gerbicz-Li state of
-//! [`MersenneEngine::enable_check_async`] adds about 24 bytes a word (three word vectors and a second
-//! pair of field vectors). [`prp3_checked_async`] runs the probable-prime test under that check.
+//! twiddle tables 2 + 2 + 4 + 4 = 12, staging 4, the carries 0.5), 40.5 with wide words; the
+//! Gerbicz-Li state of [`MersenneEngine::enable_check_async`] adds about 24 bytes a word (three word
+//! vectors and a second pair of field vectors), 36 with wide words. [`prp3_checked_async`] runs the
+//! probable-prime test under that check.
 //!
 //! The stages do their 64-bit arithmetic with `SHADER_INT64` where the device has it and with pairs of
 //! 32-bit words where it does not ([`Int64Mode`]), so the engine also runs under WebGPU in a browser;
@@ -26,7 +32,7 @@
 use super::compute::Program;
 use super::{Gpu, guarded};
 use crate::arith::gfq::{Complex, M31, M61};
-use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, crt_inverse};
+use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
     PARAM_BYTES, Stage, TAIL_LOG2B, WORKGROUP, head_passes, requires, tail_log2b,
@@ -389,7 +395,7 @@ impl MersenneEngine {
                 Program::compile_with_async(
                     gpu,
                     stage.name(),
-                    stage.source(mode),
+                    stage.source(mode, t.word_width()),
                     !stage.writes_workgroup_memory_first(),
                 )
                 .await?,
@@ -440,6 +446,7 @@ impl MersenneEngine {
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let storage = wgpu::BufferUsages::STORAGE;
         let (n64, points64) = (n as u64, points as u64);
+        let word_bytes = t.word_width().bytes();
         let b = guarded(device, "mersenne engine buffers", || {
             let make = |label: &str, bytes: u64, usage: wgpu::BufferUsages| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -466,7 +473,7 @@ impl MersenneEngine {
                 ),
                 words: make(
                     "mersenne words",
-                    4 * n64,
+                    word_bytes * n64,
                     storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 ),
                 f31: make("mersenne f31", 8 * points64, storage),
@@ -501,7 +508,7 @@ impl MersenneEngine {
                 ),
                 staging_words: make(
                     "mersenne words staging",
-                    4 * n64,
+                    word_bytes * n64,
                     wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 ),
                 staging_flag: make(
@@ -572,8 +579,9 @@ impl MersenneEngine {
 
     async fn build_check(&self, gpu: &Gpu) -> Result<Check, String> {
         let device = &gpu.device;
-        let (n64, points64) = (self.t.n() as u64, self.t.points() as u64);
-        let three = self.t.to_words(&BigUint::from(3u32));
+        let points64 = self.t.points() as u64;
+        let three = self.encode(&self.t.to_words(&BigUint::from(3u32)));
+        let bytes = self.word_bytes();
         let words_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
@@ -586,12 +594,11 @@ impl MersenneEngine {
                     mapped_at_creation: false,
                 })
             };
-            let three_buf = make("mersenne three", 4 * n64, words_usage);
-            gpu.queue
-                .write_buffer(&three_buf, 0, bytemuck::cast_slice(&three));
+            let three_buf = make("mersenne three", bytes, words_usage);
+            gpu.queue.write_buffer(&three_buf, 0, &three);
             (
-                make("mersenne check", 4 * n64, words_usage),
-                make("mersenne check aux", 4 * n64, words_usage),
+                make("mersenne check", bytes, words_usage),
+                make("mersenne check aux", bytes, words_usage),
                 three_buf,
                 make("mersenne g31", 8 * points64, wgpu::BufferUsages::STORAGE),
                 make("mersenne g61", 16 * points64, wgpu::BufferUsages::STORAGE),
@@ -640,11 +647,11 @@ impl MersenneEngine {
 
     /// Replaces the state with `words` (`n` balanced words, as [`Ibdwt::to_words`] makes them) and
     /// clears the carry flag.
-    pub fn set_words(&mut self, gpu: &Gpu, words: &[i32]) -> Result<(), String> {
+    pub fn set_words(&mut self, gpu: &Gpu, words: &[i64]) -> Result<(), String> {
         self.usable(gpu)?;
         self.balanced(words)?;
         gpu.queue
-            .write_buffer(&self.b.words, 0, bytemuck::cast_slice(words));
+            .write_buffer(&self.b.words, 0, &self.encode(words));
         gpu.queue
             .write_buffer(&self.b.flag, 0, bytemuck::cast_slice(&[0u32]));
         Ok(())
@@ -724,14 +731,14 @@ impl MersenneEngine {
 
     /// Reads the words back. `Err` (and the engine refuses further work) if a carry ran past its
     /// chunk since the last [`MersenneEngine::set_words`].
-    pub async fn words_async(&mut self, gpu: &Gpu) -> Result<Vec<i32>, String> {
+    pub async fn words_async(&mut self, gpu: &Gpu) -> Result<Vec<i64>, String> {
         self.guard(gpu, async |e| e.read_flagged(gpu, &e.b.words).await)
             .await
     }
 
     /// Reads the check product `D` back. As [`MersenneEngine::words_async`]. Needs
     /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
-    pub async fn check_words_async(&mut self, gpu: &Gpu) -> Result<Vec<i32>, String> {
+    pub async fn check_words_async(&mut self, gpu: &Gpu) -> Result<Vec<i64>, String> {
         self.check_state()?;
         self.guard(gpu, async |e| {
             e.read_flagged(gpu, &e.check_state()?.check).await
@@ -741,13 +748,13 @@ impl MersenneEngine {
 
     /// The state and whether the carry flag is set, without treating the flag as an error (for
     /// [`prp3_checked_async`], which rolls back instead).
-    async fn state_flagged_async(&mut self, gpu: &Gpu) -> Result<(Vec<i32>, bool), String> {
+    async fn state_flagged_async(&mut self, gpu: &Gpu) -> Result<(Vec<i64>, bool), String> {
         self.guard(gpu, async |e| e.read(gpu, &e.b.words).await)
             .await
     }
 
     /// [`MersenneEngine::read`], with a set carry flag as an error.
-    async fn read_flagged(&self, gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<Vec<i32>, String> {
+    async fn read_flagged(&self, gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<Vec<i64>, String> {
         let (words, flag) = self.read(gpu, buffer).await?;
         if flag {
             return Err(
@@ -759,19 +766,49 @@ impl MersenneEngine {
     }
 
     /// The words of `buffer` (one of the engine's word vectors) and whether the carry flag is set.
-    async fn read(&self, gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<(Vec<i32>, bool), String> {
-        let bytes = 4 * self.t.n() as u64;
+    async fn read(&self, gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<(Vec<i64>, bool), String> {
+        let bytes = self.word_bytes();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(buffer, 0, &self.b.staging_words, 0, bytes);
         enc.copy_buffer_to_buffer(&self.b.flag, 0, &self.b.staging_flag, 0, 4);
         gpu.queue.submit([enc.finish()]);
         let words = gpu.read_back_async(&self.b.staging_words, bytes).await?;
         let flag = gpu.read_back_async(&self.b.staging_flag, 4).await?;
-        Ok((words.into_iter().map(|w| w as i32).collect(), flag[0] != 0))
+        Ok((self.decode(&words), flag[0] != 0))
+    }
+
+    /// Bytes of one word vector on the GPU: `n` words of [`Ibdwt::word_width`].
+    fn word_bytes(&self) -> u64 {
+        self.t.word_width().bytes() * self.t.n() as u64
+    }
+
+    /// Balanced words in the GPU's layout: `i32` or `i64`, little-endian.
+    fn encode(&self, words: &[i64]) -> Vec<u8> {
+        match self.t.word_width() {
+            // Balanced narrow words have at most 31 bits, so the cast is exact.
+            WordWidth::Narrow => words
+                .iter()
+                .flat_map(|&w| (w as i32).to_le_bytes())
+                .collect(),
+            WordWidth::Wide => words.iter().flat_map(|&w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// [`MersenneEngine::encode`] undone, from the `u32`s read back.
+    fn decode(&self, raw: &[u32]) -> Vec<i64> {
+        match self.t.word_width() {
+            WordWidth::Narrow => raw.iter().map(|&w| i64::from(w as i32)).collect(),
+            WordWidth::Wide => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[lo, hi]| (u64::from(lo) | (u64::from(hi) << 32)) as i64)
+                .collect(),
+        }
     }
 
     /// An error unless `words` are `n` balanced words of this transform.
-    fn balanced(&self, words: &[i32]) -> Result<(), String> {
+    fn balanced(&self, words: &[i64]) -> Result<(), String> {
         if words.len() != self.t.n() {
             return Err(format!(
                 "this engine holds {} words, not {}",
@@ -781,7 +818,7 @@ impl MersenneEngine {
         }
         for (j, &w) in words.iter().enumerate() {
             let half = 1i64 << (self.t.bits(j) - 1);
-            if !(-half..half).contains(&i64::from(w)) {
+            if !(-half..half).contains(&w) {
                 return Err(format!(
                     "word {j} is {w}, outside the balanced range {}..{half} of its {} bits",
                     -half,
@@ -796,12 +833,11 @@ impl MersenneEngine {
     /// [`MersenneEngine::set_words`]). Leaves the carry flag alone: the state shares it, so clearing
     /// it here would hide a carry the state overflowed; [`MersenneEngine::set_words`] clears it.
     /// Needs [`MersenneEngine::enable_check_async`].
-    pub fn set_check(&mut self, gpu: &Gpu, words: &[i32]) -> Result<(), String> {
+    pub fn set_check(&mut self, gpu: &Gpu, words: &[i64]) -> Result<(), String> {
         self.usable(gpu)?;
         self.balanced(words)?;
-        let check = &self.check_state()?.check;
-        gpu.queue
-            .write_buffer(check, 0, bytemuck::cast_slice(words));
+        let data = self.encode(words);
+        gpu.queue.write_buffer(&self.check_state()?.check, 0, &data);
         Ok(())
     }
 
@@ -828,7 +864,7 @@ impl MersenneEngine {
         self.guard(gpu, async |e| {
             let c = e.check_state()?;
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&c.check, 0, &c.aux, 0, 4 * e.t.n() as u64);
+            enc.copy_buffer_to_buffer(&c.check, 0, &c.aux, 0, e.word_bytes());
             gpu.queue.submit([enc.finish()]);
             e.run_steps(gpu, &c.square_aux, block).await?;
             e.run_steps(gpu, &c.mul_aux_three, 1).await?;
@@ -942,8 +978,8 @@ pub struct Prp3Report {
 /// A verified point to roll back to: blocks done, the state, the check product.
 struct Saved {
     blocks: u64,
-    x: Vec<i32>,
-    d: Vec<i32>,
+    x: Vec<i64>,
+    d: Vec<i64>,
 }
 
 /// [`prp3_async`] under the Gerbicz-Li error check. With `B = opts.block` and `u_j` the state after
