@@ -7,17 +7,25 @@
 //! `bits(j)` bits, `-2^(bits-1) <= x_j < 2^(bits-1)`. Weighting word `j` by `2^(s_j / n)`, with
 //! `s_j = n ceil(j p / n) - j p`, makes the square a cyclic convolution of length `n`; in GF(M_q) that
 //! weight is a rotation by `(s_j e) mod q` bits, `e = n^-1 mod q`, because 2 has order `q` there.
+//!
+//! The weighted words are real (in GF(M_q), not GF(M_q^2)), so the convolution runs as a transform of
+//! half the length: point `k` holds words `2k` (real part) and `2k + 1` (imaginary part), the `m = n /
+//! 2` points go through a length-`m` transform, and before the pointwise step each frequency `j` is
+//! combined with its mirror `m - j` ([`pair_square`], [`pair_mul`]). That works because every root of
+//! unity the transform uses has power-of-two order dividing `M_q + 1`, so its conjugate is its inverse:
+//! `conj(Z_(m - j))` is the transform of the conjugated points at `j`, exactly as over the complex
+//! numbers. [`Ibdwt::square_unpacked`] keeps the full-length transform as a reference.
 
 use super::gfq::{Complex, M31, M61, Mersenne};
 use num_bigint::{BigInt, BigUint};
 
 /// Words per invocation of the carry stages.
 pub const CARRY_CHUNK: usize = 16;
-/// The shortest transform.
+/// The fewest words: 4, two points.
 pub const MIN_LOG2N: u32 = 2;
-/// The longest transform: 2^23 points, so one GF(M61^2) vector (16 bytes a point) fills exactly one
+/// The most words: 2^24, so 2^23 points, and one GF(M61^2) vector (16 bytes a point) fills exactly one
 /// 128 MiB storage binding.
-pub const MAX_LOG2N: u32 = 23;
+pub const MAX_LOG2N: u32 = 24;
 /// The fewest bits a word may have: with fewer, a carry may not settle within one chunk in the second
 /// carry pass (at 1 and 2 bits it does not; at 8 it settles in about 4 words).
 pub const MIN_BITS: u32 = 8;
@@ -25,8 +33,9 @@ pub const MIN_BITS: u32 = 8;
 /// The most bits a word may have at length `2^log2n`. The weights add up to a factor of 2, so a
 /// convolution coefficient is at most about `n 2^(2 bits - 1)`; the first term of the formula keeps that
 /// below 2^89, under `M31 M61 / 4` (about 2^90), the range the CRT resolves. The second term, 31 bits,
-/// keeps words `i32`s so that [`split`] is exact, and is the binding limit for every `log2n <= 23`:
-/// there the bound is at most `2^23 2^61 = 2^84`, far under 2^90.
+/// keeps words `i32`s so that [`split`] is exact, and is the binding limit for every `log2n <= 24`:
+/// there the bound is at most `2^24 2^61 = 2^85`, far under 2^90. Packing two words a point changes
+/// none of this: the coefficients are those of the same length-`n` convolution.
 pub fn max_bits(log2n: u32) -> u32 {
     ((90 - log2n) / 2).min(31)
 }
@@ -41,7 +50,8 @@ pub struct Ibdwt {
     e61: u32,
 }
 
-/// Twiddle tables of one field: `w^j` and `w^-j` for `j < n / 2`, `w` a primitive `n`-th root of unity.
+/// Twiddle tables of one field for a transform of `2^log2` points: `w^j` and `w^-j` for `j <
+/// 2^(log2 - 1)`, `w` a primitive `2^log2`-th root of unity.
 pub struct Twiddles {
     /// `w^j`, for the forward transform.
     pub forward: Vec<Complex>,
@@ -115,6 +125,16 @@ impl Ibdwt {
         1 << self.log2n
     }
 
+    /// `log2` of the number of transform points: two words a point.
+    pub fn log2_points(&self) -> u32 {
+        self.log2n - 1
+    }
+
+    /// The number of transform points, `n / 2`.
+    pub fn points(&self) -> usize {
+        1 << self.log2_points()
+    }
+
     /// `2^p - 1`.
     pub fn modulus(&self) -> BigUint {
         (BigUint::from(1u32) << self.p) - 1u32
@@ -146,29 +166,73 @@ impl Ibdwt {
         self.s(j) % f.q() * self.e(f) % f.q()
     }
 
-    /// The inverse weight of word `j` times `1/n`, as a left rotation.
+    /// The inverse weight of word `j` times `1/(2n)`, as a left rotation: the inverse transform of
+    /// `m = n / 2` points multiplies by `m`, and the pairing ([`pair_square`]) by 4.
     pub fn unweight_shift(&self, f: Mersenne, j: usize) -> u32 {
-        (2 * f.q() - self.weight_shift(f, j) - self.log2n % f.q()) % f.q()
+        self.unweight_by(f, j, self.log2n + 1)
     }
 
-    /// The twiddle tables of `f` for this length.
+    /// The inverse weight of word `j` times `2^-log2scale`, as a left rotation.
+    fn unweight_by(&self, f: Mersenne, j: usize, log2scale: u32) -> u32 {
+        (2 * f.q() - self.weight_shift(f, j) - log2scale % f.q()) % f.q()
+    }
+
+    /// The twiddle tables of `f` for the packed transform of [`Ibdwt::points`] points.
     pub fn twiddles(&self, f: Mersenne) -> Twiddles {
-        let half = self.n() / 2;
-        let w = f.root_of_unity(self.log2n);
-        let w_inv = f.cpow(w, (1u128 << self.log2n) - 1);
-        let powers = |b: Complex| {
-            let mut v = Vec::with_capacity(half);
-            let mut x = (1, 0);
-            for _ in 0..half {
-                v.push(x);
-                x = f.cmul(x, b);
-            }
-            v
-        };
-        Twiddles {
-            forward: powers(w),
-            inverse: powers(w_inv),
+        twiddles_of(f, self.log2_points())
+    }
+
+    /// One squaring through the full-length transform of `n` points, one word each with a zero
+    /// imaginary part, as the engine ran before packing: the reference [`Ibdwt::square`] must match
+    /// word for word. Builds its own twiddle tables, so it is slow; for tests.
+    pub fn square_unpacked(&self, words: &mut [i32]) -> Result<(), String> {
+        self.product_unpacked(words, None)
+    }
+
+    /// [`Ibdwt::mul`] through the full-length transform, as [`Ibdwt::square_unpacked`].
+    pub fn mul_unpacked(&self, a: &mut [i32], b: &[i32]) -> Result<(), String> {
+        self.product_unpacked(a, Some(b))
+    }
+
+    fn product_unpacked(&self, words: &mut [i32], other: Option<&[i32]>) -> Result<(), String> {
+        let n = self.n();
+        if words.len() != n || other.is_some_and(|b| b.len() != n) {
+            return Err(format!("the transform has {n} words"));
         }
+        let mut residues = [Vec::new(), Vec::new()];
+        for (slot, f) in residues.iter_mut().zip([M31, M61]) {
+            let t = twiddles_of(f, self.log2n);
+            let load = |w: &[i32]| -> Vec<Complex> {
+                let mut a: Vec<Complex> = w
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &d)| (f.shl(to_field(f, d), self.weight_shift(f, j)), 0))
+                    .collect();
+                forward(f, &mut a, &t.forward, self.log2n);
+                a
+            };
+            let mut a = load(words);
+            match other {
+                None => a.iter_mut().for_each(|x| *x = f.csq(*x)),
+                Some(b) => {
+                    let b = load(b);
+                    a.iter_mut().zip(b).for_each(|(x, y)| *x = f.cmul(*x, y));
+                }
+            }
+            inverse(f, &mut a, &t.inverse, self.log2n);
+            *slot = a
+                .iter()
+                .enumerate()
+                .map(|(j, x)| {
+                    debug_assert_eq!(x.1, 0, "the product of real words is real");
+                    f.shl(x.0, self.unweight_by(f, j, self.log2n))
+                })
+                .collect::<Vec<u64>>();
+        }
+        let values: Vec<(i64, i64)> = (0..n)
+            .map(|j| crt(residues[0][j], residues[1][j]))
+            .collect();
+        self.carry(&values, words)
     }
 
     /// The balanced words of `x mod 2^p - 1`.
@@ -298,18 +362,18 @@ impl Ibdwt {
         self.product(a, Some(b), t31, t61)
     }
 
-    /// The weighted field vector of `words` in `f`, forward-transformed (bit-reversed order).
+    /// The weighted words of `words` in `f`, two to a point (word `2k` the real part of point `k`,
+    /// `2k + 1` its imaginary part), forward-transformed (bit-reversed order).
     fn transformed(&self, f: Mersenne, words: &[i32], t: &Twiddles) -> Vec<Complex> {
-        let mut a: Vec<Complex> = words
-            .iter()
-            .enumerate()
-            .map(|(j, &d)| (f.shl(to_field(f, d), self.weight_shift(f, j)), 0))
+        let weighted = |j: usize| f.shl(to_field(f, words[j]), self.weight_shift(f, j));
+        let mut a: Vec<Complex> = (0..self.points())
+            .map(|k| (weighted(2 * k), weighted(2 * k + 1)))
             .collect();
-        forward(f, &mut a, &t.forward, self.log2n);
+        forward(f, &mut a, &t.forward, self.log2_points());
         a
     }
 
-    /// `words <- words * other` (`other = None`: the square), through the transform.
+    /// `words <- words * other` (`other = None`: the square), through the packed transform.
     fn product(
         &self,
         words: &mut [i32],
@@ -317,11 +381,11 @@ impl Ibdwt {
         t31: &Twiddles,
         t61: &Twiddles,
     ) -> Result<(), String> {
-        let (n, half) = (self.n(), self.n() / 2);
+        let (n, half) = (self.n(), self.points() / 2);
         let what = if other.is_some() { "mul" } else { "square" };
         if words.len() != n || other.is_some_and(|b| b.len() != n) {
             return Err(format!(
-                "{what}: {} and {} words, but the transform has {n} points",
+                "{what}: {} and {} words, but the transform has {n} words",
                 words.len(),
                 other.map_or(words.len(), <[i32]>::len)
             ));
@@ -332,23 +396,20 @@ impl Ibdwt {
         {
             return Err(format!("{what}: twiddle tables must have {half} entries"));
         }
+        let log2m = self.log2_points();
         let mut residues = [Vec::new(), Vec::new()];
         for (slot, (f, t)) in residues.iter_mut().zip([(M31, t31), (M61, t61)]) {
             let mut a = self.transformed(f, words, t);
-            match other {
-                None => a.iter_mut().for_each(|x| *x = f.csq(*x)),
-                Some(b) => {
-                    let b = self.transformed(f, b, t);
-                    a.iter_mut().zip(b).for_each(|(x, y)| *x = f.cmul(*x, y));
-                }
-            }
-            inverse(f, &mut a, &t.inverse, self.log2n);
-            *slot = a
-                .iter()
-                .enumerate()
-                .map(|(j, x)| {
-                    debug_assert_eq!(x.1, 0, "the product of real words is real");
-                    f.shl(x.0, self.unweight_shift(f, j))
+            let b = other.map(|b| self.transformed(f, b, t));
+            pointwise(f, &mut a, b.as_deref(), &t.forward, log2m);
+            inverse(f, &mut a, &t.inverse, log2m);
+            *slot = (0..n)
+                .map(|j| {
+                    let x = a[j / 2];
+                    f.shl(
+                        if j % 2 == 0 { x.0 } else { x.1 },
+                        self.unweight_shift(f, j),
+                    )
                 })
                 .collect::<Vec<u64>>();
         }
@@ -356,6 +417,112 @@ impl Ibdwt {
             .map(|j| crt(residues[0][j], residues[1][j]))
             .collect();
         self.carry(&values, words)
+    }
+}
+
+/// The twiddle tables of `f` for a transform of `2^log2` points (`log2 >= 1`).
+pub fn twiddles_of(f: Mersenne, log2: u32) -> Twiddles {
+    let half = 1usize << (log2 - 1);
+    let w = f.root_of_unity(log2);
+    let w_inv = f.cpow(w, (1u128 << log2) - 1);
+    let powers = |b: Complex| {
+        let mut v = Vec::with_capacity(half);
+        let mut x = (1, 0);
+        for _ in 0..half {
+            v.push(x);
+            x = f.cmul(x, b);
+        }
+        v
+    };
+    Twiddles {
+        forward: powers(w),
+        inverse: powers(w_inv),
+    }
+}
+
+/// `x` with its low `bits` bits reversed (`bits <= 32`; 0 for `bits = 0`).
+pub fn bit_reverse(x: usize, bits: u32) -> usize {
+    if bits == 0 {
+        0
+    } else {
+        ((x as u32).reverse_bits() >> (32 - bits)) as usize
+    }
+}
+
+/// `conj(a)`: the Frobenius map of GF(M^2), `re - im i`.
+pub fn conj(f: Mersenne, a: Complex) -> Complex {
+    (a.0, f.neg(a.1))
+}
+
+/// The pointwise step of the packed square, for the frequencies `j` and `m - j` of the packed
+/// transform `Z` (`a = Z_j`, `c = Z_(m - j)`, `w` = the forward root to the power `j`): returns
+/// `(4 W_j, 4 W_(m - j))`, where `W` is the packed transform of the square. With `e = a + conj(c)`
+/// and `d = a - conj(c)` (twice the transforms of the even and, times `i`, the odd words),
+/// `4 W_j = s + t` and `4 W_(m - j) = conj(s - t)` for `s = e^2 - w d^2` and `t = 2 e d`. When `j = m -
+/// j` (`j = 0` or `m / 2`) both are the same value.
+pub fn pair_square(f: Mersenne, a: Complex, c: Complex, w: Complex) -> (Complex, Complex) {
+    let cc = conj(f, c);
+    let (e, d) = (f.cadd(a, cc), f.csub(a, cc));
+    let s = f.csub(f.csq(e), f.cmul(w, f.csq(d)));
+    let ed = f.cmul(e, d);
+    let t = f.cadd(ed, ed);
+    (f.cadd(s, t), conj(f, f.csub(s, t)))
+}
+
+/// [`pair_square`] for a product: `x = (Z_j, Z_(m - j))` of one operand, `y` of the other. `s = e_x
+/// e_y - w d_x d_y`, `t = e_x d_y + d_x e_y`.
+pub fn pair_mul(
+    f: Mersenne,
+    x: (Complex, Complex),
+    y: (Complex, Complex),
+    w: Complex,
+) -> (Complex, Complex) {
+    let ed = |(a, c): (Complex, Complex)| {
+        let cc = conj(f, c);
+        (f.cadd(a, cc), f.csub(a, cc))
+    };
+    let ((ex, dx), (ey, dy)) = (ed(x), ed(y));
+    let s = f.csub(f.cmul(ex, ey), f.cmul(w, f.cmul(dx, dy)));
+    let t = f.cadd(f.cmul(ex, dy), f.cmul(dx, ey));
+    (f.cadd(s, t), conj(f, f.csub(s, t)))
+}
+
+/// `w^j` from a forward table of `2^(log2m - 1)` entries, for any `j < 2^log2m`: `w^(j + m/2) =
+/// -w^j`.
+pub fn twiddle(f: Mersenne, table: &[Complex], j: usize) -> Complex {
+    let half = table.len();
+    let w = table[j & (half - 1)];
+    if j >= half {
+        (f.neg(w.0), f.neg(w.1))
+    } else {
+        w
+    }
+}
+
+/// The packed pointwise step on a forward-transformed vector `a` (bit-reversed order, `2^log2m`
+/// points), in place: [`pair_square`] on every pair of mirror frequencies, or [`pair_mul`] against
+/// `b` (forward-transformed the same way).
+pub fn pointwise(
+    f: Mersenne,
+    a: &mut [Complex],
+    b: Option<&[Complex]>,
+    table: &[Complex],
+    log2m: u32,
+) {
+    let m = a.len();
+    for j in 0..m {
+        let jm = (m - j) % m;
+        if j > jm {
+            continue;
+        }
+        let (pj, pm) = (bit_reverse(j, log2m), bit_reverse(jm, log2m));
+        let w = twiddle(f, table, j);
+        let (lo, hi) = match b {
+            None => pair_square(f, a[pj], a[pm], w),
+            Some(b) => pair_mul(f, (a[pj], a[pm]), (b[pj], b[pm]), w),
+        };
+        a[pj] = lo;
+        a[pm] = hi;
     }
 }
 

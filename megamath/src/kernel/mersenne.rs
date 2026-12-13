@@ -5,10 +5,15 @@
 //! (`SHADER_INT64`, native only) and one with pairs of `u32` that runs anywhere, browsers included.
 //! The two compute the same words bit for bit.
 //!
-//! Storage layout: words are `array<i32>` (`n`); a GF(M31^2) vector is `array<u32>` of `2 n` (real and
-//! imaginary parts interleaved), a GF(M61^2) vector `array<u64>` of `2 n` (`array<vec2<u32>>`, the
-//! same bytes, in the emulated form); twiddle tables are the same layouts with `n / 2` elements; the
-//! carries are `array<i64>` (or `vec2<u32>`), one per chunk; the flag one `u32`.
+//! The transform is packed: point `k` holds words `2k` and `2k + 1` as its real and imaginary parts,
+//! so a vector of `n` words is `m = n / 2` points, and the tail pairs each frequency with its mirror
+//! (see [`crate::arith::mersenne`]).
+//!
+//! Storage layout: words are `array<i32>` (`n`); a GF(M31^2) vector is `array<u32>` of `2 m = n`
+//! (real and imaginary parts interleaved, so element `j` is weighted word `j` before the transform and
+//! after the inverse), a GF(M61^2) vector `array<u64>` of `n` (`array<vec2<u32>>`, the same bytes, in
+//! the emulated form); twiddle tables are the same layouts with `m / 2` elements; the carries are
+//! `array<i64>` (or `vec2<u32>`), one per chunk; the flag one `u32`.
 
 use super::{ENABLE_INT64, Int64Mode, wide_wgsl};
 use crate::arith::mersenne::CARRY_CHUNK;
@@ -17,26 +22,37 @@ use crate::scheme::Caps;
 /// Invocations per workgroup in every stage.
 pub const WORKGROUP: u32 = 256;
 
-/// [`Stage::Tail`] works on blocks of at most `2^TAIL_LOG2B` points: 1,024 GF(M61^2) points are
-/// 16 KiB, the default `max_compute_workgroup_storage_size`, so every adapter can run it.
+/// The workgroup tile holds `2^TAIL_LOG2B` points: 1,024 GF(M61^2) points are 16 KiB, the default
+/// `max_compute_workgroup_storage_size`, so every adapter can run it. The tails pair blocks, so a
+/// tail block is half that ([`tail_log2b`]).
 pub const TAIL_LOG2B: u32 = 10;
+
+/// `log2` of a tail block for a transform of `2^log2m` points: the whole transform when it fits the
+/// tile alone (`log2m <= TAIL_LOG2B`), else `TAIL_LOG2B - 1`, so a block and its mirror fill the tile.
+pub fn tail_log2b(log2m: u32) -> u32 {
+    if log2m <= TAIL_LOG2B {
+        log2m
+    } else {
+        TAIL_LOG2B - 1
+    }
+}
 
 /// The most butterfly stages one [`Stage::Dif`] or [`Stage::Dit`] pass runs. A pass's tile is
 /// `2^m` rows of `2^(TAIL_LOG2B - m)` consecutive points, so `m <= 7` keeps every row at least 8
 /// points: 128 bytes of GF(M61^2), 64 of GF(M31^2), whole memory transactions.
 pub const HEAD_MAX_STAGES: u32 = 7;
 
-/// The passes of the forward transform before the tail, as `(lo, m)`: `m` stages of half-size
-/// `2^(lo + m - 1)` down to `2^lo`, first pass first. They cover half-sizes `2^b` to `2^(log2 n - 1)`
-/// with `b = min(TAIL_LOG2B, log2 n)` in as few passes of at most [`HEAD_MAX_STAGES`] stages as
-/// possible, split as evenly as possible (larger passes first). The inverse transform after the tail
-/// runs the same passes in reverse order. Empty when `log2 n <= TAIL_LOG2B`.
-pub fn head_passes(log2n: u32) -> Vec<(u32, u32)> {
-    let b = TAIL_LOG2B.min(log2n);
-    let stages = log2n - b;
+/// The passes of the forward transform of `2^log2m` points before the tail, as `(lo, m)`: `m` stages
+/// of half-size `2^(lo + m - 1)` down to `2^lo`, first pass first. They cover half-sizes `2^b` to
+/// `2^(log2m - 1)` with `b = tail_log2b(log2m)` in as few passes of at most [`HEAD_MAX_STAGES`] stages
+/// as possible, split as evenly as possible (larger passes first). The inverse transform after the
+/// tail runs the same passes in reverse order. Empty when `log2m <= TAIL_LOG2B`.
+pub fn head_passes(log2m: u32) -> Vec<(u32, u32)> {
+    let b = tail_log2b(log2m);
+    let stages = log2m - b;
     let passes = stages.div_ceil(HEAD_MAX_STAGES);
     let mut out = Vec::new();
-    let mut top = log2n;
+    let mut top = log2m;
     for k in 0..passes {
         // The first `stages % passes` passes take one stage more.
         let m = stages / passes + u32::from(k < stages % passes);
@@ -109,12 +125,56 @@ fn cmul61(a: C61, b: C61) -> C61 {
     return C61(sub61(mul61(a.re, b.re), mul61(a.im, b.im)), add61(mul61(a.re, b.im), mul61(a.im, b.re)));
 }
 fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
+// conj(a) = re - im i (the Frobenius map), and -a.
+fn cconj31(a: C31) -> C31 { return C31(a.re, sub31(0u, a.im)); }
+fn cneg31(a: C31) -> C31 { return C31(sub31(0u, a.re), sub31(0u, a.im)); }
+fn cconj61(a: C61) -> C61 { return C61(a.re, sub61(u64(0u), a.im)); }
+fn cneg61(a: C61) -> C61 { return C61(sub61(u64(0u), a.re), sub61(u64(0u), a.im)); }
 ";
+
+/// The pointwise step of the packed transform for one pair of mirror frequencies, in both fields: twins
+/// of `arith::mersenne::{pair_square, pair_mul}`. Only the field helpers, so the same text serves both
+/// [`Int64Mode`]s.
+fn pair_wgsl() -> String {
+    let mut s = String::new();
+    for q in ["31", "61"] {
+        s.push_str(&format!(
+            "
+struct Pair{q} {{ lo: C{q}, hi: C{q} }}
+// a = Z_j, c = Z_(m - j), w = the forward root to the power j. e = a + conj(c), d = a - conj(c);
+// s = e^2 - w d^2, t = 2 e d; 4 W_j = s + t, 4 W_(m - j) = conj(s - t) (the 4 is undone with the
+// weights). When j = m - j both are the same value.
+fn pairsq{q}(a: C{q}, c: C{q}, w: C{q}) -> Pair{q} {{
+    let cc = cconj{q}(c);
+    let e = cadd{q}(a, cc);
+    let d = csub{q}(a, cc);
+    let s = csub{q}(csq{q}(e), cmul{q}(w, csq{q}(d)));
+    let ed = cmul{q}(e, d);
+    let t = cadd{q}(ed, ed);
+    return Pair{q}(cadd{q}(s, t), cconj{q}(csub{q}(s, t)));
+}}
+// The product of x = (a, c) by y = (ay, cy): s = e_x e_y - w d_x d_y, t = e_x d_y + d_x e_y.
+fn pairmul{q}(a: C{q}, c: C{q}, ay: C{q}, cy: C{q}, w: C{q}) -> Pair{q} {{
+    let cc = cconj{q}(c);
+    let e = cadd{q}(a, cc);
+    let d = csub{q}(a, cc);
+    let ccy = cconj{q}(cy);
+    let ey = cadd{q}(ay, ccy);
+    let dy = csub{q}(ay, ccy);
+    let s = csub{q}(cmul{q}(e, ey), cmul{q}(w, cmul{q}(d, dy)));
+    let t = cadd{q}(cmul{q}(e, dy), cmul{q}(d, ey));
+    return Pair{q}(cadd{q}(s, t), cconj{q}(csub{q}(s, t)));
+}}
+"
+        ));
+    }
+    s
+}
 
 /// The parameter block, the word layout and weights, the CRT and the split (twins of
 /// `Ibdwt::{start, bits, s, weight_shift, unweight_shift}`, `crt` and `split`).
 const ENGINE_WGSL: &str = "
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, pad0: u32, pad1: u32, pad2: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: i64, lo: i64 }
@@ -126,7 +186,8 @@ fn bits(j: u32) -> u32 { return u32(start(j + 1u) - start(j)); }
 // s_j = n start(j) - j p, in 0..n.
 fn s_of(j: u32) -> u32 { return u32((start(j) << prm.log2n) - u64(j) * u64(prm.p)); }
 fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
-fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - prm.log2n % q) % q; }
+// The inverse weight times 1/(2n): the inverse transform of n/2 points and the pairing's 4.
+fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - (prm.log2n + 1u) % q) % q; }
 
 // c = r31 (mod M31), c = r61 (mod M61), |c| < M31 M61 / 4, as hi 2^61 + lo. Inputs: r31 < M31 and
 // r61 < M61 < 2^62. Then (r61 & M31) + (r61 >> 31) <= 2 M31 (fits a u32), and
@@ -202,11 +263,15 @@ fn cmul61(a: C61, b: C61) -> C61 {
     return C61(sub61(mul61(a.re, b.re), mul61(a.im, b.im)), add61(mul61(a.re, b.im), mul61(a.im, b.re)));
 }
 fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
+fn cconj31(a: C31) -> C31 { return C31(a.re, sub31(0u, a.im)); }
+fn cneg31(a: C31) -> C31 { return C31(sub31(0u, a.re), sub31(0u, a.im)); }
+fn cconj61(a: C61) -> C61 { return C61(a.re, sub61(W(0u, 0u), a.im)); }
+fn cneg61(a: C61) -> C61 { return C61(sub61(W(0u, 0u), a.re), sub61(W(0u, 0u), a.im)); }
 ";
 
 /// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
 const ENGINE_WGSL_EMULATED: &str = "
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, pad0: u32, pad1: u32, pad2: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: W, lo: W }
@@ -217,7 +282,8 @@ fn start(j: u32) -> u32 { return wshr(wadd(wmul(j, prm.p), W((1u << prm.log2n) -
 fn bits(j: u32) -> u32 { return start(j + 1u) - start(j); }
 fn s_of(j: u32) -> u32 { return wsub(wshl(W(start(j), 0u), prm.log2n), wmul(j, prm.p)).x; }
 fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
-fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - prm.log2n % q) % q; }
+// The inverse weight times 1/(2n): the inverse transform of n/2 points and the pairing's 4.
+fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - (prm.log2n + 1u) % q) % q; }
 
 // As ENGINE_WGSL's crt, with r61 >> 31 < 2^31 formed from the two words.
 fn crt(r31: u32, r61: W) -> HL {
@@ -243,10 +309,12 @@ fn split(hi: W, lo: W, b: u32) -> Split {
 /// The module prefix of every stage in `mode`: directives, then the field and engine helpers.
 fn prefix(mode: Int64Mode) -> String {
     match mode {
-        Int64Mode::Native => format!("{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}"),
-        Int64Mode::Emulated => {
-            format!("{}{FIELD_WGSL_EMULATED}{ENGINE_WGSL_EMULATED}", wide_wgsl())
-        }
+        Int64Mode::Native => format!("{ENABLE_INT64}{FIELD_WGSL}{}{ENGINE_WGSL}", pair_wgsl()),
+        Int64Mode::Emulated => format!(
+            "{}{FIELD_WGSL_EMULATED}{}{ENGINE_WGSL_EMULATED}",
+            wide_wgsl(),
+            pair_wgsl()
+        ),
     }
 }
 
@@ -265,34 +333,39 @@ pub const PARAM_BYTES: u64 = 48;
 /// of the workgroups in GF(M31^2), the second half in GF(M61^2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
-    /// Words to both fields, weighted. `count = n`. Bindings: `words` (read), `f31`, `f61`.
+    /// Words to both fields, weighted: word `j` to element `j` of each vector (point `j / 2`, its real
+    /// part for even `j`, imaginary for odd). `count = n`. Bindings: `words` (read), `f31`, `f61`.
     Load,
-    /// One pass of the forward transform before the tail ([`head_passes`]), in workgroup memory: the
-    /// `m` decimation-in-frequency stages of half-size `2^(lo + m - 1)` down to `2^lo` only combine
-    /// points that agree outside index bits `lo..lo + m`, so each workgroup loads a tile of `2^m` rows
-    /// (stride `2^lo`) of `2^(TAIL_LOG2B - m)` consecutive points, runs the `m` stages, and writes it
-    /// back. `lo` travels in `log2h`, `m` in `m`; `count = n / 2^TAIL_LOG2B` tiles per field, so
-    /// `2 count` workgroups, the first `count` in GF(M31^2). Needs `log2 n > TAIL_LOG2B`. Bindings:
-    /// `data31`, `tab31` (read), `data61`, `tab61` (read).
+    /// One pass of the forward transform of `m = 2^lp` points before the tail ([`head_passes`]), in
+    /// workgroup memory: the `m` decimation-in-frequency stages of half-size `2^(lo + m - 1)` down to
+    /// `2^lo` only combine points that agree outside index bits `lo..lo + m`, so each workgroup loads a
+    /// tile of `2^m` rows (stride `2^lo`) of `2^(TAIL_LOG2B - m)` consecutive points, runs the `m`
+    /// stages, and writes it back. `lo` travels in `log2h`, `m` in `m`; `count = 2^lp / 2^TAIL_LOG2B`
+    /// tiles per field, so `2 count` workgroups, the first `count` in GF(M31^2). Needs `lp >
+    /// TAIL_LOG2B`. Bindings: `data31`, `tab31` (read), `data61`, `tab61` (read).
     Dif,
-    /// The rest of the forward transform, the square and the start of the inverse transform, in
-    /// workgroup memory: each workgroup loads one block of `2^log2b` consecutive points of one field,
-    /// runs the decimation-in-frequency stages of half-size `2^(log2b - 1)` down to 1, squares, runs
-    /// the decimation-in-time stages of half-size 1 up to `2^(log2b - 1)`, and writes the block
-    /// back. `log2b <= min(TAIL_LOG2B, log2 n)` travels in the `log2h` parameter; `count = n /
-    /// 2^log2b` blocks per field, so `2 count` workgroups, the first `count` in GF(M31^2).
-    /// Bindings: `data31`, `fwd31` (read), `inv31` (read), `data61`, `fwd61` (read), `inv61` (read).
+    /// The rest of the forward transform, the pointwise square and the start of the inverse transform,
+    /// in workgroup memory, on blocks of `2^log2b` consecutive points ([`tail_log2b`], in `log2h`).
+    /// After the forward stages, block `g` holds the frequencies `j = bitrev(g) (mod nb)`, `nb =
+    /// 2^(lp - log2b)` blocks, and their mirrors `m - j` lie in the block of `bitrev(-bitrev(g) mod
+    /// nb)`. So workgroup `w` loads two blocks: for `w >= 1` those of `r = w` and `r = nb - w`, whose
+    /// elements pair `e` with `2^log2b - 1 - e`; for `w = 0` those of `r = 0` and `r = nb / 2`, each
+    /// paired with itself; when `nb = 1`, only the one block. It runs the decimation-in-frequency
+    /// stages of half-size `2^(log2b - 1)` down to 1 on both, the pair step (`pairsq`) on every pair,
+    /// the decimation-in-time stages of half-size 1 up to `2^(log2b - 1)`, and writes both back. `count
+    /// = max(nb / 2, 1)` workgroups per field, the first `count` in GF(M31^2). Bindings: `data31`,
+    /// `fwd31` (read), `inv31` (read), `data61`, `fwd61` (read), `inv61` (read).
     Tail,
     /// One pass of the inverse transform after the tail: the `m` decimation-in-time stages of
     /// half-size `2^lo` up to `2^(lo + m - 1)`, tiled as `Dif`. As `Dif`.
     Dit,
     /// The end of a forward transform only: [`Stage::Tail`]'s decimation-in-frequency stages, and the
-    /// block written back, with no square and no inverse stages. Prepares the second operand of a
+    /// blocks written back, with no pair step and no inverse stages. Prepares the second operand of a
     /// multiply. Grid and parameters as `Tail`. Bindings: `data31`, `fwd31` (read), `data61`, `fwd61`
     /// (read).
     TailFwd,
-    /// [`Stage::Tail`] with the pointwise square replaced by a pointwise product with `other`, a vector
-    /// a `TailFwd` pass left fully forward-transformed (same bit-reversed order). Grid and parameters
+    /// [`Stage::Tail`] with the pair step for a product (`pairmul`) against `other`, a vector a
+    /// `TailFwd` pass left fully forward-transformed (same bit-reversed order). Grid and parameters
     /// as `Tail`. Bindings: `Tail`'s, then `other31` (read), `other61` (read): eight storage buffers,
     /// the default per-stage limit.
     TailMul,
@@ -377,10 +450,8 @@ impl Stage {
         a31 = M31 - u32(-d);
         a61 = wsub(m61(), W(u32(-d), 0u));
     }
-    f31[2u * i] = shl31(a31, wshift(i, 31u, prm.e31));
-    f31[2u * i + 1u] = 0u;
-    f61[2u * i] = shl61(a61, wshift(i, 61u, prm.e61));
-    f61[2u * i + 1u] = W(0u, 0u);"
+    f31[i] = shl31(a31, wshift(i, 31u, prm.e31));
+    f61[i] = shl61(a61, wshift(i, 61u, prm.e61));"
                         .to_string()
                 } else {
                     "    let d = words[i];
@@ -390,10 +461,8 @@ impl Stage {
         a31 = M31 - u32(-d);
         a61 = m61() - u64(u32(-d));
     }
-    f31[2u * i] = shl31(a31, wshift(i, 31u, prm.e31));
-    f31[2u * i + 1u] = 0u;
-    f61[2u * i] = shl61(a61, wshift(i, 61u, prm.e61));
-    f61[2u * i + 1u] = u64(0u);"
+    f31[i] = shl31(a31, wshift(i, 31u, prm.e31));
+    f61[i] = shl61(a61, wshift(i, 61u, prm.e61));"
                         .to_string()
                 },
             ),
@@ -413,8 +482,8 @@ impl Stage {
     let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
     var carry = W(0u, 0u);
     for (var j = j0; j < j1; j = j + 1u) {{
-        let r31 = shl31(f31[2u * j], unshift(j, 31u, prm.e31));
-        let r61 = shl61(f61[2u * j], unshift(j, 61u, prm.e61));
+        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
+        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
         let v = crt(r31, r61);
         let sp = split(v.hi, wadd(v.lo, carry), bits(j));
         words[j] = sp.d;
@@ -452,8 +521,8 @@ impl Stage {
     let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
     var carry = i64(0);
     for (var j = j0; j < j1; j = j + 1u) {{
-        let r31 = shl31(f31[2u * j], unshift(j, 31u, prm.e31));
-        let r61 = shl61(f61[2u * j], unshift(j, 61u, prm.e61));
+        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
+        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
         let v = crt(r31, r61);
         let sp = split(v.hi, v.lo + carry, bits(j));
         words[j] = sp.d;
@@ -536,33 +605,76 @@ fn tail(middle: Middle, mode: Int64Mode) -> String {
                     b1 = b0 + 1,
                     b2 = b0 + 2
                 );
-                let point = if middle == Middle::Square {
-                    format!("csq{q}(get{q}(e))")
+                let step = if middle == Middle::Square {
+                    format!("pairsq{q}(get{q}(pa), get{q}(pb), w)")
                 } else {
                     decls.push_str(&format!(
                         "
-@group(0) @binding({b}) var<storage, read> other{q}: array<{word}>;",
+@group(0) @binding({b}) var<storage, read> other{q}: array<{word}>;
+
+// Element `e` of the tile, in `other{q}`: the same point of the same block.
+fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
+    let b = 1u << lb;
+    let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
+    return C{q}(other{q}[2u * i], other{q}[2u * i + 1u]);
+}}",
                         b = if q == "31" { 7 } else { 8 }
                     ));
                     format!(
-                        "cmul{q}(get{q}(e), C{q}(other{q}[2u * (base + e)], other{q}[2u * (base + e) + 1u]))"
+                        "pairmul{q}(get{q}(pa), get{q}(pb), other_at{q}(pa, ga, gb, lb), \
+                         other_at{q}(pb, ga, gb, lb), w)"
                     )
                 };
                 (
                     decls,
                     format!(
                         "
-    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
-        put{q}(e, {point});
+    // The pair step. Slot k of workgroup g >= 1: tile element pa = k of block A (frequency j = g +
+    // nb bitrev(k)) and its mirror pb = 2b - 1 - k in block B. Workgroup 0: slots k <= b/2 pair the
+    // frequencies nb k and nb (b - k) of block A (k = 0 and b/2 with themselves); slots k > b/2 pair
+    // the frequencies nb/2 + nb t and nb/2 + nb (b - 1 - t) of block B, t = k - b/2 - 1 < b/2.
+    // Every point is in exactly one pair, so the slots touch disjoint elements.
+    for (var k = lid; k <= b; k = k + {WORKGROUP}u) {{
+        var pa = 0u;
+        var pb = 0u;
+        var j = 0u;
+        var ok = true;
+        if (g > 0u) {{
+            if (k < b) {{
+                pa = k;
+                pb = 2u * b - 1u - k;
+                j = g + ((reverseBits(k) >> (32u - lb)) << lnb);
+            }} else {{
+                ok = false;
+            }}
+        }} else if (k <= b / 2u) {{
+            pa = reverseBits(k) >> (32u - lb);
+            pb = reverseBits((b - k) & (b - 1u)) >> (32u - lb);
+            j = k << lnb;
+        }} else if (lnb > 0u) {{
+            let t = k - b / 2u - 1u;
+            pa = b + (reverseBits(t) >> (32u - lb));
+            pb = b + (reverseBits(b - 1u - t) >> (32u - lb));
+            j = nb / 2u + (t << lnb);
+        }} else {{
+            ok = false;
+        }}
+        if (ok) {{
+            let w = tw{q}(j);
+            let r = {step};
+            put{q}(pa, r.lo);
+            put{q}(pb, r.hi);
+        }}
     }}
     workgroupBarrier();
-    // Decimation in time, half-size 2^(s - 1) for s = 1 up to log2b.
-    for (var s = 1u; s <= prm.log2h; s = s + 1u) {{
+    // Decimation in time on each block, half-size 2^(s - 1) for s = 1 up to lb.
+    for (var s = 1u; s <= lb; s = s + 1u) {{
         let h = 1u << (s - 1u);
-        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
-            let j = k & (h - 1u);
-            let i0 = ((k >> (s - 1u)) << s) + j;
-            let t = j << (prm.log2n - s);
+        for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
+            let kk = k & (b / 2u - 1u);
+            let j = kk & (h - 1u);
+            let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
+            let t = j << (prm.lp - s);
             let w = C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
             let u = get{q}(i0);
             let v = cmul{q}(get{q}(i0 + h), w);
@@ -579,23 +691,45 @@ fn tail(middle: Middle, mode: Int64Mode) -> String {
             "
 {decls}
 
-// One block of 2^log2b points of GF(M{q}^2), the block-th of the vector, transformed in the tile:
-// the same butterflies, twiddles and order as the Dif and Dit stages and the pointwise step would
-// apply.
-fn tail{q}(block: u32, lid: u32) {{
-    let b = 1u << prm.log2h;
-    let base = block * b;
-    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
-        put{q}(e, C{q}(data{q}[2u * (base + e)], data{q}[2u * (base + e) + 1u]));
+// w^j for any j < 2^lp, from the table of w^j, j < 2^(lp - 1): w^(j + 2^(lp - 1)) = -w^j.
+fn tw{q}(j: u32) -> C{q} {{
+    let half = 1u << (prm.lp - 1u);
+    let t = j & (half - 1u);
+    let w = C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
+    if (j >= half) {{ return cneg{q}(w); }}
+    return w;
+}}
+
+// Workgroup g of GF(M{q}^2): the blocks of 2^lb points (lb = log2h) of the frequencies r = g and
+// r = nb - g (mod nb, nb = 2^lnb blocks; r = 0 and nb / 2 for g = 0), at tile elements 0..b and
+// b..2b; with one block (lnb = 0) only the first. Block g holds r = bitrev(g), so block A is
+// bitrev(g) and block B bitrev(nb - g). The same butterflies, twiddles and order as the Dif and Dit
+// stages would apply to each block.
+fn tail{q}(g: u32, lid: u32) {{
+    let lb = prm.log2h;
+    let b = 1u << lb;
+    let lnb = prm.lp - lb;
+    let nb = 1u << lnb;
+    var ga = 0u;
+    var gb = 0u;
+    if (lnb > 0u) {{
+        ga = reverseBits(g) >> (32u - lnb);
+        gb = reverseBits(select(nb - g, nb / 2u, g == 0u)) >> (32u - lnb);
+    }}
+    let size = select(b, 2u * b, lnb > 0u);
+    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+        let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
+        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
     }}
     workgroupBarrier();
-    // Decimation in frequency, half-size 2^(s - 1) for s = log2b down to 1.
-    for (var s = prm.log2h; s > 0u; s = s - 1u) {{
+    // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1.
+    for (var s = lb; s > 0u; s = s - 1u) {{
         let h = 1u << (s - 1u);
-        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
-            let j = k & (h - 1u);
-            let i0 = ((k >> (s - 1u)) << s) + j;
-            let t = j << (prm.log2n - s);
+        for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
+            let kk = k & (b / 2u - 1u);
+            let j = kk & (h - 1u);
+            let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
+            let t = j << (prm.lp - s);
             let w = C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
             let u = get{q}(i0);
             let v = get{q}(i0 + h);
@@ -604,10 +738,11 @@ fn tail{q}(block: u32, lid: u32) {{
         }}
         workgroupBarrier();
     }}{inner}
-    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+        let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
         let c = get{q}(e);
-        data{q}[2u * (base + e)] = c.re;
-        data{q}[2u * (base + e) + 1u] = c.im;
+        data{q}[2u * i] = c.re;
+        data{q}[2u * i + 1u] = c.im;
     }}
 }}
 "
@@ -722,9 +857,9 @@ fn head(dit: bool, mode: Int64Mode) -> String {
 
 // Tile g of GF(M{q}^2): rows r < 2^m at stride 2^lo, each 2^lw consecutive points from column c0;
 // tile element e = r 2^lw + x is point hi + r 2^lo + c0 + x. A row is lw >= 3 bits wide and starts
-// at a multiple of 2^lw, and lo >= TAIL_LOG2B >= lw, so c0 + x < 2^lo. The {order} stages only pair
-// rows r0 and r0 + 2^(s - 1) of one column, with the twiddle of the separate stage: j = (point index)
-// mod 2^(lo + s - 1) = jr 2^lo + c0 + x, w^(j n / 2^(lo + s)).
+// at a multiple of 2^lw, and lo >= TAIL_LOG2B - 1 >= lw (m >= 1), so c0 + x < 2^lo. The {order}
+// stages only pair rows r0 and r0 + 2^(s - 1) of one column, with the twiddle of the separate stage:
+// j = (point index) mod 2^(lo + s - 1) = jr 2^lo + c0 + x, w^(j 2^lp / 2^(lo + s)).
 fn head{q}(g: u32, lid: u32) {{
     let m = prm.m;
     let lo = prm.log2h;
@@ -746,7 +881,7 @@ fn head{q}(g: u32, lid: u32) {{
             let r0 = ((rk >> (s - 1u)) << s) + jr;
             let e0 = (r0 << lw) + x;
             let e1 = e0 + (hr << lw);
-            let t = ((jr << lo) + c0 + x) << (prm.log2n - lo - s);
+            let t = ((jr << lo) + c0 + x) << (prm.lp - lo - s);
             let w = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
             {step}
         }}
@@ -846,23 +981,27 @@ mod tests {
 
     #[test]
     fn the_head_passes_cover_every_stage_above_the_tail() {
-        for log2n in crate::arith::mersenne::MIN_LOG2N..=crate::arith::mersenne::MAX_LOG2N {
-            let passes = head_passes(log2n);
-            let b = TAIL_LOG2B.min(log2n);
-            assert_eq!(passes.len() as u32, (log2n - b).div_ceil(HEAD_MAX_STAGES));
-            let mut top = log2n;
+        let words = crate::arith::mersenne::MIN_LOG2N..=crate::arith::mersenne::MAX_LOG2N;
+        for log2m in words.map(|log2n| log2n - 1) {
+            let passes = head_passes(log2m);
+            let b = tail_log2b(log2m);
+            // A block, or a block and its mirror, fill at most the tile.
+            assert!(b <= TAIL_LOG2B && (log2m <= TAIL_LOG2B || b < TAIL_LOG2B));
+            assert_eq!(passes.len() as u32, (log2m - b).div_ceil(HEAD_MAX_STAGES));
+            let mut top = log2m;
             for &(lo, m) in &passes {
-                assert!((1..=HEAD_MAX_STAGES).contains(&m), "2^{log2n}: m = {m}");
-                assert_eq!(lo + m, top, "2^{log2n}: passes not contiguous");
+                assert!((1..=HEAD_MAX_STAGES).contains(&m), "2^{log2m}: m = {m}");
+                assert_eq!(lo + m, top, "2^{log2m}: passes not contiguous");
                 // A row is at least 8 points and fits below the pass's lowest stage bit.
                 assert!(TAIL_LOG2B - m >= 3 && lo >= TAIL_LOG2B - m);
                 top = lo;
             }
-            assert_eq!(top, b, "2^{log2n}: passes stop at {top}, not {b}");
+            assert_eq!(top, b, "2^{log2m}: passes stop at {top}, not {b}");
         }
-        assert_eq!(head_passes(17), vec![(10, 7)]);
-        assert_eq!(head_passes(23), vec![(16, 7), (10, 6)]);
+        assert_eq!(head_passes(16), vec![(9, 7)]);
+        assert_eq!(head_passes(23), vec![(16, 7), (9, 7)]);
         assert!(head_passes(10).is_empty());
+        assert_eq!(head_passes(11), vec![(9, 2)]);
     }
 
     #[test]
@@ -891,13 +1030,14 @@ mod tests {
             Stage::TailFwd.source(N),
             Stage::TailMul.source(N),
         );
-        assert!(sq.contains("csq31(get31(e))") && sq.contains("csq61(get61(e))"));
-        assert!(!fwd.contains("put31(e, csq31"));
+        assert!(sq.contains("= pairsq31(get31(pa)") && sq.contains("= pairsq61(get61(pa)"));
+        assert!(!fwd.contains("= pairsq31(") && !fwd.contains("= pairmul31("));
         assert!(!fwd.contains("inv31") && !fwd.contains("Decimation in time"));
         assert!(
-            mul.contains("other31[2u * (base + e)]") && mul.contains("other61[2u * (base + e)]")
+            mul.contains("= pairmul31(get31(pa), get31(pb), other_at31(pa")
+                && mul.contains("= pairmul61(get61(pa), get61(pb), other_at61(pa")
         );
-        assert!(!mul.contains("put31(e, csq31"));
+        assert!(!mul.contains("= pairsq31("));
     }
 
     #[test]

@@ -21,7 +21,7 @@ mod gpu_env;
 use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::MersenneEngine;
-use megamath::kernel::mersenne::{TAIL_LOG2B, WORKGROUP, head_passes};
+use megamath::kernel::mersenne::{TAIL_LOG2B, WORKGROUP, head_passes, tail_log2b};
 use num_bigint::BigUint;
 use std::time::Instant;
 
@@ -60,10 +60,8 @@ fn source(kind: Kind, mode: Mode) -> String {
 @group(0) @binding(3) var<storage, read_write> f61: array<u64>;"
                 .to_string(),
             "    let d = words[i] ^ i32(prm.zero);
-    f31[2u * i] = u32(d);
-    f31[2u * i + 1u] = prm.zero;
-    f61[2u * i] = u64(u32(d));
-    f61[2u * i + 1u] = u64(prm.zero);"
+    f31[i] = u32(d);
+    f61[i] = u64(u32(d));"
                 .to_string(),
         ),
         Kind::Head => return head_source(mode),
@@ -79,7 +77,7 @@ fn source(kind: Kind, mode: Mode) -> String {
     let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
     var carry = i64(0);
     for (var j = j0; j < j1; j = j + 1u) {{
-        let v = i64(f31[2u * j]) ^ i64(f61[2u * j]);
+        let v = i64(f31[j]) ^ i64(f61[j]);
         words[j] = i32(v) ^ i32(prm.zero);
         carry = carry ^ (v & i64(prm.zero));
     }}
@@ -122,8 +120,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     )
 }
 
-/// Stand-in for `Stage::Tail`: the same block loads and stores, the same tile, the same per-stage
-/// twiddle reads, tile traffic and barriers, the arithmetic replaced by XORs with zero.
+/// Stand-in for `Stage::Tail`: the same loads and stores of a block and its mirror block, the same
+/// tile, the same per-stage twiddle reads, tile traffic and barriers, and a pair step that reads a
+/// twiddle and two tile elements and writes both, the arithmetic replaced by XORs with zero.
+/// (`prm.log2n` holds log2 of the points here, as `lp` does in the engine.)
 fn tail_source(mode: Mode) -> String {
     let mut fields = String::new();
     for (q, w, b0) in [("31", "u32", 1), ("61", "u64", 4)] {
@@ -131,9 +131,10 @@ fn tail_source(mode: Mode) -> String {
             format!(
                 "    for (var s = S0; COND; s = NEXT) {{
         let h = 1u << (s - 1u);
-        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
-            let j = k & (h - 1u);
-            let i0 = ((k >> (s - 1u)) << s) + j;
+        for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
+            let kk = k & (b / 2u - 1u);
+            let j = kk & (h - 1u);
+            let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
             let t = j << (prm.log2n - s);
             let w = C{q}({tab}{q}[2u * t] & z, {tab}{q}[2u * t + 1u] & z);
             let u = get{q}(i0);
@@ -146,37 +147,54 @@ fn tail_source(mode: Mode) -> String {
             )
         };
         let dif = pass("fwd")
-            .replace("S0", "prm.log2h")
+            .replace("S0", "lb")
             .replace("COND", "s > 0u")
             .replace("NEXT", "s - 1u");
         let dit = pass("inv")
             .replace("S0", "1u")
-            .replace("COND", "s <= prm.log2h")
+            .replace("COND", "s <= lb")
             .replace("NEXT", "s + 1u");
         fields.push_str(&format!(
             "
 @group(0) @binding({b0}) var<storage, read_write> data{q}: array<{w}>;
 @group(0) @binding({b1}) var<storage, read> fwd{q}: array<{w}>;
 @group(0) @binding({b2}) var<storage, read> inv{q}: array<{w}>;
-fn tail{q}(block: u32, lid: u32) {{
+fn tail{q}(g: u32, lid: u32) {{
     let z = {w}(prm.zero);
-    let b = 1u << prm.log2h;
-    let base = block * b;
-    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
-        put{q}(e, C{q}(data{q}[2u * (base + e)], data{q}[2u * (base + e) + 1u]));
+    let lb = prm.log2h;
+    let b = 1u << lb;
+    let lnb = prm.log2n - lb;
+    let nb = 1u << lnb;
+    var ga = 0u;
+    var gb = 0u;
+    if (lnb > 0u) {{
+        ga = reverseBits(g) >> (32u - lnb);
+        gb = reverseBits(select(nb - g, nb / 2u, g == 0u)) >> (32u - lnb);
+    }}
+    let size = select(b, 2u * b, lnb > 0u);
+    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+        let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
+        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
     }}
     workgroupBarrier();
 {dif}
-    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
-        let c = get{q}(e);
-        put{q}(e, C{q}(c.re ^ z, c.im ^ z));
+    for (var k = lid; k <= b; k = k + {WORKGROUP}u) {{
+        let pa = k & (size - 1u);
+        let pb = size - 1u - pa;
+        let t = pa & (b / 2u - 1u);
+        let w = C{q}(fwd{q}[2u * t] & z, fwd{q}[2u * t + 1u] & z);
+        let u = get{q}(pa);
+        let v = get{q}(pb);
+        put{q}(pa, C{q}(u.re ^ w.re, u.im ^ v.im));
+        put{q}(pb, C{q}(v.re ^ w.im, v.im ^ u.re & z));
     }}
     workgroupBarrier();
 {dit}
-    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+        let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
         let c = get{q}(e);
-        data{q}[2u * (base + e)] = c.re;
-        data{q}[2u * (base + e) + 1u] = c.im;
+        data{q}[2u * i] = c.re;
+        data{q}[2u * i + 1u] = c.im;
     }}
 }}
 ",
@@ -297,7 +315,8 @@ struct Step {
 /// The engine's schedule for `2^p - 1`, with stand-in kernels.
 fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
     let device = &gpu.device;
-    let (n, log2n) = (t.n() as u64, t.log2n());
+    let (n, log2m) = (t.n() as u64, t.log2_points());
+    let points = t.points() as u64;
     let chunks = n.div_ceil(CARRY_CHUNK as u64);
     let buf = |label: &str, bytes: u64| {
         let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -312,13 +331,13 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
         b
     };
     let words = buf("words", 4 * n);
-    let f31 = buf("f31", 8 * n);
-    let f61 = buf("f61", 16 * n);
+    let f31 = buf("f31", 8 * points);
+    let f61 = buf("f61", 16 * points);
     let tabs = [
-        buf("tw31f", 4 * n),
-        buf("tw31i", 4 * n),
-        buf("tw61f", 8 * n),
-        buf("tw61i", 8 * n),
+        buf("tw31f", 4 * points),
+        buf("tw31i", 4 * points),
+        buf("tw61f", 8 * points),
+        buf("tw61i", 8 * points),
     ];
     let carries = buf("carries", 8 * chunks);
     let flag = buf("flag", 4);
@@ -329,17 +348,18 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let words: [u32; 12] = [count as u32, n as u32, log2n, log2h, 0, 0, 0, 0, m, 0, 0, 0];
+        let words: [u32; 12] = [count as u32, n as u32, log2m, log2h, 0, 0, 0, 0, m, 0, 0, 0];
         gpu.queue.write_buffer(&b, 0, bytemuck::cast_slice(&words));
         b
     };
     let full = params(n, 0, 0);
-    let passes: Vec<wgpu::Buffer> = head_passes(log2n)
+    let passes: Vec<wgpu::Buffer> = head_passes(log2m)
         .iter()
-        .map(|&(lo, m)| params(n >> TAIL_LOG2B, lo, m))
+        .map(|&(lo, m)| params(points >> TAIL_LOG2B, lo, m))
         .collect();
-    let log2b = TAIL_LOG2B.min(log2n);
-    let tail = params(n >> log2b, log2b, 0);
+    let log2b = tail_log2b(log2m);
+    let tail_groups = (points >> log2b).div_ceil(2);
+    let tail = params(tail_groups, log2b, 0);
     let per_chunk = params(chunks, 0, 0);
 
     let mut cache: Vec<(String, wgpu::ComputePipeline)> = Vec::new();
@@ -396,12 +416,12 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
     let mut steps = vec![step(Kind::Load, &full, &[&words, &f31, &f61], n)];
     let fwd = [&f31, &tabs[0], &f61, &tabs[2]];
     let inv = [&f31, &tabs[1], &f61, &tabs[3]];
-    let tile_threads = ((2 * n) >> TAIL_LOG2B) * u64::from(WORKGROUP);
+    let tile_threads = ((2 * points) >> TAIL_LOG2B) * u64::from(WORKGROUP);
     for prm in &passes {
         steps.push(step(Kind::Head, prm, &fwd, tile_threads));
     }
     let tail_bufs = [&f31, &tabs[0], &tabs[1], &f61, &tabs[2], &tabs[3]];
-    let tail_threads = ((2 * n) >> log2b) * u64::from(WORKGROUP);
+    let tail_threads = 2 * tail_groups * u64::from(WORKGROUP);
     steps.push(step(Kind::Tail, &tail, &tail_bufs, tail_threads));
     for prm in passes.iter().rev() {
         steps.push(step(Kind::Head, prm, &inv, tile_threads));
@@ -503,8 +523,9 @@ fn main() {
         pollster::block_on(engine.words_async(&gpu)).expect("carry flag");
         let real = median(times[0].clone());
         println!(
-            "\n2^{p} - 1: n = 2^{}, {dispatches} dispatches per squaring",
-            t.log2n()
+            "\n2^{p} - 1: n = 2^{} words in 2^{} points, {dispatches} dispatches per squaring",
+            t.log2n(),
+            t.log2_points()
         );
         for (v, name) in ["real", "memory", "empty", "tiny"].iter().enumerate() {
             let m = median(times[v].clone());

@@ -115,6 +115,48 @@ fn a_product_of_extreme_words_is_exact_at_the_most_bits_a_word() {
     }
 }
 
+/// The packed transform (two words a point) against the full-length one the engine used before,
+/// word for word, at every allowed length from the shortest: squarings and products of random
+/// values and of the extreme words (every word at the bottom or the top of its range).
+#[test]
+fn the_packed_transform_matches_the_unpacked_one_word_for_word() {
+    let mut rng = XorShift64::new(56);
+    let mut lengths = 0;
+    for p in [64u32, 89, 127, 521, 1279, 4423, 86243] {
+        let n = (BigUint::from(1u32) << p) - 1u32;
+        for log2n in mersenne::MIN_LOG2N..=13 {
+            let Ok(t) = Ibdwt::with_log2n(p, log2n) else {
+                continue;
+            };
+            lengths += 1;
+            let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+            let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
+            let high: Vec<i32> = (0..t.n()).map(|j| (1i32 << (t.bits(j) - 1)) - 1).collect();
+            let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
+            let cases = [
+                (random(&mut rng), random(&mut rng)),
+                (low.clone(), low.clone()),
+                (high.clone(), high.clone()),
+                (low, high),
+            ];
+            for (k, (x, y)) in cases.into_iter().enumerate() {
+                let (mut packed, mut unpacked) = (x.clone(), x.clone());
+                for _ in 0..3 {
+                    t.square(&mut packed, &t31, &t61).unwrap();
+                    t.square_unpacked(&mut unpacked).unwrap();
+                    assert!(packed == unpacked, "p {p} log2n {log2n} case {k}: square");
+                }
+                let (mut packed, mut unpacked) = (x.clone(), x);
+                t.mul(&mut packed, &y, &t31, &t61).unwrap();
+                t.mul_unpacked(&mut unpacked, &y).unwrap();
+                assert!(packed == unpacked, "p {p} log2n {log2n} case {k}: product");
+            }
+        }
+    }
+    // Two lengths for each p but 127 (one): from 2^2 words (two points) to 2^13.
+    assert_eq!(lengths, 13, "lengths checked");
+}
+
 #[test]
 fn prp3_gives_the_known_answers() {
     for p in [89u32, 107, 127, 521, 607, 1279, 2203, 2281] {
@@ -138,12 +180,14 @@ fn lengths_follow_the_rules() {
     assert!(Ibdwt::new(63).is_err(), "below 64 bits");
     let t = Ibdwt::new(756_839).unwrap();
     assert_eq!(t.log2n(), 15, "23.1 bits a word");
-    assert!(Ibdwt::new(300_000_000).is_err(), "over a 2^23 transform");
+    assert_eq!(t.points(), 1 << 14, "two words a point");
+    assert_eq!(Ibdwt::new(300_000_000).unwrap().log2n(), 24);
+    assert!(Ibdwt::new(600_000_000).is_err(), "over 2^24 words");
     assert!(
         Ibdwt::with_log2n(521, 7).is_err(),
         "4 bits a word is under MIN_BITS"
     );
-    for log2n in 2..=23 {
+    for log2n in 2..=24 {
         assert!(mersenne::max_bits(log2n) <= 31 && 2 * mersenne::max_bits(log2n) + log2n <= 90);
     }
 }
