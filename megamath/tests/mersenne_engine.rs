@@ -263,9 +263,12 @@ fn checked_prp3_gives_the_known_answers() {
     let Some(gpu) = open("checked known answers") else {
         return;
     };
-    // Blocks that divide p, that do not, one block longer than p, and the defaults.
+    // Blocks that divide p (the residue's block ends exactly at p: one block of p squarings, and
+    // blocks of one), that do not, one block longer than p, and the defaults.
     for (p, o) in [
-        (521u32, opts(10, 3)),
+        (1279u32, opts(1279, 1)),
+        (127, opts(1, 16)),
+        (521, opts(10, 3)),
         (1279, opts(64, 2)),
         (2203, opts(5000, 1)),
         (4423, CheckOptions::default()),
@@ -361,7 +364,7 @@ fn checked_prp3_gives_up_on_a_persistent_fault() {
     };
     let err = pollster::block_on(prp3_checked_async(&gpu, 1279, &o, |_, _| {})).unwrap_err();
     assert!(
-        err.contains("3 Gerbicz-Li verifications failed in a row"),
+        err.contains("3 errors in a row") && err.contains("failed Gerbicz-Li verification"),
         "{err}"
     );
     let zero = CheckOptions {
@@ -380,8 +383,20 @@ fn the_check_needs_enabling() {
     let t = Ibdwt::new(1279).unwrap();
     let err = engine.set_check(&gpu, &vec![0; t.n()]).unwrap_err();
     assert!(err.contains("enable_check_async"), "{err}");
-    // An argument error: the engine stays usable.
+    for err in [
+        pollster::block_on(engine.mul_check_async(&gpu)).unwrap_err(),
+        pollster::block_on(engine.check_words_async(&gpu)).unwrap_err(),
+        pollster::block_on(engine.verify_async(&gpu, 1)).unwrap_err(),
+    ] {
+        assert!(err.contains("enable_check_async"), "{err}");
+    }
+    // Argument errors: the engine stays usable.
+    engine
+        .set_words(&gpu, &t.to_words(&BigUint::from(3u32)))
+        .unwrap();
     pollster::block_on(engine.square_async(&gpu, 1)).unwrap();
+    let words = pollster::block_on(engine.words_async(&gpu)).unwrap();
+    assert_eq!(t.value(&words), BigUint::from(9u32));
 }
 
 #[test]

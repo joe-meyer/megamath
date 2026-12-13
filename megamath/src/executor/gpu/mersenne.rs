@@ -723,8 +723,10 @@ impl MersenneEngine {
             .await
     }
 
-    /// Reads the check product `D` back. As [`MersenneEngine::words_async`].
+    /// Reads the check product `D` back. As [`MersenneEngine::words_async`]. Needs
+    /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
     pub async fn check_words_async(&mut self, gpu: &Gpu) -> Result<Vec<i32>, String> {
+        self.check_state()?;
         self.guard(gpu, async |e| {
             e.read_flagged(gpu, &e.check_state()?.check).await
         })
@@ -785,22 +787,22 @@ impl MersenneEngine {
     }
 
     /// Replaces the check product `D` with `words` (balanced, as for
-    /// [`MersenneEngine::set_words`]) and clears the carry flag. Needs
-    /// [`MersenneEngine::enable_check_async`].
+    /// [`MersenneEngine::set_words`]). Leaves the carry flag alone: the state shares it, so clearing
+    /// it here would hide a carry the state overflowed; [`MersenneEngine::set_words`] clears it.
+    /// Needs [`MersenneEngine::enable_check_async`].
     pub fn set_check(&mut self, gpu: &Gpu, words: &[i32]) -> Result<(), String> {
         self.usable(gpu)?;
         self.balanced(words)?;
         let check = &self.check_state()?.check;
         gpu.queue
             .write_buffer(check, 0, bytemuck::cast_slice(words));
-        gpu.queue
-            .write_buffer(&self.b.flag, 0, bytemuck::cast_slice(&[0u32]));
         Ok(())
     }
 
     /// `D <- D x mod 2^p - 1`: the check product times the state. Needs
-    /// [`MersenneEngine::enable_check_async`].
+    /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
     pub async fn mul_check_async(&mut self, gpu: &Gpu) -> Result<(), String> {
+        self.check_state()?;
         self.guard(gpu, async |e| {
             e.run_steps(gpu, &e.check_state()?.mul_check, 1).await
         })
@@ -814,8 +816,9 @@ impl MersenneEngine {
     /// multiplied into `D`, and `D` is the product of every `block`-th value from the start `3`, the
     /// two agree exactly when no error crept into the state or `D` (with overwhelming probability).
     /// A mismatch leaves the engine usable; the caller rolls back. Needs
-    /// [`MersenneEngine::enable_check_async`].
+    /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
     pub async fn verify_async(&mut self, gpu: &Gpu, block: u64) -> Result<bool, String> {
+        self.check_state()?;
         self.guard(gpu, async |e| {
             let c = e.check_state()?;
             let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -993,8 +996,8 @@ pub async fn prp3_checked_async(
                     in_a_row += 1;
                     if in_a_row >= opts.max_consecutive_errors {
                         return Err(format!(
-                            "{in_a_row} errors in a row (the residue read at {total} squarings was \
-                             inconsistent); the device is not computing reliably"
+                            "{in_a_row} errors in a row (the last: the residue read at {total} \
+                             squarings was inconsistent); the device is not computing reliably"
                         ));
                     }
                     continue 'restart;
@@ -1041,8 +1044,8 @@ pub async fn prp3_checked_async(
             in_a_row += 1;
             if in_a_row >= opts.max_consecutive_errors {
                 return Err(format!(
-                    "{in_a_row} Gerbicz-Li verifications failed in a row (the last after {end} \
-                     squarings); the device is not computing reliably"
+                    "{in_a_row} errors in a row (the last: a failed Gerbicz-Li verification after \
+                     {end} squarings); the device is not computing reliably"
                 ));
             }
             continue 'restart;
