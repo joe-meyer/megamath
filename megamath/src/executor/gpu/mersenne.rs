@@ -7,9 +7,13 @@
 //! block of `2^b` points and its mirror block, the pointwise square of each pair of mirror
 //! frequencies and the first `b` inverse stages ([`tail_log2b`]: `b = log2 m` up to `m = 2^10`, then
 //! 9); the inverse transform's last `log2 m - b` stages in the same passes; then the unweighting,
-//! the reconstruction and two carry passes. Every dispatch works in both fields at once: `2 ceil((log2
-//! m - b) / 7) + 4` dispatches (4 up to n = 2^11 words, 6 up to 2^17, 8 up to 2^24), all recorded
-//! once. Many squarings go into one submission; the host reads the words back only when asked.
+//! the reconstruction and two carry passes. Every dispatch works in both fields at once. With head
+//! passes (from 2^12 words), the load and the second carry pass fold into the first forward pass
+//! ([`Stage::DifLoad`]), which takes the previous squaring's pending carries as it reads the words;
+//! a separate second carry pass settles the words once at the end of each batch. So a squaring is
+//! `2 ceil((log2 m - b) / 7) + 2` dispatches: 4 up to n = 2^17 words, 6 up to 2^24 (and 4 up to
+//! 2^11, with no head pass: load, tail, two carry passes). All are recorded once. Many squarings go
+//! into one submission; the host reads the words back only when asked.
 //!
 //! Limits: `p` from 64 to 553,648,128 (at most 2^24 words of 33 bits in 2^23 points, so one
 //! GF(M61^2) vector fits one 128 MiB storage binding; checked up to 2^24 words, see
@@ -113,8 +117,9 @@ struct Check {
     /// The second operand of a multiply, fully forward-transformed.
     _g31: wgpu::Buffer,
     _g61: wgpu::Buffer,
-    /// `aux <- aux^2`, the same dispatches as a squaring of the state.
+    /// `aux <- aux^2`, the same dispatches as a squaring of the state, and what ends a run of them.
     square_aux: Vec<Recorded>,
+    settle_aux: Vec<Recorded>,
     /// `D <- D x`.
     mul_check: Vec<Recorded>,
     /// `aux <- 3 aux`.
@@ -129,6 +134,8 @@ pub struct MersenneEngine {
     t: Ibdwt,
     b: Buffers,
     iteration: Vec<Recorded>,
+    /// What ends a run of [`MersenneEngine::iteration`]s ([`Plan::squaring`]).
+    settle: Vec<Recorded>,
     /// Everything the dispatches need to be recorded again on other buffers.
     plan: Plan,
     check: Option<Check>,
@@ -138,6 +145,7 @@ pub struct MersenneEngine {
 
 /// The compiled stages, parameter slots and grids, kept to record more dispatch sequences later.
 struct Plan {
+    /// Every stage, except the head stages when there are no head passes.
     programs: Vec<(Stage, Program)>,
     full_slot: (u64, u64),
     pass_slots: Vec<(u64, u64)>,
@@ -218,9 +226,9 @@ impl Plan {
             .collect()
     }
 
-    /// The inverse passes after the tail (on `f31`, `f61`), then the unweighting and carries into
-    /// `words`.
-    fn finish(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
+    /// The inverse passes after the tail (on `f31`, `f61`), then the unweighting and carry pass 1
+    /// into `words` and `carries`.
+    fn inverse(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
         let inv = [&b.f31, &b.tables[1], &b.f61, &b.tables[3]];
         let mut steps: Vec<Recorded> = self
             .pass_slots
@@ -236,28 +244,74 @@ impl Plan {
             self.chunk_slot,
             self.grids.per_chunk,
         ));
-        steps.push(self.rec(
+        steps
+    }
+
+    /// Carry pass 2 on `words`: settles them and zeroes the carries.
+    fn carry2(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Recorded {
+        self.rec(
             device,
             &b.params,
             Stage::Carry2,
             &[words, &b.carries, &b.flag],
             self.chunk_slot,
             self.grids.per_chunk,
-        ));
+        )
+    }
+
+    /// [`Plan::inverse`], then [`Plan::carry2`]: settled words.
+    fn finish(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
+        let mut steps = self.inverse(device, b, words);
+        steps.push(self.carry2(device, b, words));
         steps
     }
 
-    /// `words <- words^2`: load into `f31`, `f61`, the forward passes, the tail, [`Plan::finish`].
-    fn squaring(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
-        let mut steps = vec![self.rec(
-            device,
-            &b.params,
-            Stage::Load,
-            &[words, &b.f31, &b.f61],
-            self.full_slot,
-            self.grids.full,
-        )];
-        steps.extend(self.head(device, b, &b.f31, &b.f61));
+    /// `words <- words^2`, as the dispatches of one squaring and the `settle` that ends a run of them.
+    ///
+    /// With head passes, a squaring is [`Stage::DifLoad`] (the load, and carry pass 2 of the squaring
+    /// before, folded into the first forward pass), the other forward passes, the tail and
+    /// [`Plan::inverse`]: it leaves carry pass 2 pending, so `settle` is [`Plan::carry2`]. Squarings
+    /// in a row are exact either way, since carry pass 2 is the same arithmetic in `DifLoad` and in
+    /// `Carry2`. Without head passes (up to 2^11 words; the tail has no binding left for the words), a
+    /// squaring is `Load`, the tail and [`Plan::finish`], and `settle` is empty.
+    fn squaring(
+        &self,
+        device: &wgpu::Device,
+        b: &Buffers,
+        words: &wgpu::Buffer,
+    ) -> (Vec<Recorded>, Vec<Recorded>) {
+        let mut steps = Vec::new();
+        if let Some((&first, rest)) = self.pass_slots.split_first() {
+            steps.push(self.rec(
+                device,
+                &b.params,
+                Stage::DifLoad,
+                &[
+                    words,
+                    &b.carries,
+                    &b.flag,
+                    &b.f31,
+                    &b.tables[0],
+                    &b.f61,
+                    &b.tables[2],
+                ],
+                first,
+                self.grids.tiles,
+            ));
+            let fwd = [&b.f31, &b.tables[0], &b.f61, &b.tables[2]];
+            steps.extend(rest.iter().map(|&slot| {
+                self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles)
+            }));
+        } else {
+            steps.push(self.rec(
+                device,
+                &b.params,
+                Stage::Load,
+                &[words, &b.f31, &b.f61],
+                self.full_slot,
+                self.grids.full,
+            ));
+        }
         let tail = [
             &b.f31,
             &b.tables[0],
@@ -274,8 +328,13 @@ impl Plan {
             self.tail_slot,
             self.grids.blocks,
         ));
-        steps.extend(self.finish(device, b, words));
-        steps
+        if self.pass_slots.is_empty() {
+            steps.extend(self.finish(device, b, words));
+            (steps, Vec::new())
+        } else {
+            steps.extend(self.inverse(device, b, words));
+            (steps, vec![self.carry2(device, b, words)])
+        }
     }
 
     /// `dst <- dst src`: `src` loaded and forward-transformed into `g31`, `g61` (the passes, then
@@ -388,8 +447,20 @@ impl MersenneEngine {
         let (n, log2n, log2m) = (t.n(), t.log2n(), t.log2_points());
         let points = t.points();
         let chunks = n.div_ceil(CARRY_CHUNK);
+        let passes = head_passes(log2m);
+        // DifLoad settles whole chunks of the tile; every length with head passes is a multiple.
+        if !passes.is_empty() && !n.is_multiple_of(CARRY_CHUNK) {
+            return Err(format!(
+                "internal: {n} words with head passes is not a multiple of {CARRY_CHUNK}"
+            ));
+        }
         let mut programs = Vec::new();
-        for stage in Stage::ALL {
+        // Without head passes (up to 2^11 words) the head stages never run: don't compile them.
+        let head_stage = |s: Stage| matches!(s, Stage::Dif | Stage::DifLoad | Stage::Dit);
+        for stage in Stage::ALL
+            .into_iter()
+            .filter(|&s| !passes.is_empty() || !head_stage(s))
+        {
             programs.push((
                 stage,
                 Program::compile_with_async(
@@ -430,7 +501,6 @@ impl MersenneEngine {
             (offset, PARAM_BYTES)
         };
         let full_slot = slot(n, 0, 0);
-        let passes = head_passes(log2m);
         let pass_slots: Vec<(u64, u64)> = passes
             .iter()
             .map(|&(lo, m)| slot(points >> TAIL_LOG2B, lo, m))
@@ -500,7 +570,11 @@ impl MersenneEngine {
                         storage,
                     ),
                 ],
-                carries: make("mersenne carries", 8 * chunks as u64, storage),
+                carries: make(
+                    "mersenne carries",
+                    8 * chunks as u64,
+                    storage | wgpu::BufferUsages::COPY_DST,
+                ),
                 flag: make(
                     "mersenne flag",
                     4,
@@ -537,7 +611,7 @@ impl MersenneEngine {
                 per_chunk: grid(chunks as u64),
             },
         };
-        let iteration = guarded(device, "mersenne engine bind groups", || {
+        let (iteration, settle) = guarded(device, "mersenne engine bind groups", || {
             plan.squaring(device, &b, &b.words)
         })
         .await?;
@@ -547,6 +621,7 @@ impl MersenneEngine {
             t,
             b,
             iteration,
+            settle,
             plan,
             check: None,
             mode,
@@ -606,7 +681,7 @@ impl MersenneEngine {
         })
         .await?;
         let (plan, b) = (&self.plan, &self.b);
-        let (square_aux, mul_check, mul_aux_three) =
+        let ((square_aux, settle_aux), mul_check, mul_aux_three) =
             guarded(device, "mersenne check bind groups", || {
                 (
                     plan.squaring(device, b, &aux),
@@ -622,6 +697,7 @@ impl MersenneEngine {
             _g31: g31,
             _g61: g61,
             square_aux,
+            settle_aux,
             mul_check,
             mul_aux_three,
         })
@@ -646,20 +722,40 @@ impl MersenneEngine {
     }
 
     /// Replaces the state with `words` (`n` balanced words, as [`Ibdwt::to_words`] makes them) and
-    /// clears the carry flag.
+    /// clears the carry flag (and the pending carries, which every finished run leaves zero anyway).
     pub fn set_words(&mut self, gpu: &Gpu, words: &[i64]) -> Result<(), String> {
         self.usable(gpu)?;
         self.balanced(words)?;
         gpu.queue
             .write_buffer(&self.b.words, 0, &self.encode(words));
+        let carries = vec![0u8; self.b.carries.size() as usize];
+        gpu.queue.write_buffer(&self.b.carries, 0, &carries);
         gpu.queue
             .write_buffer(&self.b.flag, 0, bytemuck::cast_slice(&[0u32]));
         Ok(())
     }
 
+    /// Test only: replaces the pending carries (one per chunk of [`CARRY_CHUNK`] words; zero after
+    /// every finished run) with `carries`, so the next squaring's first pass takes them in. A carry
+    /// of 1 into a chunk of words at the top of their range runs past the chunk and must set the
+    /// carry flag.
+    #[doc(hidden)]
+    #[cfg(feature = "fault-injection")]
+    pub fn inject_carries(&mut self, gpu: &Gpu, carries: &[i64]) -> Result<(), String> {
+        self.usable(gpu)?;
+        let chunks = self.t.n().div_ceil(CARRY_CHUNK);
+        if carries.len() != chunks {
+            return Err(format!("{} carries for {chunks} chunks", carries.len()));
+        }
+        // Both forms store a carry as eight little-endian bytes (`i64`, or `vec2<u32>` low first).
+        let bytes: Vec<u8> = carries.iter().flat_map(|c| c.to_le_bytes()).collect();
+        gpu.queue.write_buffer(&self.b.carries, 0, &bytes);
+        Ok(())
+    }
+
     /// Squares the state `iterations` times. Submits batches of at most 2^23 / n squarings and at
-    /// most 2^14 dispatches (4 to 8 a squaring, see the module docs), at least one squaring, and waits after each,
-    /// so no submission runs long and a failure surfaces promptly.
+    /// most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring, and
+    /// waits after each, so no submission runs long and a failure surfaces promptly.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         self.usable(gpu)?;
         let out = match gpu.check_health() {
@@ -673,15 +769,23 @@ impl MersenneEngine {
     }
 
     async fn run(&self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
-        self.run_steps(gpu, &self.iteration, iterations).await
+        self.run_steps(gpu, &self.iteration, &self.settle, iterations)
+            .await
     }
 
     /// Replays `steps` `times` times: batches of at most 2^23 / n repetitions and
-    /// [`DISPATCH_BUDGET`] dispatches (at least one repetition), waiting after each.
-    async fn run_steps(&self, gpu: &Gpu, steps: &[Recorded], times: u64) -> Result<(), String> {
+    /// [`DISPATCH_BUDGET`] dispatches (at least one repetition), each batch ending with `settle`,
+    /// waiting after each. So the words are settled and the carries zero after every batch.
+    async fn run_steps(
+        &self,
+        gpu: &Gpu,
+        steps: &[Recorded],
+        settle: &[Recorded],
+        times: u64,
+    ) -> Result<(), String> {
         let per = steps.len() as u64;
         let batch = ((1u64 << 23) >> self.t.log2n())
-            .min(DISPATCH_BUDGET / per)
+            .min(DISPATCH_BUDGET.saturating_sub(settle.len() as u64) / per)
             .max(1);
         let mut done = 0;
         while done < times {
@@ -689,12 +793,10 @@ impl MersenneEngine {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                for _ in 0..count {
-                    for step in steps {
-                        pass.set_pipeline(&step.pipeline);
-                        pass.set_bind_group(0, &step.group, &[]);
-                        pass.dispatch_workgroups(step.grid.0, step.grid.1, 1);
-                    }
+                for step in (0..count).flat_map(|_| steps).chain(settle) {
+                    pass.set_pipeline(&step.pipeline);
+                    pass.set_bind_group(0, &step.group, &[]);
+                    pass.dispatch_workgroups(step.grid.0, step.grid.1, 1);
                 }
             }
             gpu.queue.submit([enc.finish()]);
@@ -846,7 +948,7 @@ impl MersenneEngine {
     pub async fn mul_check_async(&mut self, gpu: &Gpu) -> Result<(), String> {
         self.check_state()?;
         self.guard(gpu, async |e| {
-            e.run_steps(gpu, &e.check_state()?.mul_check, 1).await
+            e.run_steps(gpu, &e.check_state()?.mul_check, &[], 1).await
         })
         .await
     }
@@ -866,9 +968,10 @@ impl MersenneEngine {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(&c.check, 0, &c.aux, 0, e.word_bytes());
             gpu.queue.submit([enc.finish()]);
-            e.run_steps(gpu, &c.square_aux, block).await?;
-            e.run_steps(gpu, &c.mul_aux_three, 1).await?;
-            e.run_steps(gpu, &c.mul_check, 1).await?;
+            e.run_steps(gpu, &c.square_aux, &c.settle_aux, block)
+                .await?;
+            e.run_steps(gpu, &c.mul_aux_three, &[], 1).await?;
+            e.run_steps(gpu, &c.mul_check, &[], 1).await?;
             let (aux, flag_a) = e.read(gpu, &c.aux).await?;
             let (check, flag_c) = e.read(gpu, &c.check).await?;
             Ok(!flag_a && !flag_c && e.t.value(&aux) == e.t.value(&check))
