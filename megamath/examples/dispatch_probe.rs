@@ -21,7 +21,7 @@ mod gpu_env;
 use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::MersenneEngine;
-use megamath::kernel::mersenne::{TAIL_LOG2B, WORKGROUP};
+use megamath::kernel::mersenne::{TAIL_LOG2B, WORKGROUP, head_passes};
 use num_bigint::BigUint;
 use std::time::Instant;
 
@@ -39,7 +39,7 @@ enum Mode {
 #[derive(Clone, Copy)]
 enum Kind {
     Load,
-    Butterfly,
+    Head,
     Tail,
     Carry1,
     Carry2,
@@ -49,15 +49,6 @@ fn grid(threads: u64) -> (u32, u32) {
     let groups = threads.div_ceil(u64::from(WORKGROUP)).max(1);
     let x = groups.min(65_535);
     (x as u32, groups.div_ceil(x) as u32)
-}
-
-/// Both fields in one dispatch, as `kernel::mersenne` splits it: invocation `i < count / 2` calls
-/// `{f}31(i)`, the rest `{f}61(i - count / 2)`.
-fn by_field(f: &str) -> String {
-    format!(
-        "    let half = prm.count / 2u;
-    if (i < half) {{ {f}31(i); }} else {{ {f}61(i - half); }}"
-    )
 }
 
 /// Stand-in WGSL for one stage: the same bindings (types, access) as the real stage.
@@ -75,38 +66,7 @@ fn source(kind: Kind, mode: Mode) -> String {
     f61[2u * i + 1u] = u64(prm.zero);"
                 .to_string(),
         ),
-        // Both fields in one dispatch, split by invocation as in the real stages.
-        Kind::Butterfly => {
-            let mut decls = "@group(0) @binding(1) var<storage, read_write> data31: array<u32>;
-@group(0) @binding(2) var<storage, read> tab31: array<u32>;
-@group(0) @binding(3) var<storage, read_write> data61: array<u64>;
-@group(0) @binding(4) var<storage, read> tab61: array<u64>;"
-                .to_string();
-            for (q, w) in [("31", "u32"), ("61", "u64")] {
-                decls.push_str(&format!(
-                    "
-fn butterfly{q}(i: u32) {{
-    let h = 1u << prm.log2h;
-    let j = i & (h - 1u);
-    let i0 = ((i >> prm.log2h) << (prm.log2h + 1u)) + j;
-    let i1 = i0 + h;
-    let t = j << (prm.log2n - 1u - prm.log2h);
-    let z = {w}(prm.zero);
-    let wre = tab{q}[2u * t] & z;
-    let wim = tab{q}[2u * t + 1u] & z;
-    let ure = data{q}[2u * i0];
-    let uim = data{q}[2u * i0 + 1u];
-    let vre = data{q}[2u * i1];
-    let vim = data{q}[2u * i1 + 1u];
-    data{q}[2u * i0] = ure ^ wre;
-    data{q}[2u * i0 + 1u] = uim ^ wim;
-    data{q}[2u * i1] = vre ^ wre;
-    data{q}[2u * i1 + 1u] = vim ^ wim;
-}}"
-                ));
-            }
-            (decls, by_field("butterfly"))
-        }
+        Kind::Head => return head_source(mode),
         Kind::Tail => return tail_source(mode),
         Kind::Carry1 => (
             "@group(0) @binding(1) var<storage, read> f31: array<u32>;
@@ -148,7 +108,7 @@ fn butterfly{q}(i: u32) {{
     };
     format!(
         "enable wgpu_int64;
-struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32 }}
+struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32, m: u32, pad3: u32, pad4: u32, pad5: u32 }}
 @group(0) @binding(0) var<uniform> prm: P;
 {decls}
 
@@ -224,6 +184,71 @@ fn tail{q}(block: u32, lid: u32) {{
             b2 = b0 + 2,
         ));
     }
+    workgroup_shader(&fields, "tail", mode)
+}
+
+/// Stand-in for `Stage::Dif` and `Stage::Dit`: the same strided tile loads and stores, per-stage
+/// twiddle reads, tile traffic and barriers as one head pass, the arithmetic replaced by XORs with
+/// zero (the forward and inverse passes differ only in their table and stage order, which costs
+/// the same).
+fn head_source(mode: Mode) -> String {
+    let mut fields = String::new();
+    for (q, w, b0) in [("31", "u32", 1), ("61", "u64", 3)] {
+        fields.push_str(&format!(
+            "
+@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{w}>;
+@group(0) @binding({b1}) var<storage, read> tab{q}: array<{w}>;
+fn head{q}(g: u32, lid: u32) {{
+    let z = {w}(prm.zero);
+    let m = prm.m;
+    let lo = prm.log2h;
+    let lw = {TAIL_LOG2B}u - m;
+    let cols = lo - lw;
+    let c0 = (g & ((1u << cols) - 1u)) << lw;
+    let hi = (g >> cols) << (lo + m);
+    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
+    }}
+    workgroupBarrier();
+    for (var s = m; s > 0u; s = s - 1u) {{
+        let hr = 1u << (s - 1u);
+        for (var k = lid; k < {half}u; k = k + {WORKGROUP}u) {{
+            let x = k & ((1u << lw) - 1u);
+            let rk = k >> lw;
+            let jr = rk & (hr - 1u);
+            let r0 = ((rk >> (s - 1u)) << s) + jr;
+            let e0 = (r0 << lw) + x;
+            let e1 = e0 + (hr << lw);
+            let t = ((jr << lo) + c0 + x) << (prm.log2n - lo - s);
+            let w = C{q}(tab{q}[2u * t] & z, tab{q}[2u * t + 1u] & z);
+            let u = get{q}(e0);
+            let v = get{q}(e1);
+            put{q}(e0, C{q}(u.re ^ w.re, u.im ^ w.im));
+            put{q}(e1, C{q}(v.re ^ w.re, v.im ^ w.im));
+        }}
+        workgroupBarrier();
+    }}
+    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        let c = get{q}(e);
+        data{q}[2u * i] = c.re;
+        data{q}[2u * i + 1u] = c.im;
+    }}
+}}
+",
+            b1 = b0 + 1,
+            points = 1u32 << TAIL_LOG2B,
+            half = 1u32 << (TAIL_LOG2B - 1),
+        ));
+    }
+    workgroup_shader(&fields, "head", mode)
+}
+
+/// A workgroup-memory stand-in: the parameters, the tile and an entry point that sends workgroup
+/// `g < count` to `{f}31`, the next `count` to `{f}61`, as the real stages do. `empty` and `tiny`
+/// return first (a uniform condition, so the barriers stay valid).
+fn workgroup_shader(fields: &str, f: &str, mode: Mode) -> String {
     let words = 4u32 << TAIL_LOG2B;
     let skip = match mode {
         Mode::Memory => "",
@@ -231,7 +256,7 @@ fn tail{q}(block: u32, lid: u32) {{
     };
     format!(
         "enable wgpu_int64;
-struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32 }}
+struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32, m: u32, pad3: u32, pad4: u32, pad5: u32 }}
 @group(0) @binding(0) var<uniform> prm: P;
 struct C31 {{ re: u32, im: u32 }}
 struct C61 {{ re: u64, im: u64 }}
@@ -254,9 +279,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         @builtin(local_invocation_index) lid: u32) {{
 {skip}    let g = wid.y * nwg.x + wid.x;
     if (g < prm.count) {{
-        tail31(g, lid);
+        {f}31(g, lid);
     }} else if (g < 2u * prm.count) {{
-        tail61(g - prm.count, lid);
+        {f}61(g - prm.count, lid);
     }}
 }}
 "
@@ -297,22 +322,25 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
     ];
     let carries = buf("carries", 8 * chunks);
     let flag = buf("flag", 4);
-    let params = |count: u64, log2h: u32| {
+    let params = |count: u64, log2h: u32, m: u32| {
         let b = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let words: [u32; 8] = [count as u32, n as u32, log2n, log2h, 0, 0, 0, 0];
+        let words: [u32; 12] = [count as u32, n as u32, log2n, log2h, 0, 0, 0, 0, m, 0, 0, 0];
         gpu.queue.write_buffer(&b, 0, bytemuck::cast_slice(&words));
         b
     };
-    let full = params(n, 0);
-    let stages: Vec<wgpu::Buffer> = (0..log2n).map(|h| params(n, h)).collect();
+    let full = params(n, 0, 0);
+    let passes: Vec<wgpu::Buffer> = head_passes(log2n)
+        .iter()
+        .map(|&(lo, m)| params(n >> TAIL_LOG2B, lo, m))
+        .collect();
     let log2b = TAIL_LOG2B.min(log2n);
-    let tail = params(n >> log2b, log2b);
-    let per_chunk = params(chunks, 0);
+    let tail = params(n >> log2b, log2b, 0);
+    let per_chunk = params(chunks, 0, 0);
 
     let mut cache: Vec<(String, wgpu::ComputePipeline)> = Vec::new();
     let mut pipeline = |kind: Kind| {
@@ -329,7 +357,11 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
             layout: None,
             module: &module,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            // Like the engine's tile stages, the tile stand-ins skip the workgroup-memory zero-fill.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: !matches!(kind, Kind::Head | Kind::Tail),
+                ..Default::default()
+            },
             cache: None,
         });
         cache.push((src, p.clone()));
@@ -364,14 +396,15 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
     let mut steps = vec![step(Kind::Load, &full, &[&words, &f31, &f61], n)];
     let fwd = [&f31, &tabs[0], &f61, &tabs[2]];
     let inv = [&f31, &tabs[1], &f61, &tabs[3]];
-    for h in (log2b..log2n).rev() {
-        steps.push(step(Kind::Butterfly, &stages[h as usize], &fwd, n));
+    let tile_threads = ((2 * n) >> TAIL_LOG2B) * u64::from(WORKGROUP);
+    for prm in &passes {
+        steps.push(step(Kind::Head, prm, &fwd, tile_threads));
     }
     let tail_bufs = [&f31, &tabs[0], &tabs[1], &f61, &tabs[2], &tabs[3]];
     let tail_threads = ((2 * n) >> log2b) * u64::from(WORKGROUP);
     steps.push(step(Kind::Tail, &tail, &tail_bufs, tail_threads));
-    for h in log2b..log2n {
-        steps.push(step(Kind::Butterfly, &stages[h as usize], &inv, n));
+    for prm in passes.iter().rev() {
+        steps.push(step(Kind::Head, prm, &inv, tile_threads));
     }
     steps.push(step(
         Kind::Carry1,

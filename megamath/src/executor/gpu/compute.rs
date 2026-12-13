@@ -18,6 +18,18 @@ pub struct Program {
 impl Program {
     /// Compiles `source`, whose compute entry point must be called `main`.
     pub async fn compile_async(gpu: &Gpu, label: &str, source: String) -> Result<Program, String> {
+        Self::compile_with_async(gpu, label, source, true).await
+    }
+
+    /// [`Program::compile_async`], choosing whether the pipeline zero-fills its workgroup memory
+    /// before the entry point runs. WGSL requires that fill, so `false` is only for a shader that
+    /// writes every workgroup word before reading it.
+    pub async fn compile_with_async(
+        gpu: &Gpu,
+        label: &str,
+        source: String,
+        zero_workgroup_memory: bool,
+    ) -> Result<Program, String> {
         gpu.check_health()?;
         let device = &gpu.device;
         let compiled = async {
@@ -34,7 +46,10 @@ impl Program {
                     layout: None,
                     module: &module,
                     entry_point: Some("main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: zero_workgroup_memory,
+                        ..Default::default()
+                    },
                     cache: None,
                 })
             })

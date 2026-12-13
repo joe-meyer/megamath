@@ -1,12 +1,13 @@
 //! The Mersenne squaring engine: `x <- x^2 mod 2^p - 1`, repeated, with `x` resident on the GPU, by an
 //! irrational-base discrete weighted transform over GF(M31^2) and GF(M61^2) ([`crate::kernel::mersenne`];
 //! CPU twin [`crate::arith::mersenne`]). One squaring is a load with weights; the forward
-//! transform's first `log2 n - b` radix-2 stages, one dispatch each; one dispatch that runs the
-//! remaining `b` forward stages, the pointwise square and the first `b` inverse stages in workgroup
-//! memory, on blocks of `2^b` points (`b = min(TAIL_LOG2B, log2 n) = min(10, log2 n)`); the inverse
-//! transform's last `log2 n - b` stages; then the unweighting, the reconstruction and two carry
-//! passes. Every dispatch works in both fields at once: `2 (log2 n - b) + 4` dispatches, all recorded
-//! once.
+//! transform's first `log2 n - b` radix-2 stages in passes of at most 7 stages, each pass one
+//! dispatch in workgroup memory ([`head_passes`]); one dispatch that runs the remaining `b` forward
+//! stages, the pointwise square and the first `b` inverse stages in workgroup memory, on blocks of
+//! `2^b` points (`b = min(TAIL_LOG2B, log2 n) = min(10, log2 n)`); the inverse transform's last
+//! `log2 n - b` stages in the same passes; then the unweighting, the reconstruction and two carry
+//! passes. Every dispatch works in both fields at once: `2 ceil((log2 n - b) / 7) + 4` dispatches
+//! (6 up to n = 2^17, 8 up to 2^23), all recorded once.
 //! Many squarings go into one submission; the host reads the words back only when asked.
 //!
 //! Limits: `p` from 64 to about 2.6e8 (a transform of at most 2^23 points, so one GF(M61^2) vector fits
@@ -19,7 +20,7 @@ use super::compute::Program;
 use super::{Gpu, guarded};
 use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, crt_inverse};
-use crate::kernel::mersenne::{Stage, TAIL_LOG2B, WORKGROUP, requires};
+use crate::kernel::mersenne::{PARAM_BYTES, Stage, TAIL_LOG2B, WORKGROUP, head_passes, requires};
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
 
@@ -129,19 +130,26 @@ impl MersenneEngine {
         for stage in Stage::ALL {
             programs.push((
                 stage,
-                Program::compile_async(gpu, stage.name(), stage.source()).await?,
+                Program::compile_with_async(
+                    gpu,
+                    stage.name(),
+                    stage.source(),
+                    !stage.writes_workgroup_memory_first(),
+                )
+                .await?,
             ));
         }
         let program = |s: Stage| &programs.iter().find(|(x, _)| *x == s).expect("compiled").1;
 
         // Parameter blocks, packed at the device's uniform alignment: one for `count = n` (the load),
-        // one per `log2h` for the butterflies (`n / 2` per field, so `count = n`), one for the tail
-        // (`count` = blocks per field, `log2h` = the block's `log2b`), one for the chunks.
+        // one per head pass (`count` = tiles per field, `log2h` = the pass's lowest stage `lo`, `m` its
+        // stages), one for the tail (`count` = blocks per field, `log2h` = the block's `log2b`), one
+        // for the chunks.
         let stride = (u64::from(device.limits().min_uniform_buffer_offset_alignment)
             .max(SLOT_BYTES)
             / 4) as usize;
         let mut param_words: Vec<u32> = Vec::new();
-        let mut slot = |count: usize, log2h: u32| -> (u64, u64) {
+        let mut slot = |count: usize, log2h: u32, m: u32| -> (u64, u64) {
             let offset = (param_words.len() * 4) as u64;
             param_words.extend_from_slice(&[
                 count as u32,
@@ -152,15 +160,23 @@ impl MersenneEngine {
                 t.e(M31),
                 t.e(M61),
                 crt_inverse() as u32,
+                m,
+                0,
+                0,
+                0,
             ]);
             param_words.resize(param_words.len().div_ceil(stride) * stride, 0);
-            (offset, 32)
+            (offset, PARAM_BYTES)
         };
-        let full_slot = slot(n, 0);
-        let stage_slots: Vec<(u64, u64)> = (0..log2n).map(|h| slot(n, h)).collect();
+        let full_slot = slot(n, 0, 0);
+        let passes = head_passes(log2n);
+        let pass_slots: Vec<(u64, u64)> = passes
+            .iter()
+            .map(|&(lo, m)| slot(n >> TAIL_LOG2B, lo, m))
+            .collect();
         let log2b = TAIL_LOG2B.min(log2n);
-        let tail_slot = slot(n >> log2b, log2b);
-        let chunk_slot = slot(chunks, 0);
+        let tail_slot = slot(n >> log2b, log2b, 0);
+        let chunk_slot = slot(chunks, 0, 0);
 
         // Millions of sequential multiplies on this thread at the largest lengths: fine natively, the
         // only target (the engine needs `SHADER_INT64`), but not a pattern for wasm-reachable code.
@@ -241,8 +257,10 @@ impl MersenneEngine {
         .await?;
 
         // Every dispatch binds its buffers in exactly `Stage::bindings()` order.
-        let (full, blocks, per_chunk) = (
+        // The workgroup-memory stages: one workgroup per tile or block and field.
+        let (full, tiles, blocks, per_chunk) = (
             grid(n64),
+            grid(((2 * n64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
             grid(((2 * n64) >> log2b) * u64::from(WORKGROUP)),
             grid(chunks as u64),
         );
@@ -285,13 +303,14 @@ impl MersenneEngine {
                 full,
             )];
             // Dif/Dit: data31, tab31, data61, tab61. Tail: data31, fwd31, inv31, data61, fwd61,
-            // inv61. The stages of half-size below 2^log2b run inside the tail.
+            // inv61. The forward passes run top stages first, the inverse passes in reverse; the
+            // stages of half-size below 2^log2b run inside the tail.
             let (fwd, inv) = (
                 [&b.f31, &b.tables[0], &b.f61, &b.tables[2]],
                 [&b.f31, &b.tables[1], &b.f61, &b.tables[3]],
             );
-            for h in (log2b..log2n).rev() {
-                steps.push(rec(Stage::Dif, &fwd, stage_slots[h as usize], full));
+            for &slot in &pass_slots {
+                steps.push(rec(Stage::Dif, &fwd, slot, tiles));
             }
             let tail = [
                 &b.f31,
@@ -302,8 +321,8 @@ impl MersenneEngine {
                 &b.tables[3],
             ];
             steps.push(rec(Stage::Tail, &tail, tail_slot, blocks));
-            for h in log2b..log2n {
-                steps.push(rec(Stage::Dit, &inv, stage_slots[h as usize], full));
+            for &slot in pass_slots.iter().rev() {
+                steps.push(rec(Stage::Dit, &inv, slot, tiles));
             }
             // Carry1: f31, f61, words, carries. Carry2: words, carries, flag.
             steps.push(rec(
@@ -378,7 +397,7 @@ impl MersenneEngine {
     }
 
     /// Squares the state `iterations` times. Submits batches of at most 2^23 / n squarings and at
-    /// most 2^14 dispatches (`2 (log2 n - min(10, log2 n)) + 4` a squaring), at least one squaring, and waits after each,
+    /// most 2^14 dispatches (6 to 8 a squaring, see the module docs), at least one squaring, and waits after each,
     /// so no submission runs long and a failure surfaces promptly.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         self.usable(gpu)?;
