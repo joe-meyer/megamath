@@ -30,14 +30,39 @@ pub const MAX_LOG2N: u32 = 24;
 /// carry pass (at 1 and 2 bits it does not; at 8 it settles in about 4 words).
 pub const MIN_BITS: u32 = 8;
 
-/// The most bits a word may have at length `2^log2n`. The weights add up to a factor of 2, so a
-/// convolution coefficient is at most about `n 2^(2 bits - 1)`; the first term of the formula keeps that
-/// below 2^89, under `M31 M61 / 4` (about 2^90), the range the CRT resolves. The second term, 31 bits,
-/// keeps words `i32`s so that [`split`] is exact, and is the binding limit for every `log2n <= 24`:
-/// there the bound is at most `2^24 2^61 = 2^85`, far under 2^90. Packing two words a point changes
-/// none of this: the coefficients are those of the same length-`n` convolution.
+/// The most bits a word may have at length `2^log2n`: `(90 - log2n) / 2`, from 44 at 4 words down to
+/// 33 at 2^24.
+///
+/// The bound is proven, not measured. A word of `b <= B` bits is balanced, `|x_j| <= 2^(B - 1)`. After
+/// unweighting, coefficient `k` of the weighted cyclic convolution is `sum x_i x_l 2^(e_il)` over `i + l
+/// = k (mod n)`, with `e_il` 0 or 1 (the weights' product over the weight of `k` is a whole power of
+/// two, and below 4). So `|c_k| <= n 2^(2B - 2) 2 = 2^(log2n + 2B - 1) <= 2^89`. The CRT ([`crt`])
+/// resolves every `|c| < M31 M61 / 4`, about 2^90. Packing two words a point changes none of this: the
+/// coefficients are those of the same length-`n` convolution.
+///
+/// Words of more than 31 bits are stored as 64-bit integers on the GPU ([`WordWidth::Wide`]); the CPU
+/// twin always uses `i64`.
 pub fn max_bits(log2n: u32) -> u32 {
-    ((90 - log2n) / 2).min(31)
+    (90 - log2n) / 2
+}
+
+/// How the GPU stores the words of a transform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WordWidth {
+    /// `i32` words: every word has at most 31 bits.
+    Narrow,
+    /// 64-bit words (`i64`, or a pair of `u32` in the emulated form): some word has 32 bits or more.
+    Wide,
+}
+
+impl WordWidth {
+    /// Bytes a word.
+    pub fn bytes(self) -> u64 {
+        match self {
+            WordWidth::Narrow => 4,
+            WordWidth::Wide => 8,
+        }
+    }
 }
 
 /// A transform for one exponent: its length and the layout and weights of the words.
@@ -125,6 +150,16 @@ impl Ibdwt {
         1 << self.log2n
     }
 
+    /// How the GPU stores this transform's words: [`WordWidth::Wide`] when some word has more than 31
+    /// bits.
+    pub fn word_width(&self) -> WordWidth {
+        if u64::from(self.p).div_ceil(self.n() as u64) > 31 {
+            WordWidth::Wide
+        } else {
+            WordWidth::Narrow
+        }
+    }
+
     /// `log2` of the number of transform points: two words a point.
     pub fn log2_points(&self) -> u32 {
         self.log2n - 1
@@ -185,16 +220,16 @@ impl Ibdwt {
     /// One squaring through the full-length transform of `n` points, one word each with a zero
     /// imaginary part, as the engine ran before packing: the reference [`Ibdwt::square`] must match
     /// word for word. Builds its own twiddle tables, so it is slow; for tests.
-    pub fn square_unpacked(&self, words: &mut [i32]) -> Result<(), String> {
+    pub fn square_unpacked(&self, words: &mut [i64]) -> Result<(), String> {
         self.product_unpacked(words, None)
     }
 
     /// [`Ibdwt::mul`] through the full-length transform, as [`Ibdwt::square_unpacked`].
-    pub fn mul_unpacked(&self, a: &mut [i32], b: &[i32]) -> Result<(), String> {
+    pub fn mul_unpacked(&self, a: &mut [i64], b: &[i64]) -> Result<(), String> {
         self.product_unpacked(a, Some(b))
     }
 
-    fn product_unpacked(&self, words: &mut [i32], other: Option<&[i32]>) -> Result<(), String> {
+    fn product_unpacked(&self, words: &mut [i64], other: Option<&[i64]>) -> Result<(), String> {
         let n = self.n();
         if words.len() != n || other.is_some_and(|b| b.len() != n) {
             return Err(format!("the transform has {n} words"));
@@ -202,7 +237,7 @@ impl Ibdwt {
         let mut residues = [Vec::new(), Vec::new()];
         for (slot, f) in residues.iter_mut().zip([M31, M61]) {
             let t = twiddles_of(f, self.log2n);
-            let load = |w: &[i32]| -> Vec<Complex> {
+            let load = |w: &[i64]| -> Vec<Complex> {
                 let mut a: Vec<Complex> = w
                     .iter()
                     .enumerate()
@@ -236,7 +271,7 @@ impl Ibdwt {
     }
 
     /// The balanced words of `x mod 2^p - 1`.
-    pub fn to_words(&self, x: &BigUint) -> Vec<i32> {
+    pub fn to_words(&self, x: &BigUint) -> Vec<i64> {
         let x = x % self.modulus();
         let limbs = x.to_u32_digits();
         let bit = |k: u64| -> i64 {
@@ -267,7 +302,7 @@ impl Ibdwt {
                 break;
             }
             let j = k % n;
-            let (d, c) = split(0, i64::from(words[j]) + carry, self.bits(j));
+            let (d, c) = split(0, words[j] + carry, self.bits(j));
             words[j] = d;
             carry = c;
         }
@@ -276,16 +311,20 @@ impl Ibdwt {
     }
 
     /// The value of balanced words, modulo `2^p - 1`.
-    pub fn value(&self, words: &[i32]) -> BigUint {
+    pub fn value(&self, words: &[i64]) -> BigUint {
         let len = (self.p as usize).div_ceil(32) + 2;
-        let mut acc = vec![0i64; len + 1];
+        // Any i64 word: `w << 31` has |v| < 2^94, inside an i128, and `v` spreads over the three
+        // digits at `at`, `at + 1` and `at + 2` (bits 0..32, 32..64 and 64..), all inside `acc`.
+        let mut acc = vec![0i128; len + 2];
         for (j, &w) in words.iter().enumerate() {
             let s = self.start(j);
-            let v = i64::from(w) << (s % 32);
-            acc[(s / 32) as usize] += v.rem_euclid(1 << 32);
-            acc[(s / 32) as usize + 1] += v.div_euclid(1 << 32);
+            let v = i128::from(w) << (s % 32);
+            let at = (s / 32) as usize;
+            acc[at] += v.rem_euclid(1 << 32);
+            acc[at + 1] += v.div_euclid(1 << 32).rem_euclid(1 << 32);
+            acc[at + 2] += v.div_euclid(1 << 64);
         }
-        let mut carry = 0i64;
+        let mut carry = 0i128;
         let mut digits = Vec::with_capacity(acc.len());
         for a in &acc {
             let t = a + carry;
@@ -300,7 +339,7 @@ impl Ibdwt {
     /// The two carry passes, exactly as the GPU runs them: pass 1 per chunk of [`CARRY_CHUNK`] words from
     /// carry 0, then pass 2 adds the carry out of the previous chunk (the last chunk's goes to chunk 0,
     /// as `2^p = 1`). `Err` if a carry is still nonzero at the end of a chunk in pass 2.
-    pub fn carry(&self, values: &[(i64, i64)], words: &mut [i32]) -> Result<(), String> {
+    pub fn carry(&self, values: &[(i64, i64)], words: &mut [i64]) -> Result<(), String> {
         let n = self.n();
         if values.len() != n || words.len() != n {
             return Err(format!(
@@ -328,7 +367,7 @@ impl Ibdwt {
                 if carry == 0 {
                     break;
                 }
-                let (d, k) = split(0, i64::from(*word) + carry, self.bits(j));
+                let (d, k) = split(0, *word + carry, self.bits(j));
                 *word = d;
                 carry = k;
             }
@@ -344,7 +383,7 @@ impl Ibdwt {
 
     /// One squaring modulo `2^p - 1`, in place, through the same stages as the GPU: weight and load,
     /// forward transform, square, inverse transform, unweight, CRT, the two carry passes.
-    pub fn square(&self, words: &mut [i32], t31: &Twiddles, t61: &Twiddles) -> Result<(), String> {
+    pub fn square(&self, words: &mut [i64], t31: &Twiddles, t61: &Twiddles) -> Result<(), String> {
         self.product(words, None, t31, t61)
     }
 
@@ -354,8 +393,8 @@ impl Ibdwt {
     /// [`Ibdwt::square`]. `b` must be balanced words of this transform.
     pub fn mul(
         &self,
-        a: &mut [i32],
-        b: &[i32],
+        a: &mut [i64],
+        b: &[i64],
         t31: &Twiddles,
         t61: &Twiddles,
     ) -> Result<(), String> {
@@ -364,7 +403,7 @@ impl Ibdwt {
 
     /// The weighted words of `words` in `f`, two to a point (word `2k` the real part of point `k`,
     /// `2k + 1` its imaginary part), forward-transformed (bit-reversed order).
-    fn transformed(&self, f: Mersenne, words: &[i32], t: &Twiddles) -> Vec<Complex> {
+    fn transformed(&self, f: Mersenne, words: &[i64], t: &Twiddles) -> Vec<Complex> {
         let weighted = |j: usize| f.shl(to_field(f, words[j]), self.weight_shift(f, j));
         let mut a: Vec<Complex> = (0..self.points())
             .map(|k| (weighted(2 * k), weighted(2 * k + 1)))
@@ -376,8 +415,8 @@ impl Ibdwt {
     /// `words <- words * other` (`other = None`: the square), through the packed transform.
     fn product(
         &self,
-        words: &mut [i32],
-        other: Option<&[i32]>,
+        words: &mut [i64],
+        other: Option<&[i64]>,
         t31: &Twiddles,
         t61: &Twiddles,
     ) -> Result<(), String> {
@@ -387,7 +426,7 @@ impl Ibdwt {
             return Err(format!(
                 "{what}: {} and {} words, but the transform has {n} words",
                 words.len(),
-                other.map_or(words.len(), <[i32]>::len)
+                other.map_or(words.len(), <[i64]>::len)
             ));
         }
         if [t31, t61]
@@ -526,13 +565,11 @@ pub fn pointwise(
     }
 }
 
-/// A balanced word as an element of `f`.
-pub fn to_field(f: Mersenne, d: i32) -> u64 {
-    if d >= 0 {
-        d as u64
-    } else {
-        f.m() - u64::from(d.unsigned_abs())
-    }
+/// A signed word as an element of `f`, for any `i64` (balanced words are far smaller: at most
+/// [`max_bits`] bits).
+pub fn to_field(f: Mersenne, d: i64) -> u64 {
+    let r = f.reduce(d.unsigned_abs());
+    if d >= 0 { r } else { f.neg(r) }
 }
 
 /// Decimation in frequency, natural order in, bit-reversed out (the GPU's `Dif` stages, one per
@@ -589,9 +626,9 @@ pub fn crt(r31: u64, r61: u64) -> (i64, i64) {
 }
 
 /// The balanced low `bits` bits of `hi 2^61 + lo` and the carry: `(digit, carry)` with
-/// `hi 2^61 + lo = digit + carry 2^bits`, `-2^(bits-1) <= digit < 2^(bits-1)`, `1 <= bits <= 31`. The
+/// `hi 2^61 + lo = digit + carry 2^bits`, `-2^(bits-1) <= digit < 2^(bits-1)`, `1 <= bits <= 60`. The
 /// arithmetic wraps; the result is exact whenever the true carry fits an `i64`.
-pub fn split(hi: i64, lo: i64, bits: u32) -> (i32, i64) {
+pub fn split(hi: i64, lo: i64, bits: u32) -> (i64, i64) {
     let low = lo & ((1i64 << bits) - 1);
     let digit = if low >= 1i64 << (bits - 1) {
         low - (1i64 << bits)
@@ -601,7 +638,7 @@ pub fn split(hi: i64, lo: i64, bits: u32) -> (i32, i64) {
     let carry = hi
         .wrapping_shl(61 - bits)
         .wrapping_add(lo.wrapping_sub(digit) >> bits);
-    (digit as i32, carry)
+    (digit, carry)
 }
 
 /// `3^(2^p) mod 2^p - 1` on the CPU: `p` squarings of 3. 9 when `2^p - 1` is a probable prime.
