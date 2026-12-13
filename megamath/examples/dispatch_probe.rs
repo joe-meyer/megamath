@@ -50,6 +50,7 @@ enum Mode {
 enum Kind {
     Load,
     Head,
+    HeadLoad,
     Tail,
     Carry1,
     Carry2,
@@ -81,7 +82,8 @@ fn source(kind: Kind, mode: Mode, width: WordWidth) -> String {
     f61[i] = {to61};"
             ),
         ),
-        Kind::Head => return head_source(mode),
+        Kind::Head => return head_source(mode, None),
+        Kind::HeadLoad => return head_source(mode, Some(width)),
         Kind::Tail => return tail_source(mode),
         Kind::Carry1 => (
             format!(
@@ -227,10 +229,79 @@ fn tail{q}(g: u32, lid: u32) {{
 /// Stand-in for `Stage::Dif` and `Stage::Dit`: the same strided tile loads and stores, per-stage
 /// twiddle reads, tile traffic and barriers as one head pass, the arithmetic replaced by XORs with
 /// zero (the forward and inverse passes differ only in their table and stage order, which costs
-/// the same).
-fn head_source(mode: Mode) -> String {
+/// the same). With `words`, for `Stage::DifLoad`: the tile comes from words of that width in the
+/// real stage's two steps, every point in parallel, then one invocation per chunk reading the
+/// carry before it and settling one word (the real carry usually stops within a word or two).
+fn head_source(mode: Mode, words: Option<WordWidth>) -> String {
     let mut fields = String::new();
+    if let Some(width) = words {
+        let wt = match width {
+            WordWidth::Narrow => "i32",
+            WordWidth::Wide => "i64",
+        };
+        fields.push_str(&format!(
+            "
+@group(0) @binding(1) var<storage, read> words: array<{wt}>;
+@group(0) @binding(2) var<storage, read> carries: array<i64>;
+@group(0) @binding(3) var<storage, read_write> flag: array<u32>;"
+        ));
+    }
     for (q, w, b0) in [("31", "u32", 1), ("61", "u64", 3)] {
+        let (b0, fill) = match words {
+            None => (
+                b0,
+                format!(
+                    "
+    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
+    }}",
+                    points = 1u32 << TAIL_LOG2B,
+                ),
+            ),
+            Some(width) => {
+                let cast = match (q, width) {
+                    ("31", _) => "u32(V)",
+                    (_, WordWidth::Narrow) => "u64(u32(V))",
+                    (_, WordWidth::Wide) => "u64(V)",
+                };
+                let (pts, lp) = (
+                    CARRY_CHUNK as u32 / 2,
+                    (CARRY_CHUNK as u32 / 2).trailing_zeros(),
+                );
+                (
+                    b0 + 3,
+                    format!(
+                        "
+    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        let re = words[2u * i];
+        let im = words[2u * i + 1u];
+        put{q}(e, C{q}({re} ^ z, {im} ^ z));
+    }}
+    workgroupBarrier();
+    let lc = lw - {lp}u;
+    let chunks = (prm.n + {CARRY_CHUNK}u - 1u) / {CARRY_CHUNK}u;
+    for (var c = lid; c < {tile_chunks}u; c = c + {WORKGROUP}u) {{
+        let x0 = (c & ((1u << lc) - 1u)) << {lp}u;
+        let e0 = ((c >> lc) << lw) + x0;
+        let p0 = hi + ((c >> lc) << lo) + c0 + x0;
+        let carry = carries[(p0 / {pts}u + chunks - 1u) % chunks];
+        // The real stage settles words while the carry is nonzero, usually one or two: one here.
+        let re = words[2u * p0];
+        var v = get{q}(e0);
+        v.re = {re} ^ z;
+        put{q}(e0, v);
+        if (carry != i64(0)) {{ flag[0] = 1u; }}
+    }}",
+                        points = 1u32 << TAIL_LOG2B,
+                        tile_chunks = (1u32 << TAIL_LOG2B) / pts,
+                        re = cast.replace('V', "re"),
+                        im = cast.replace('V', "im"),
+                    ),
+                )
+            }
+        };
         fields.push_str(&format!(
             "
 @group(0) @binding({b0}) var<storage, read_write> data{q}: array<{w}>;
@@ -242,11 +313,7 @@ fn head{q}(g: u32, lid: u32) {{
     let lw = {TAIL_LOG2B}u - m;
     let cols = lo - lw;
     let c0 = (g & ((1u << cols) - 1u)) << lw;
-    let hi = (g >> cols) << (lo + m);
-    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
-        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
-        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
-    }}
+    let hi = (g >> cols) << (lo + m);{fill}
     workgroupBarrier();
     for (var s = m; s > 0u; s = s - 1u) {{
         let hr = 1u << (s - 1u);
@@ -331,8 +398,9 @@ struct Step {
     grid: (u32, u32),
 }
 
-/// The engine's schedule for `2^p - 1`, with stand-in kernels.
-fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
+/// The engine's schedule for `2^p - 1`, with stand-in kernels: the dispatches of one squaring and
+/// the `settle` that ends each batch (as `MersenneEngine`'s `Plan::squaring`).
+fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
     let device = &gpu.device;
     let (n, log2m) = (t.n() as u64, t.log2_points());
     let points = t.points() as u64;
@@ -398,7 +466,10 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
             entry_point: Some("main"),
             // Like the engine's tile stages, the tile stand-ins skip the workgroup-memory zero-fill.
             compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: !matches!(kind, Kind::Head | Kind::Tail),
+                zero_initialize_workgroup_memory: !matches!(
+                    kind,
+                    Kind::Head | Kind::HeadLoad | Kind::Tail
+                ),
                 ..Default::default()
             },
             cache: None,
@@ -432,12 +503,19 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
         }
     };
 
-    let mut steps = vec![step(Kind::Load, &full, &[&words, &f31, &f61], n)];
     let fwd = [&f31, &tabs[0], &f61, &tabs[2]];
     let inv = [&f31, &tabs[1], &f61, &tabs[3]];
     let tile_threads = ((2 * points) >> TAIL_LOG2B) * u64::from(WORKGROUP);
-    for prm in &passes {
-        steps.push(step(Kind::Head, prm, &fwd, tile_threads));
+    let mut steps = Vec::new();
+    match passes.split_first() {
+        Some((first, rest)) => {
+            let bufs = [&words, &carries, &flag, &f31, &tabs[0], &f61, &tabs[2]];
+            steps.push(step(Kind::HeadLoad, first, &bufs, tile_threads));
+            for prm in rest {
+                steps.push(step(Kind::Head, prm, &fwd, tile_threads));
+            }
+        }
+        None => steps.push(step(Kind::Load, &full, &[&words, &f31, &f61], n)),
     }
     let tail_bufs = [&f31, &tabs[0], &tabs[1], &f61, &tabs[2], &tabs[3]];
     let tail_threads = 2 * tail_groups * u64::from(WORKGROUP);
@@ -451,23 +529,27 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
         &[&f31, &f61, &words, &carries],
         chunks,
     ));
-    steps.push(step(
-        Kind::Carry2,
-        &per_chunk,
-        &[&words, &carries, &flag],
-        chunks,
-    ));
-    steps
+    let carry2 = step(Kind::Carry2, &per_chunk, &[&words, &carries, &flag], chunks);
+    if passes.is_empty() {
+        steps.push(carry2);
+        (steps, Vec::new())
+    } else {
+        (steps, vec![carry2])
+    }
 }
 
-/// Replays `steps` `iterations` times, batched and waited on as `square_async` does (keep the batch
-/// rule in step with `MersenneEngine::run`).
-fn replay(gpu: &Gpu, steps: &[Step], log2n: u32, iterations: u64) -> f64 {
+/// Replays `steps` `iterations` times, each batch ending with `settle`, batched and waited on as
+/// `square_async` does (keep the batch rule in step with `MersenneEngine::run_steps`).
+fn replay(gpu: &Gpu, (steps, settle): &(Vec<Step>, Vec<Step>), log2n: u32, iterations: u64) -> f64 {
     let per = steps.len() as u64;
     let batch = std::env::var("PROBE_BATCH")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(((1u64 << 23) >> log2n).min(DISPATCH_BUDGET / per).max(1));
+        .unwrap_or(
+            ((1u64 << 23) >> log2n)
+                .min((DISPATCH_BUDGET - settle.len() as u64) / per)
+                .max(1),
+        );
     let start = Instant::now();
     let mut done = 0;
     while done < iterations {
@@ -475,12 +557,10 @@ fn replay(gpu: &Gpu, steps: &[Step], log2n: u32, iterations: u64) -> f64 {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            for _ in 0..count {
-                for s in steps {
-                    pass.set_pipeline(&s.pipeline);
-                    pass.set_bind_group(0, &s.group, &[]);
-                    pass.dispatch_workgroups(s.grid.0, s.grid.1, 1);
-                }
+            for s in (0..count).flat_map(|_| steps).chain(settle) {
+                pass.set_pipeline(&s.pipeline);
+                pass.set_bind_group(0, &s.group, &[]);
+                pass.dispatch_workgroups(s.grid.0, s.grid.1, 1);
             }
         }
         gpu.queue.submit([enc.finish()]);
@@ -517,8 +597,9 @@ fn main() {
         let w = engine.ibdwt().to_words(&BigUint::from(3u32));
         engine.set_words(&gpu, &w).expect("words");
         let variants = [Mode::Memory, Mode::Empty, Mode::Tiny];
-        let schedules: Vec<Vec<Step>> = variants.iter().map(|&m| build(&gpu, &t, m)).collect();
-        let dispatches = schedules[0].len();
+        let schedules: Vec<(Vec<Step>, Vec<Step>)> =
+            variants.iter().map(|&m| build(&gpu, &t, m)).collect();
+        let dispatches = schedules[0].0.len();
 
         // Warm up every variant (pipeline creation, clocks).
         pollster::block_on(engine.square_async(&gpu, 500)).expect("square");

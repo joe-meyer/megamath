@@ -15,8 +15,10 @@
 <code>megamath-wasm</code>) on this browser's WebGPU, where they use their emulated 64-bit form, and checks every
 result against BigInt: products of random and all-ones operands, squarings and products modulo <code>2^p - 1</code>, and
 the Gerbicz-Li checked probable-prime test on known Mersenne primes and composites. Needs <code>pkg/</code>, built as
-described in tests/browser/README.md. Query: <code>?big=1</code> adds a larger product (a million limbs each) and
-<code>M44497</code>. Results are also in <code>window.__engines</code>.</p>
+described in tests/browser/README.md. Query: <code>?big=1</code> adds a larger product (a million limbs each),
+squarings modulo <code>M216091</code> and checked tests of <code>M44497</code> and <code>M86243</code> (from 2^12 words the
+engine folds its load and second carry pass into the first transform pass). Results are also in
+<code>window.__engines</code>.</p>
 <pre id="out">starting...</pre>
 <script type="module">
 import init, { Engine } from "./pkg/megamath_wasm.js";
@@ -81,7 +83,9 @@ try {
 
   // ---- Mersenne engine: squarings and products against BigInt ----
   const K = 5;
-  for (const p of [89, 521, 4423, 86243]) {
+  const squares = [89, 521, 4423, 86243];
+  if (big) squares.push(216091);
+  for (const p of squares) {
     const x = modM(rnd(p), p), d = modM(rnd(p), p);
     const t0 = performance.now();
     const [sq, prod] = (await engine.mersenne_square_mul_hex(p, hex(x), hex(d), K)).map(big_);
@@ -95,7 +99,7 @@ try {
 
   // ---- Mersenne engine: the checked probable-prime test ----
   const prps = [[521, true], [523, false], [1279, true], [2203, true], [4423, true], [9689, true], [9691, false]];
-  if (big) prps.push([44497, true]);
+  if (big) prps.push([44497, true], [86243, true]);
   for (const [p, prime] of prps) {
     const t0 = performance.now();
     const [res, ver, err] = await engine.mersenne_prp3(p, 100, 4);

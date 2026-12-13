@@ -2,7 +2,7 @@
 
 mod common;
 use megamath::arith::gfq::{M31, M61};
-use megamath::arith::mersenne::{Ibdwt, WordWidth};
+use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::{
     CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
@@ -70,6 +70,88 @@ fn many_squarings_at_small_lengths_match_num_bigint() {
             want = &want * &want % &n;
         }
         assert_eq!(t.value(&got), want, "M{p}: 100,000 squarings");
+    }
+}
+
+/// A carry that runs past its chunk in the first pass of a squaring (`DifLoad`, which runs carry
+/// pass 2 of the squaring before) sets the carry flag, and reading the words is then an error. Words
+/// at the top of their range plus a carry of 1 into every chunk: each word wraps to the bottom and
+/// carries 1 on, through the whole chunk.
+#[test]
+fn a_carry_past_its_chunk_in_the_first_pass_sets_the_flag() {
+    let Some(gpu) = open("carry flag") else {
+        return;
+    };
+    for (p, mode) in [216_091u32, 159_743]
+        .into_iter()
+        .flat_map(|p| Int64Mode::ALL.map(|m| (p, m)))
+    {
+        let t = Ibdwt::new(p).unwrap();
+        let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
+        let engine = || {
+            pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()))
+        };
+        // Without the planted carries, the same words square without a flag.
+        let mut e = engine();
+        e.set_words(&gpu, &high).unwrap();
+        pollster::block_on(e.square_async(&gpu, 1)).unwrap();
+        pollster::block_on(e.words_async(&gpu))
+            .unwrap_or_else(|err| panic!("M{p} {}: {err}", mode.name()));
+        let mut e = engine();
+        e.set_words(&gpu, &high).unwrap();
+        e.inject_carries(&gpu, &vec![1; t.n().div_ceil(CARRY_CHUNK)])
+            .unwrap();
+        pollster::block_on(e.square_async(&gpu, 1)).unwrap();
+        let err = pollster::block_on(e.words_async(&gpu)).unwrap_err();
+        assert!(err.contains("ran past"), "M{p} {}: {err}", mode.name());
+    }
+}
+
+/// From 2^12 words on, a squaring leaves carry pass 2 for the next one's first pass (`DifLoad`),
+/// and each batch ends with a separate pass 2. One run of several batches, many short runs, and
+/// the CPU twin must agree word for word, in both forms, with narrow and wide words.
+#[test]
+fn deferred_carries_match_across_runs_and_batches() {
+    let Some(gpu) = open("deferred carries") else {
+        return;
+    };
+    let mut rng = XorShift64::new(97);
+    // 2^13 words (batches of 1,024 squarings) narrow; 2^12 words of 39 bits (2,048) wide.
+    for (p, times) in [(216_091u32, 2_500u64), (159_743, 4_500)] {
+        let t = Ibdwt::new(p).unwrap();
+        assert!(t.log2n() >= 12, "M{p} must have head passes");
+        let x = t.to_words(&random_below(&mut rng, &t.modulus()));
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let mut cpu = x.clone();
+        for _ in 0..times {
+            t.square(&mut cpu, &t31, &t61).unwrap();
+        }
+        for mode in Int64Mode::ALL {
+            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
+            e.set_words(&gpu, &x).unwrap();
+            pollster::block_on(e.square_async(&gpu, times)).unwrap();
+            let one_run = pollster::block_on(e.words_async(&gpu)).unwrap();
+            assert!(one_run == cpu, "M{p} {}: one run differs", mode.name());
+            e.set_words(&gpu, &x).unwrap();
+            let mut done = 0;
+            for step in [1u64, 7, 250, 1].into_iter().cycle() {
+                let k = step.min(times - done);
+                pollster::block_on(e.square_async(&gpu, k)).unwrap();
+                done += k;
+                if done == times {
+                    break;
+                }
+            }
+            let many_runs = pollster::block_on(e.words_async(&gpu)).unwrap();
+            assert!(many_runs == cpu, "M{p} {}: many runs differ", mode.name());
+        }
+        eprintln!(
+            "M{p}: 2^{} {:?} words, {times} squarings match",
+            t.log2n(),
+            t.word_width()
+        );
     }
 }
 
