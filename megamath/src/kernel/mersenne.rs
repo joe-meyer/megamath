@@ -9,14 +9,17 @@
 //! so a vector of `n` words is `m = n / 2` points, and the tail pairs each frequency with its mirror
 //! (see [`crate::arith::mersenne`]).
 //!
-//! Storage layout: words are `array<i32>` (`n`); a GF(M31^2) vector is `array<u32>` of `2 m = n`
+//! Storage layout: words are `array<i32>` (`n`) when every word has at most 31 bits
+//! ([`WordWidth::Narrow`]), otherwise `array<i64>` (`array<vec2<u32>>` in the emulated form,
+//! [`WordWidth::Wide`]): only [`Stage::Load`], [`Stage::Carry1`] and [`Stage::Carry2`] touch them, and
+//! their narrow source does not depend on the wide one. A GF(M31^2) vector is `array<u32>` of `2 m = n`
 //! (real and imaginary parts interleaved, so element `j` is weighted word `j` before the transform and
 //! after the inverse), a GF(M61^2) vector `array<u64>` of `n` (`array<vec2<u32>>`, the same bytes, in
 //! the emulated form); twiddle tables are the same layouts with `m / 2` elements; the carries are
 //! `array<i64>` (or `vec2<u32>`), one per chunk; the flag one `u32`.
 
 use super::{ENABLE_INT64, Int64Mode, wide_wgsl};
-use crate::arith::mersenne::CARRY_CHUNK;
+use crate::arith::mersenne::{CARRY_CHUNK, WordWidth};
 use crate::scheme::Caps;
 
 /// Invocations per workgroup in every stage.
@@ -430,12 +433,15 @@ impl Stage {
         }
     }
 
-    /// The complete shader source in `mode`. In [`Int64Mode::Native`] it starts with
-    /// `enable wgpu_int64;`; in [`Int64Mode::Emulated`] it uses no optional feature.
-    pub fn source(self, mode: Int64Mode) -> String {
+    /// The complete shader source in `mode`, for words stored as `words`. In [`Int64Mode::Native`] it
+    /// starts with `enable wgpu_int64;`; in [`Int64Mode::Emulated`] it uses no optional feature. Only
+    /// [`Stage::Load`], [`Stage::Carry1`] and [`Stage::Carry2`] depend on `words`.
+    pub fn source(self, mode: Int64Mode, words: WordWidth) -> String {
         let emulated = mode == Int64Mode::Emulated;
         let w61 = word61(mode);
+        let wide = words == WordWidth::Wide;
         let (decls, body) = match self {
+            Stage::Load | Stage::Carry1 | Stage::Carry2 if wide => wide_word_stage(self, mode),
             Stage::Load => (
                 format!(
                     "@group(0) @binding(1) var<storage, read> words: array<i32>;
@@ -563,6 +569,146 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 ",
             prefix = prefix(mode)
         )
+    }
+}
+
+/// [`ENGINE_WGSL`]'s `split` with the digit kept as an `i64`, for [`WordWidth::Wide`] words (at most
+/// 44 bits, [`crate::arith::mersenne::max_bits`]).
+const SPLIT_WIDE_WGSL: &str = "
+struct SplitW { d: i64, carry: i64 }
+// The balanced low `b` bits of hi 2^61 + lo and the carry. Wide words have 31 <= b <= 44 (max_bits),
+// and |hi 2^61 + lo| < 2^90 (the CRT range plus an incoming carry), so |d| <= 2^(b - 1) and the carry
+// is below 2^(90 - b) <= 2^59: both fit an i64.
+fn splitw(hi: i64, lo: i64, b: u32) -> SplitW {
+    let one = i64(1);
+    let low = lo & ((one << b) - one);
+    var d = low;
+    if (low >= (one << (b - 1u))) { d = low - (one << b); }
+    return SplitW(d, (hi << (61u - b)) + ((lo - d) >> b));
+}
+";
+
+/// [`SPLIT_WIDE_WGSL`] for [`Int64Mode::Emulated`]: the digit and the carry are signed `W`.
+const SPLIT_WIDE_WGSL_EMULATED: &str = "
+struct SplitW { d: W, carry: W }
+// As SPLIT_WIDE_WGSL's splitw, in signed W: 31 <= b <= 44, |d| <= 2^(b - 1), |carry| < 2^59.
+fn splitw(hi: W, lo: W, b: u32) -> SplitW {
+    let one = W(1u, 0u);
+    let low = lo & wsub(wshl(one, b), one);
+    var d = low;
+    if (!wlt(low, wshl(one, b - 1u))) { d = wsub(low, wshl(one, b)); }
+    return SplitW(d, wadd(wshl(hi, 61u - b), wsar(wsub(lo, d), b)));
+}
+";
+
+/// The declarations and body of [`Stage::Load`], [`Stage::Carry1`] or [`Stage::Carry2`] for
+/// [`WordWidth::Wide`] words: as the narrow ones, with 64-bit words and `splitw`.
+fn wide_word_stage(stage: Stage, mode: Int64Mode) -> (String, String) {
+    let emulated = mode == Int64Mode::Emulated;
+    let (word, split) = if emulated {
+        ("W", SPLIT_WIDE_WGSL_EMULATED)
+    } else {
+        ("i64", SPLIT_WIDE_WGSL)
+    };
+    let w61 = word61(mode);
+    match stage {
+        Stage::Load => (
+            format!(
+                "@group(0) @binding(1) var<storage, read> words: array<{word}>;
+@group(0) @binding(2) var<storage, read_write> f31: array<u32>;
+@group(0) @binding(3) var<storage, read_write> f61: array<{w61}>;"
+            ),
+            if emulated {
+                "    // |d| <= 2^43 (max_bits <= 44): u = |d| has u.y < 2^12, so (u >> 31) < 2^13 and
+    // (u & M31) + (u >> 31) < 2 M31, one conditional subtraction gives |d| mod M31; u < M61 already.
+    let d = words[i];
+    let neg = (d.y >> 31u) != 0u;
+    let u = select(d, wsub(W(0u, 0u), d), neg);
+    let s = (u.x & M31) + ((u.x >> 31u) | (u.y << 1u));
+    var a31 = select(s, s - M31, s >= M31);
+    var a61 = u;
+    if (neg) {
+        a31 = sub31(0u, a31);
+        a61 = wsub(m61(), u);
+    }
+    f31[i] = shl31(a31, wshift(i, 31u, prm.e31));
+    f61[i] = shl61(a61, wshift(i, 61u, prm.e61));"
+            } else {
+                "    // |d| <= 2^43 (max_bits <= 44): (u >> 31) < 2^13, so (u & M31) + (u >> 31) < 2 M31 and one
+    // conditional subtraction gives |d| mod M31; u < M61 already.
+    let d = words[i];
+    let neg = d < i64(0);
+    let u = u64(select(d, -d, neg));
+    let s = u32(u & u64(M31)) + u32(u >> 31u);
+    var a31 = select(s, s - M31, s >= M31);
+    var a61 = u;
+    if (neg) {
+        a31 = sub31(0u, a31);
+        a61 = m61() - u;
+    }
+    f31[i] = shl31(a31, wshift(i, 31u, prm.e31));
+    f61[i] = shl61(a61, wshift(i, 61u, prm.e61));"
+            }
+            .to_string(),
+        ),
+        Stage::Carry1 => {
+            let (zero, add) = if emulated {
+                ("W(0u, 0u)", "wadd(v.lo, carry)")
+            } else {
+                ("i64(0)", "v.lo + carry")
+            };
+            (
+                format!(
+                    "@group(0) @binding(1) var<storage, read> f31: array<u32>;
+@group(0) @binding(2) var<storage, read> f61: array<{w61}>;
+@group(0) @binding(3) var<storage, read_write> words: array<{word}>;
+@group(0) @binding(4) var<storage, read_write> carries: array<{word}>;
+{split}"
+                ),
+                format!(
+                    "    let j0 = i * {CARRY_CHUNK}u;
+    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
+    var carry = {zero};
+    for (var j = j0; j < j1; j = j + 1u) {{
+        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
+        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
+        let v = crt(r31, r61);
+        let sp = splitw(v.hi, {add}, bits(j));
+        words[j] = sp.d;
+        carry = sp.carry;
+    }}
+    carries[i] = carry;"
+                ),
+            )
+        }
+        Stage::Carry2 => {
+            let (zero, nonzero, add) = if emulated {
+                ("W(0u, 0u)", "wnonzero(carry)", "wadd(words[j], carry)")
+            } else {
+                ("i64(0)", "carry != i64(0)", "words[j] + carry")
+            };
+            (
+                format!(
+                    "@group(0) @binding(1) var<storage, read_write> words: array<{word}>;
+@group(0) @binding(2) var<storage, read> carries: array<{word}>;
+@group(0) @binding(3) var<storage, read_write> flag: array<u32>;
+{split}"
+                ),
+                format!(
+                    "    let chunks = (prm.n + {CARRY_CHUNK}u - 1u) / {CARRY_CHUNK}u;
+    var carry = carries[(i + chunks - 1u) % chunks];
+    let j0 = i * {CARRY_CHUNK}u;
+    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
+    for (var j = j0; j < j1 && {nonzero}; j = j + 1u) {{
+        let sp = splitw({zero}, {add}, bits(j));
+        words[j] = sp.d;
+        carry = sp.carry;
+    }}
+    if ({nonzero}) {{ flag[0] = 1u; }}"
+                ),
+            )
+        }
+        _ => unreachable!("only the word stages depend on the word width"),
     }
 }
 
@@ -925,14 +1071,32 @@ mod tests {
     }
 
     const N: Int64Mode = Int64Mode::Native;
+    const NARROW: WordWidth = WordWidth::Narrow;
+    const WIDTHS: [WordWidth; 2] = [WordWidth::Narrow, WordWidth::Wide];
+
+    /// Every stage in every word width, once for the stages that do not depend on it.
+    fn stages_and_widths() -> Vec<(Stage, WordWidth)> {
+        Stage::ALL
+            .into_iter()
+            .flat_map(|s| {
+                match s {
+                    Stage::Load | Stage::Carry1 | Stage::Carry2 => WIDTHS.to_vec(),
+                    _ => vec![NARROW],
+                }
+                .into_iter()
+                .map(move |w| (s, w))
+            })
+            .collect()
+    }
 
     #[test]
     fn every_native_stage_validates_with_int64_and_not_without() {
-        for stage in Stage::ALL {
-            validates(&stage.source(N), true).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
+        for (stage, w) in stages_and_widths() {
+            validates(&stage.source(N, w), true)
+                .unwrap_or_else(|e| panic!("{} {w:?}: {e}", stage.name()));
             assert!(
-                validates(&stage.source(N), false).is_err(),
-                "{} should need int64",
+                validates(&stage.source(N, w), false).is_err(),
+                "{} {w:?} should need int64",
                 stage.name()
             );
         }
@@ -940,27 +1104,27 @@ mod tests {
 
     #[test]
     fn every_emulated_stage_validates_without_int64_and_has_no_64_bit_types() {
-        for stage in Stage::ALL {
-            let src = stage.source(Int64Mode::Emulated);
-            validates(&src, false).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
+        for (stage, w) in stages_and_widths() {
+            let src = stage.source(Int64Mode::Emulated, w);
+            validates(&src, false).unwrap_or_else(|e| panic!("{} {w:?}: {e}", stage.name()));
             // Outside comments, no 64-bit type and no directive.
             let code: String = src
                 .lines()
                 .map(|l| l.split("//").next().unwrap_or(""))
                 .collect();
             for word in ["u64", "i64", "enable"] {
-                assert!(!code.contains(word), "{}: has {word}", stage.name());
+                assert!(!code.contains(word), "{} {w:?}: has {word}", stage.name());
             }
         }
     }
 
     #[test]
     fn every_stage_binds_what_it_declares() {
-        for (stage, mode) in Stage::ALL
+        for (stage, mode, w) in stages_and_widths()
             .into_iter()
-            .flat_map(|s| Int64Mode::ALL.map(|m| (s, m)))
+            .flat_map(|(s, w)| Int64Mode::ALL.map(|m| (s, m, w)))
         {
-            let src = stage.source(mode);
+            let src = stage.source(mode, w);
             for (i, name) in stage.bindings().iter().enumerate() {
                 let decl = format!("@binding({}) var<storage", i + 1);
                 assert!(
@@ -1010,7 +1174,7 @@ mod tests {
         for stage in Stage::ALL {
             assert!(stage.bindings().len() <= limit, "{}", stage.name());
             assert_eq!(
-                stage.source(N).matches("var<storage").count(),
+                stage.source(N, NARROW).matches("var<storage").count(),
                 stage.bindings().len(),
                 "{} declares other storage buffers than it binds",
                 stage.name()
@@ -1026,9 +1190,9 @@ mod tests {
     #[test]
     fn the_tails_differ_only_where_they_should() {
         let (sq, fwd, mul) = (
-            Stage::Tail.source(N),
-            Stage::TailFwd.source(N),
-            Stage::TailMul.source(N),
+            Stage::Tail.source(N, NARROW),
+            Stage::TailFwd.source(N, NARROW),
+            Stage::TailMul.source(N, NARROW),
         );
         assert!(sq.contains("= pairsq31(get31(pa)") && sq.contains("= pairsq61(get61(pa)"));
         assert!(!fwd.contains("= pairsq31(") && !fwd.contains("= pairmul31("));
@@ -1046,16 +1210,42 @@ mod tests {
         assert!(4 * words <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
         assert!(
             Stage::Tail
-                .source(N)
+                .source(N, NARROW)
                 .contains(&format!("array<u32, {words}>"))
         );
+    }
+
+    #[test]
+    fn only_the_word_stages_depend_on_the_word_width() {
+        for (stage, mode) in Stage::ALL
+            .into_iter()
+            .flat_map(|s| Int64Mode::ALL.map(|m| (s, m)))
+        {
+            let (narrow, wide) = (
+                stage.source(mode, NARROW),
+                stage.source(mode, WordWidth::Wide),
+            );
+            let word_stage = matches!(stage, Stage::Load | Stage::Carry1 | Stage::Carry2);
+            assert_eq!(
+                narrow != wide,
+                word_stage,
+                "{} {}",
+                stage.name(),
+                mode.name()
+            );
+            assert!(narrow.contains("words: array<i32>") == word_stage);
+            assert!(!narrow.contains("splitw"));
+            if matches!(stage, Stage::Carry1 | Stage::Carry2) {
+                assert!(wide.contains("splitw"));
+            }
+        }
     }
 
     #[test]
     fn the_carry_chunk_is_the_cpu_twins() {
         assert!(
             Stage::Carry1
-                .source(N)
+                .source(N, NARROW)
                 .contains(&format!("{}u", crate::arith::mersenne::CARRY_CHUNK))
         );
     }

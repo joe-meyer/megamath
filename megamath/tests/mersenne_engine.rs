@@ -2,7 +2,7 @@
 
 mod common;
 use megamath::arith::gfq::{M31, M61};
-use megamath::arith::mersenne::Ibdwt;
+use megamath::arith::mersenne::{Ibdwt, WordWidth};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::{
     CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
@@ -106,7 +106,7 @@ fn products_match_the_cpu_twin_and_num_bigint() {
         let n = t.modulus();
         let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
         pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
-        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
+        let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
         let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
         let pairs = [
             (random(&mut rng), random(&mut rng)),
@@ -144,7 +144,7 @@ fn the_emulated_engine_matches_native_word_for_word() {
         return;
     };
     let mut rng = XorShift64::new(64);
-    for p in [89u32, 521, 4423, 86243, 1_000_003, 6_000_001] {
+    for p in [89u32, 521, 4423, 86243, 1_000_003, 6_000_001, 1_212_415] {
         let t = Ibdwt::new(p).unwrap();
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let n = t.modulus();
@@ -156,8 +156,8 @@ fn the_emulated_engine_matches_native_word_for_word() {
             e
         };
         let (mut native, mut emulated) = (engine(Int64Mode::Native), engine(Int64Mode::Emulated));
-        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
-        let high: Vec<i32> = (0..t.n()).map(|j| (1i32 << (t.bits(j) - 1)) - 1).collect();
+        let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+        let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
         let x = t.to_words(&random_below(&mut rng, &n));
         let d = t.to_words(&random_below(&mut rng, &n));
         for (k, (d, x)) in [(d, x), (low.clone(), low), (high.clone(), high)]
@@ -197,7 +197,10 @@ fn the_emulated_engine_matches_native_word_for_word() {
 /// int64 forms; random values and the extreme words; every shape of the packed tail and head passes:
 /// one block of 2 points (M64, M89) up to one of 2^10 (M44497), the first paired blocks with one head
 /// pass of 2 stages (M86243), one pass of 3, 5 and 7 stages (M216091, M756839, M2976221) and two
-/// passes of 4 (M6000001, 2^18 words in 2^17 points).
+/// passes of 4 (M6000001, 2^18 words in 2^17 points). Then the same shapes with wide words (more than
+/// 31 bits, stored as 64-bit integers): 2^5 words of 40 bits (M1279) and 2^7 of 35 (M4423), and at the
+/// most bits a word their length allows, 2^2 words of 44 bits (p 175), 2^12 of 39, 2^15 of 37, 2^17 of
+/// 36 and 2^18 of 36.
 #[test]
 fn the_packed_engine_matches_the_unpacked_transform_word_for_word() {
     let Some(gpu) = open("packed against unpacked") else {
@@ -205,16 +208,17 @@ fn the_packed_engine_matches_the_unpacked_transform_word_for_word() {
     };
     let mut rng = XorShift64::new(65);
     for p in [
-        64u32, 89, 1279, 4423, 44497, 86243, 216_091, 756_839, 2_976_221, 6_000_001,
+        64u32, 89, 44497, 86243, 216_091, 756_839, 2_976_221, 6_000_001, 175, 1279, 4423, 159_743,
+        1_212_415, 4_718_591, 9_437_183,
     ] {
         let t = Ibdwt::new(p).unwrap();
         let n = t.modulus();
-        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
-        let high: Vec<i32> = (0..t.n()).map(|j| (1i32 << (t.bits(j) - 1)) - 1).collect();
+        let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+        let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
         let x = t.to_words(&random_below(&mut rng, &n));
         let d = t.to_words(&random_below(&mut rng, &n));
         let cases = [(d, x), (low.clone(), low), (high.clone(), high)];
-        let want: Vec<(Vec<i32>, Vec<i32>)> = cases
+        let want: Vec<(Vec<i64>, Vec<i64>)> = cases
             .iter()
             .map(|(d, x)| {
                 let mut sq = x.clone();
@@ -250,8 +254,9 @@ fn the_packed_engine_matches_the_unpacked_transform_word_for_word() {
             }
         }
         eprintln!(
-            "M{p}: 2^{} words in 2^{} points match",
+            "M{p}: 2^{} {:?} words in 2^{} points match",
             t.log2n(),
+            t.word_width(),
             t.log2_points()
         );
     }
@@ -476,7 +481,7 @@ fn the_engine_refuses_what_it_cannot_do() {
     assert!(err.contains("words"), "{err}");
     // A word outside its balanced range is an argument error: refused, and the engine stays usable.
     let t = Ibdwt::new(1279).unwrap();
-    let mut words = vec![0i32; t.n()];
+    let mut words = vec![0i64; t.n()];
     words[0] = 1 << (t.bits(0) - 1);
     let err = engine.set_words(&gpu, &words).unwrap_err();
     assert!(err.contains("word 0"), "{err}");
@@ -501,9 +506,11 @@ fn a_lost_device_errs_and_then_refuses() {
     assert!(err.contains("failed earlier"), "{err}");
 }
 
-/// The advertised range, at 2^18, 2^20, 2^23 and 2^24 words (2^17 to 2^23 points): two squarings on
-/// the GPU against two of the full-length CPU reference ([`Ibdwt::square_unpacked`]), word for word,
-/// and at 2^18 also against `num-bigint`.
+/// The advertised range, at 2^18, 2^20, 2^23 and 2^24 words (2^17 to 2^23 points) with 31-bit words,
+/// and at 2^18, 2^22, 2^23 and 2^24 with wide words at the most bits a word (36, 34, 33 and 33): two
+/// squarings on the GPU against two of the full-length CPU reference ([`Ibdwt::square_unpacked`]),
+/// word for word, and at 2^18 also against `num-bigint`. The engine runs in the device's default
+/// [`Int64Mode`], and wide words also in [`Int64Mode::Emulated`] (the browser form) on the same input.
 #[test]
 #[ignore = "manual: large lengths, minutes"]
 fn large_lengths_match_the_cpu_twin() {
@@ -516,13 +523,18 @@ fn large_lengths_match_the_cpu_twin() {
         (20_000_001, 20),
         (259_999_999, 23),
         (519_999_999, 24),
+        (9_437_183, 18),
+        (142_606_335, 22),
+        (276_824_063, 23),
+        (553_648_127, 24),
     ] {
         let t = Ibdwt::new(p).unwrap();
         assert_eq!(t.log2n(), log2n, "p {p}");
+        let width = t.word_width();
         let start = std::time::Instant::now();
         let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
         eprintln!(
-            "p {p}, 2^{log2n} words: engine built in {:.1?}",
+            "p {p}, 2^{log2n} {width:?} words: engine built in {:.1?}",
             start.elapsed()
         );
         let x = random_below(&mut rng, &t.modulus());
@@ -535,6 +547,15 @@ fn large_lengths_match_the_cpu_twin() {
             "p {p}: 2 squarings and read back on the GPU in {:.1?}",
             start.elapsed()
         );
+        drop(engine);
+        let emulated = (width == WordWidth::Wide).then(|| {
+            let mut e =
+                pollster::block_on(MersenneEngine::new_in_async(&gpu, p, Int64Mode::Emulated))
+                    .expect("emulated engine");
+            e.set_words(&gpu, &words).unwrap();
+            pollster::block_on(e.square_async(&gpu, 2)).unwrap();
+            pollster::block_on(e.words_async(&gpu)).unwrap()
+        });
         let start = std::time::Instant::now();
         let mut cpu = words;
         for _ in 0..2 {
@@ -545,6 +566,13 @@ fn large_lengths_match_the_cpu_twin() {
             start.elapsed()
         );
         assert!(got == cpu, "p {p}: GPU words differ from the CPU reference");
+        if let Some(em) = emulated {
+            assert!(
+                em == cpu,
+                "p {p}: emulated GPU words differ from the CPU reference"
+            );
+            eprintln!("p {p}: emulated form matches too");
+        }
         if log2n == 18 {
             // num-bigint's division is quadratic, so reduce by folding: 2^p = 1.
             let fold = |v: BigUint| {
