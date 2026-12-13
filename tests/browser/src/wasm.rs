@@ -1,8 +1,13 @@
-//! The Rust Fermat runner on the page's own WebGPU (wasm32 only; `lib.rs` has the build steps).
+//! The Rust Fermat runner, the huge multiply and the Mersenne engine on the page's own WebGPU (wasm32
+//! only; `lib.rs` has the build steps).
 //!
-//! A browser has no 64-bit shader integers, so only the 13-bit limb scheme runs here. The kernel
-//! shape is fixed by the caller (`tpi`, `wg`); there is no autotuner in the browser yet.
+//! A browser has no 64-bit shader integers, so the Fermat runner uses the 13-bit limb scheme, and the
+//! huge multiply and the Mersenne engine their emulated form (`Int64Mode::Emulated`, which they pick
+//! by themselves on such a device). The Fermat kernel shape is fixed by the caller (`tpi`, `wg`);
+//! there is no autotuner in the browser yet.
 
+use megamath::executor::gpu::hugemul::HugeMul;
+use megamath::executor::gpu::mersenne::{CheckOptions, MersenneEngine, prp3_checked_async};
 use megamath::executor::gpu::runner::Runner;
 use megamath::executor::gpu::{AdapterSelector, Gpu};
 use megamath::kernel::{KernelConfig, Variant, parse_squaring};
@@ -15,6 +20,12 @@ const CAPACITY: u32 = 4096;
 
 fn js(e: String) -> JsError {
     JsError::new(&e)
+}
+
+/// One number given as a hex string.
+fn hex(what: &str, h: &str) -> Result<BigUint, JsError> {
+    BigUint::parse_bytes(h.as_bytes(), 16)
+        .ok_or_else(|| JsError::new(&format!("{what} is not a hex number")))
 }
 
 /// Candidates given as hex strings.
@@ -98,6 +109,86 @@ impl Engine {
             .await
             .map_err(js)?;
         Ok(verdicts.into_iter().map(|v| v.byte()).collect())
+    }
+
+    /// The product of two non-negative hex numbers on the GPU huge multiply, as hex, with the
+    /// multiply's residue check on when `checked`. The form the multiply runs in is
+    /// [`Engine::huge_mul_mode`].
+    pub async fn huge_mul_hex(
+        &self,
+        a: String,
+        b: String,
+        checked: bool,
+    ) -> Result<String, JsError> {
+        let (a, b) = (hex("a", &a)?, hex("b", &b)?);
+        let mul = HugeMul::new_async(&self.gpu)
+            .await
+            .map_err(js)?
+            .with_check(checked);
+        let product = mul
+            .mul_limbs_async(&self.gpu, &a.to_u32_digits(), &b.to_u32_digits())
+            .await
+            .map_err(js)?;
+        Ok(BigUint::new(product).to_str_radix(16))
+    }
+
+    /// The name of the form the huge multiply and the Mersenne engine pick on this device.
+    pub fn huge_mul_mode(&self) -> String {
+        megamath::kernel::Int64Mode::for_caps(self.gpu.caps())
+            .name()
+            .to_string()
+    }
+
+    /// On the Mersenne engine for `2^p - 1`: `x^(2^k) mod 2^p - 1` and `d x mod 2^p - 1` (through the
+    /// Gerbicz-Li check product), both as hex, from hex `x` and `d`.
+    pub async fn mersenne_square_mul_hex(
+        &self,
+        p: u32,
+        x: String,
+        d: String,
+        k: u32,
+    ) -> Result<Vec<String>, JsError> {
+        let (x, d) = (hex("x", &x)?, hex("d", &d)?);
+        let mut engine = MersenneEngine::new_async(&self.gpu, p).await.map_err(js)?;
+        engine.enable_check_async(&self.gpu).await.map_err(js)?;
+        let t = engine.ibdwt().clone();
+        engine.set_words(&self.gpu, &t.to_words(&x)).map_err(js)?;
+        engine.set_check(&self.gpu, &t.to_words(&d)).map_err(js)?;
+        engine.mul_check_async(&self.gpu).await.map_err(js)?;
+        engine
+            .square_async(&self.gpu, u64::from(k))
+            .await
+            .map_err(js)?;
+        let squared = engine.words_async(&self.gpu).await.map_err(js)?;
+        let product = engine.check_words_async(&self.gpu).await.map_err(js)?;
+        Ok(vec![
+            t.value(&squared).to_str_radix(16),
+            t.value(&product).to_str_radix(16),
+        ])
+    }
+
+    /// The Gerbicz-Li checked probable-prime test of `2^p - 1` (`block` squarings per block, a
+    /// verification every `blocks_per_verify` blocks): `[residue hex, verifications, errors]`; the
+    /// residue is 9 for a probable prime.
+    pub async fn mersenne_prp3(
+        &self,
+        p: u32,
+        block: u32,
+        blocks_per_verify: u32,
+    ) -> Result<Vec<String>, JsError> {
+        let opts = CheckOptions {
+            block,
+            blocks_per_verify,
+            ..CheckOptions::default()
+        };
+        let report = prp3_checked_async(&self.gpu, p, &opts, |_, _| {})
+            .await
+            .map_err(js)?;
+        Ok(vec![
+            report.residue.to_str_radix(16),
+            report.verifications.to_string(),
+            report.errors.to_string(),
+        ])
     }
 }
 

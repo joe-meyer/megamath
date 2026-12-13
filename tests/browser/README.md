@@ -26,7 +26,7 @@ Names are `fermat_b<bits>_tpi<T>_wg<W>`; a `sym_` prefix marks the 13-bit symmet
 
 ## The Rust engine in the browser (`rust.html`)
 
-`rust.html` runs the real Rust Fermat runner (`megamath`, compiled to wasm32 by this crate's `src/wasm.rs`) on the page's WebGPU, for several sizes and kernel shapes, and compares every verdict with a BigInt oracle. Only the 13-bit limb scheme runs in a browser (no 64-bit shader integers), the kernel shape is chosen by the page (`?tpi=8&wg=64`; there is no autotuner in the browser yet), and nothing times out: a device that hangs without being lost keeps the page waiting, while a reported device loss rejects the call.
+`rust.html` runs the real Rust Fermat runner (`megamath`, compiled to wasm32 by this crate's `src/wasm.rs`, which also exposes the huge multiply and the Mersenne engine to `engines.html`) on the page's WebGPU, for several sizes and kernel shapes, and compares every verdict with a BigInt oracle. Only the 13-bit limb scheme runs in a browser (no 64-bit shader integers), the kernel shape is chosen by the page (`?tpi=8&wg=64`; there is no autotuner in the browser yet), and nothing times out: a device that hangs without being lost keeps the page waiting, while a reported device loss rejects the call.
 
 Build the wasm into `pages/pkg/` (ignored by git), then serve:
 
@@ -38,6 +38,15 @@ Build the wasm into `pages/pkg/` (ignored by git), then serve:
     # then open http://localhost:8765/rust.html?bits=255,1019,2029&tpi=8
     # add &gec=1 to run with the Gerbicz error check (every verdict must still match, no alarms)
     # &squaring=symmetric or symmetric-pairs picks the symmetric squaring kernel
+
+## The huge multiply and the Mersenne engine in the browser (`engines.html`)
+
+`engines.html` uses the same `pkg/` as `rust.html`. It runs the GPU huge multiply and the GPU Mersenne engine on the page's WebGPU. A browser has no 64-bit shader integers, so both pick their emulated form (`megamath::kernel::Int64Mode::Emulated`, pairs of 32-bit words; the page prints which form ran). It checks against BigInt: products of random and all-ones operands up to 70,000 limbs, five squarings and one product modulo `2^p - 1` for `p` up to 86,243, and the Gerbicz-Li checked probable-prime test on Mersenne primes and composites up to `M9691`. `?big=1` adds products of a million limbs each and `M44497`. Results are also in `window.__engines`.
+
+    # http://localhost:8765/engines.html
+    # http://localhost:8765/engines.html?big=1
+
+**Headless Chrome on Linux.** To run the pages without a display, start Chrome with `--headless=new --enable-unsafe-webgpu --enable-features=Vulkan --ignore-gpu-blocklist --use-angle=vulkan --enable-gpu` and read `window.__engines` (or `window.__rust`) over the DevTools protocol once its `done` is true. Without the last three flags, headless Chrome gives the CPU adapter SwiftShader instead of the GPU. `--dump-dom` does not work here: it returns the page before the module script has run.
 
 **wgpu is pinned to trunk for now.** The browser needs wgpu to map its `subgroups` feature to `wgpu::Features::SUBGROUP` ([gfx-rs/wgpu#10265](https://github.com/gfx-rs/wgpu/pull/10265), released in wgpu 31), and the native 32-bit kernels need `enable wgpu_int64;` ([gfx-rs/wgpu#11155](https://github.com/gfx-rs/wgpu/pull/11155), merged to trunk on 2026-12-08, after 31.0.1). So `megamath` and `megamath-cli` depend on wgpu at trunk commit `866211c6` (see the comment in their `Cargo.toml`), and the builds above need no patch. Switch back to a crates.io version as soon as a release contains #11155. Compiling for wasm32 does not depend on it; only running on the GPU does.
 

@@ -21,6 +21,90 @@ const TEMPLATE: &str = include_str!("mont.wgsl");
 /// `wgpu::Features::SHADER_INT64`. Browsers reject it, as they reject 64-bit integers.
 pub(crate) const ENABLE_INT64: &str = "enable wgpu_int64;\n";
 
+/// How a kernel that needs 64-bit integer arithmetic gets it: from the device, or from pairs of
+/// 32-bit words. The huge multiply ([`multiply`]) and the Mersenne engine ([`mersenne`]) generate
+/// both forms; they compute the same values bit for bit, so either form's buffers and results are
+/// interchangeable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Int64Mode {
+    /// `u64` and `i64`. Needs `SHADER_INT64`, which browsers never offer.
+    Native,
+    /// `vec2<u32>` (low word, high word; two's complement where signed) with 32 x 32 -> 64 products
+    /// from 16-bit halves. Needs nothing optional: runs under WebGPU, more slowly.
+    Emulated,
+}
+
+impl Int64Mode {
+    /// Both modes, the faster first.
+    pub const ALL: [Int64Mode; 2] = [Int64Mode::Native, Int64Mode::Emulated];
+
+    /// What the mode needs from the device.
+    pub fn requires(self) -> Caps {
+        match self {
+            Int64Mode::Native => Caps {
+                subgroups: false,
+                int64: true,
+            },
+            Int64Mode::Emulated => Caps::default(),
+        }
+    }
+
+    /// The faster mode a device with `caps` runs: [`Int64Mode::Native`] when it has `SHADER_INT64`.
+    pub fn for_caps(caps: Caps) -> Int64Mode {
+        if caps.int64 {
+            Int64Mode::Native
+        } else {
+            Int64Mode::Emulated
+        }
+    }
+
+    /// A short name for labels and messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Int64Mode::Native => "native int64",
+            Int64Mode::Emulated => "emulated int64",
+        }
+    }
+}
+
+/// The 64-bit helpers of [`Int64Mode::Emulated`]: `W = vec2<u32>` holds `x + 2^32 y`, unsigned or two's
+/// complement. Addition and subtraction wrap modulo 2^64 like `u64`/`i64`; the shifts take `k` in
+/// `0..64` (WGSL masks a 32-bit shift amount, so each case keeps its amounts below 32); `wmul` is the
+/// full product of two `u32`. `&`, `|` and `==` work on `W` component-wise as they are.
+pub(crate) fn wide_wgsl() -> String {
+    format!(
+        "{}
+alias W = vec2<u32>;
+fn wmul(a: u32, b: u32) -> W {{ return mm_mul32(a, b); }}
+fn wadd(a: W, b: W) -> W {{ let lo = a.x + b.x; return W(lo, a.y + b.y + select(0u, 1u, lo < a.x)); }}
+fn wsub(a: W, b: W) -> W {{ return W(a.x - b.x, a.y - b.y - select(0u, 1u, a.x < b.x)); }}
+// Unsigned a < b.
+fn wlt(a: W, b: W) -> bool {{ return a.y < b.y || (a.y == b.y && a.x < b.x); }}
+fn wshl(a: W, k: u32) -> W {{
+    if (k == 0u) {{ return a; }}
+    if (k < 32u) {{ return W(a.x << k, (a.y << k) | (a.x >> (32u - k))); }}
+    return W(0u, a.x << (k - 32u));
+}}
+// Logical shift right.
+fn wshr(a: W, k: u32) -> W {{
+    if (k == 0u) {{ return a; }}
+    if (k < 32u) {{ return W((a.x >> k) | (a.y << (32u - k)), a.y >> k); }}
+    return W(a.y >> (k - 32u), 0u);
+}}
+// Arithmetic shift right (a signed).
+fn wsar(a: W, k: u32) -> W {{
+    if (k == 0u) {{ return a; }}
+    if (k < 32u) {{ return W((a.x >> k) | (a.y << (32u - k)), u32(i32(a.y) >> k)); }}
+    return W(u32(i32(a.y) >> (k - 32u)), u32(i32(a.y) >> 31u));
+}}
+// A signed 32-bit value, sign-extended.
+fn wfromi(v: i32) -> W {{ return W(u32(v), u32(v >> 31u)); }}
+fn wnonzero(a: W) -> bool {{ return (a.x | a.y) != 0u; }}
+",
+        limb_ops::prelude(limb_ops::LimbOpsScheme::Portable16)
+    )
+}
+
 /// Scalar helpers for TPI = 1: no cross-lane traffic at all.
 const SCALAR_HELPERS: &str = "
 fn bcast(v: u32, src_lane: u32, base: u32) -> u32 { return v; }

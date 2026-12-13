@@ -75,6 +75,47 @@ fn squarings_match_num_bigint_at_every_allowed_length() {
 }
 
 #[test]
+fn products_match_num_bigint_at_every_allowed_length() {
+    let mut rng = XorShift64::new(55);
+    let mut lengths = 0;
+    for p in [89u32, 127, 521, 1279, 4423] {
+        let n = (BigUint::from(1u32) << p) - 1u32;
+        for log2n in mersenne::MIN_LOG2N..=12 {
+            let Ok(t) = Ibdwt::with_log2n(p, log2n) else {
+                continue;
+            };
+            lengths += 1;
+            let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+            let mut x = random_below(&mut rng, &n);
+            let mut words = t.to_words(&x);
+            for k in 0..4 {
+                let y = random_below(&mut rng, &n);
+                let other = t.to_words(&y);
+                t.mul(&mut words, &other, &t31, &t61).unwrap();
+                x = &x * &y % &n;
+                assert_eq!(t.value(&words), x, "p {p} log2n {log2n} product {k}");
+            }
+        }
+    }
+    assert!(lengths >= 9, "only {lengths} lengths were checked");
+}
+
+#[test]
+fn a_product_of_extreme_words_is_exact_at_the_most_bits_a_word() {
+    // Every word at the bottom of its balanced range, in both operands: the largest convolution
+    // coefficients the word sizes allow, at transforms with the most bits a word.
+    for (p, log2n) in [(4423u32, 8u32), (86243, 12), (1_000_003, 15)] {
+        let t = Ibdwt::with_log2n(p, log2n).unwrap();
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
+        let v = t.value(&low);
+        let mut a = low.clone();
+        t.mul(&mut a, &low, &t31, &t61).unwrap();
+        assert_eq!(t.value(&a), &v * &v % t.modulus(), "p {p}");
+    }
+}
+
+#[test]
 fn prp3_gives_the_known_answers() {
     for p in [89u32, 107, 127, 521, 607, 1279, 2203, 2281] {
         assert_eq!(

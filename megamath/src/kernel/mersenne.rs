@@ -1,13 +1,16 @@
 //! WGSL for the Mersenne squaring engine ([`crate::executor::gpu::mersenne`]): an irrational-base
 //! discrete weighted transform over GF(M31^2) and GF(M61^2). [`crate::arith::mersenne`] is the CPU twin
-//! of every stage and [`crate::arith::gfq`] of the field helpers. Native only: GF(M61) values, the
-//! CRT and the carries are 64-bit (`SHADER_INT64`).
+//! of every stage and [`crate::arith::gfq`] of the field helpers. GF(M61) values, the CRT and the
+//! carries are 64-bit: every stage comes in two forms ([`Int64Mode`]), one with `u64`/`i64`
+//! (`SHADER_INT64`, native only) and one with pairs of `u32` that runs anywhere, browsers included.
+//! The two compute the same words bit for bit.
 //!
 //! Storage layout: words are `array<i32>` (`n`); a GF(M31^2) vector is `array<u32>` of `2 n` (real and
-//! imaginary parts interleaved), a GF(M61^2) vector `array<u64>` of `2 n`; twiddle tables are the same
-//! layouts with `n / 2` elements; the carries are `array<i64>`, one per chunk; the flag one `u32`.
+//! imaginary parts interleaved), a GF(M61^2) vector `array<u64>` of `2 n` (`array<vec2<u32>>`, the
+//! same bytes, in the emulated form); twiddle tables are the same layouts with `n / 2` elements; the
+//! carries are `array<i64>` (or `vec2<u32>`), one per chunk; the flag one `u32`.
 
-use super::ENABLE_INT64;
+use super::{ENABLE_INT64, Int64Mode, wide_wgsl};
 use crate::arith::mersenne::CARRY_CHUNK;
 use crate::scheme::Caps;
 
@@ -44,12 +47,10 @@ pub fn head_passes(log2n: u32) -> Vec<(u32, u32)> {
     out
 }
 
-/// What the stages need from the device.
-pub fn requires() -> Caps {
-    Caps {
-        subgroups: false,
-        int64: true,
-    }
+/// What the stages need from the device in `mode`: `SHADER_INT64` for [`Int64Mode::Native`], nothing
+/// for [`Int64Mode::Emulated`].
+pub fn requires(mode: Int64Mode) -> Caps {
+    mode.requires()
 }
 
 /// The field helpers: GF(M31), GF(M61), their complex extensions, rotations. No bindings, so a probe
@@ -149,6 +150,114 @@ fn split(hi: i64, lo: i64, b: u32) -> Split {
 }
 ";
 
+/// [`FIELD_WGSL`] for [`Int64Mode::Emulated`]: the same functions on `W = vec2<u32>` (see
+/// `kernel::wide_wgsl`, which must precede it), value for value.
+const FIELD_WGSL_EMULATED: &str = "
+const M31: u32 = 0x7fffffffu;
+struct C31 { re: u32, im: u32 }
+struct C61 { re: W, im: W }
+
+// GF(M31): as FIELD_WGSL. t < 2^62, so t >> 31 fits a u32.
+fn add31(a: u32, b: u32) -> u32 { let s = a + b; return select(s, s - M31, s >= M31); }
+fn sub31(a: u32, b: u32) -> u32 { return select(a - b, a + M31 - b, a < b); }
+fn mul31(a: u32, b: u32) -> u32 {
+    let t = wmul(a, b);
+    let s = (t.x & M31) + ((t.x >> 31u) | (t.y << 1u));
+    return select(s, s - M31, s >= M31);
+}
+fn shl31(a: u32, k: u32) -> u32 {
+    if (k == 0u) { return a; }
+    return ((a << k) & M31) | (a >> (31u - k));
+}
+fn cadd31(a: C31, b: C31) -> C31 { return C31(add31(a.re, b.re), add31(a.im, b.im)); }
+fn csub31(a: C31, b: C31) -> C31 { return C31(sub31(a.re, b.re), sub31(a.im, b.im)); }
+fn cmul31(a: C31, b: C31) -> C31 {
+    return C31(sub31(mul31(a.re, b.re), mul31(a.im, b.im)), add31(mul31(a.re, b.im), mul31(a.im, b.re)));
+}
+fn csq31(a: C31) -> C31 { return C31(mul31(add31(a.re, a.im), sub31(a.re, a.im)), shl31(mul31(a.re, a.im), 1u)); }
+
+// GF(M61) on W, as FIELD_WGSL on u64: the same four 32 x 32 products and folds, every sum below 2^63.
+fn m61() -> W { return W(0xffffffffu, 0x1fffffffu); }
+fn red61(s: W) -> W {
+    let m = m61();
+    let t = wadd(s & m, W(s.y >> 29u, 0u));
+    return select(t, wsub(t, m), !wlt(t, m));
+}
+fn add61(a: W, b: W) -> W { return red61(wadd(a, b)); }
+fn sub61(a: W, b: W) -> W { return select(wsub(a, b), wsub(wadd(a, m61()), b), wlt(a, b)); }
+fn mul61(a: W, b: W) -> W {
+    let p00 = wmul(a.x, b.x);
+    let mid = wadd(wmul(a.x, b.y), wmul(a.y, b.x));
+    let p11 = wmul(a.y, b.y);
+    let s = wadd(wadd(wshl(p11, 3u), wshr(mid, 29u)), wadd(W(0u, mid.x & 0x1fffffffu), red61(p00)));
+    return red61(s);
+}
+fn shl61(a: W, k: u32) -> W {
+    if (k == 0u) { return a; }
+    return (wshl(a, k) & m61()) | wshr(a, 61u - k);
+}
+fn cadd61(a: C61, b: C61) -> C61 { return C61(add61(a.re, b.re), add61(a.im, b.im)); }
+fn csub61(a: C61, b: C61) -> C61 { return C61(sub61(a.re, b.re), sub61(a.im, b.im)); }
+fn cmul61(a: C61, b: C61) -> C61 {
+    return C61(sub61(mul61(a.re, b.re), mul61(a.im, b.im)), add61(mul61(a.re, b.im), mul61(a.im, b.re)));
+}
+fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
+";
+
+/// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
+const ENGINE_WGSL_EMULATED: &str = "
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, pad0: u32, pad1: u32, pad2: u32 }
+@group(0) @binding(0) var<uniform> prm: P;
+
+struct HL { hi: W, lo: W }
+struct Split { d: i32, carry: W }
+
+// start(j) <= p < 2^32, so it is returned as a u32; j p is formed in W.
+fn start(j: u32) -> u32 { return wshr(wadd(wmul(j, prm.p), W((1u << prm.log2n) - 1u, 0u)), prm.log2n).x; }
+fn bits(j: u32) -> u32 { return start(j + 1u) - start(j); }
+fn s_of(j: u32) -> u32 { return wsub(wshl(W(start(j), 0u), prm.log2n), wmul(j, prm.p)).x; }
+fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
+fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - prm.log2n % q) % q; }
+
+// As ENGINE_WGSL's crt, with r61 >> 31 < 2^31 formed from the two words.
+fn crt(r31: u32, r61: W) -> HL {
+    let s = (r61.x & M31) + ((r61.x >> 31u) | (r61.y << 1u));
+    let r61_31 = select(s, s - M31, s >= M31);
+    let k = mul31(sub31(r31, r61_31), prm.crt_inv);
+    if (k >= (1u << 30u)) {
+        return HL(wfromi(i32(k) - i32(M31)), wadd(wsub(r61, W(k, 0u)), W(M31, 0u)));
+    }
+    return HL(W(k, 0u), wsub(r61, W(k, 0u)));
+}
+
+// As ENGINE_WGSL's split. low < 2^b, so d = low or low - 2^b fits an i32.
+fn split(hi: W, lo: W, b: u32) -> Split {
+    let one = W(1u, 0u);
+    let low = lo & wsub(wshl(one, b), one);
+    var d = low;
+    if (!wlt(low, wshl(one, b - 1u))) { d = wsub(low, wshl(one, b)); }
+    return Split(i32(d.x), wadd(wshl(hi, 61u - b), wsar(wsub(lo, d), b)));
+}
+";
+
+/// The module prefix of every stage in `mode`: directives, then the field and engine helpers.
+fn prefix(mode: Int64Mode) -> String {
+    match mode {
+        Int64Mode::Native => format!("{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}"),
+        Int64Mode::Emulated => {
+            format!("{}{FIELD_WGSL_EMULATED}{ENGINE_WGSL_EMULATED}", wide_wgsl())
+        }
+    }
+}
+
+/// The WGSL type of one GF(M61) value in `mode`.
+fn word61(mode: Int64Mode) -> &'static str {
+    match mode {
+        Int64Mode::Native => "u64",
+        Int64Mode::Emulated => "W",
+    }
+}
+
 /// The parameter block's size in bytes (`P` in the shaders: twelve `u32`).
 pub const PARAM_BYTES: u64 = 48;
 
@@ -177,6 +286,16 @@ pub enum Stage {
     /// One pass of the inverse transform after the tail: the `m` decimation-in-time stages of
     /// half-size `2^lo` up to `2^(lo + m - 1)`, tiled as `Dif`. As `Dif`.
     Dit,
+    /// The end of a forward transform only: [`Stage::Tail`]'s decimation-in-frequency stages, and the
+    /// block written back, with no square and no inverse stages. Prepares the second operand of a
+    /// multiply. Grid and parameters as `Tail`. Bindings: `data31`, `fwd31` (read), `data61`, `fwd61`
+    /// (read).
+    TailFwd,
+    /// [`Stage::Tail`] with the pointwise square replaced by a pointwise product with `other`, a vector
+    /// a `TailFwd` pass left fully forward-transformed (same bit-reversed order). Grid and parameters
+    /// as `Tail`. Bindings: `Tail`'s, then `other31` (read), `other61` (read): eight storage buffers,
+    /// the default per-stage limit.
+    TailMul,
     /// Unweight, CRT and carry pass 1, per chunk. `count = chunks`. Bindings: `f31` (read), `f61`
     /// (read), `words`, `carries`.
     Carry1,
@@ -186,14 +305,17 @@ pub enum Stage {
 }
 
 impl Stage {
-    /// Every stage, in the order one squaring first uses them.
-    pub const ALL: [Stage; 6] = [
+    /// Every stage: those one squaring uses, in the order it first uses them, then the two only a
+    /// multiply uses.
+    pub const ALL: [Stage; 8] = [
         Stage::Load,
         Stage::Dif,
         Stage::Tail,
         Stage::Dit,
         Stage::Carry1,
         Stage::Carry2,
+        Stage::TailFwd,
+        Stage::TailMul,
     ];
 
     /// A short name for labels and messages.
@@ -205,14 +327,19 @@ impl Stage {
             Stage::Dit => "mersenne dit",
             Stage::Carry1 => "mersenne carry1",
             Stage::Carry2 => "mersenne carry2",
+            Stage::TailFwd => "mersenne tail forward",
+            Stage::TailMul => "mersenne tail multiply",
         }
     }
 
     /// Whether the stage reads its workgroup memory only after writing it: true for the tile stages
-    /// ([`Stage::Dif`], [`Stage::Dit`], [`Stage::Tail`]), whose first loop stores every tile element
-    /// they later read. A runner may then skip the zero-fill WGSL otherwise requires.
+    /// ([`Stage::Dif`], [`Stage::Dit`] and the three tails), whose first loop stores every tile
+    /// element they later read. A runner may then skip the zero-fill WGSL otherwise requires.
     pub fn writes_workgroup_memory_first(self) -> bool {
-        matches!(self, Stage::Dif | Stage::Dit | Stage::Tail)
+        matches!(
+            self,
+            Stage::Dif | Stage::Dit | Stage::Tail | Stage::TailFwd | Stage::TailMul
+        )
     }
 
     /// The storage buffers bound after the parameters, in binding order.
@@ -221,20 +348,42 @@ impl Stage {
             Stage::Load => &["words", "f31", "f61"],
             Stage::Dif | Stage::Dit => &["data31", "tab31", "data61", "tab61"],
             Stage::Tail => &["data31", "fwd31", "inv31", "data61", "fwd61", "inv61"],
+            Stage::TailFwd => &["data31", "fwd31", "data61", "fwd61"],
+            Stage::TailMul => &[
+                "data31", "fwd31", "inv31", "data61", "fwd61", "inv61", "other31", "other61",
+            ],
             Stage::Carry1 => &["f31", "f61", "words", "carries"],
             Stage::Carry2 => &["words", "carries", "flag"],
         }
     }
 
-    /// The complete shader source. It starts with `enable wgpu_int64;`.
-    pub fn source(self) -> String {
+    /// The complete shader source in `mode`. In [`Int64Mode::Native`] it starts with
+    /// `enable wgpu_int64;`; in [`Int64Mode::Emulated`] it uses no optional feature.
+    pub fn source(self, mode: Int64Mode) -> String {
+        let emulated = mode == Int64Mode::Emulated;
+        let w61 = word61(mode);
         let (decls, body) = match self {
             Stage::Load => (
-                "@group(0) @binding(1) var<storage, read> words: array<i32>;
+                format!(
+                    "@group(0) @binding(1) var<storage, read> words: array<i32>;
 @group(0) @binding(2) var<storage, read_write> f31: array<u32>;
-@group(0) @binding(3) var<storage, read_write> f61: array<u64>;"
-                    .to_string(),
-                "    let d = words[i];
+@group(0) @binding(3) var<storage, read_write> f61: array<{w61}>;"
+                ),
+                if emulated {
+                    "    let d = words[i];
+    var a31 = u32(d);
+    var a61 = W(u32(d), 0u);
+    if (d < 0) {
+        a31 = M31 - u32(-d);
+        a61 = wsub(m61(), W(u32(-d), 0u));
+    }
+    f31[2u * i] = shl31(a31, wshift(i, 31u, prm.e31));
+    f31[2u * i + 1u] = 0u;
+    f61[2u * i] = shl61(a61, wshift(i, 61u, prm.e61));
+    f61[2u * i + 1u] = W(0u, 0u);"
+                        .to_string()
+                } else {
+                    "    let d = words[i];
     var a31 = u32(d);
     var a61 = u64(u32(d));
     if (d < 0) {
@@ -245,11 +394,53 @@ impl Stage {
     f31[2u * i + 1u] = 0u;
     f61[2u * i] = shl61(a61, wshift(i, 61u, prm.e61));
     f61[2u * i + 1u] = u64(0u);"
-                    .to_string(),
+                        .to_string()
+                },
             ),
-            Stage::Dif => return head(false),
-            Stage::Dit => return head(true),
-            Stage::Tail => return tail(),
+            Stage::Dif => return head(false, mode),
+            Stage::Dit => return head(true, mode),
+            Stage::Tail => return tail(Middle::Square, mode),
+            Stage::TailFwd => return tail(Middle::None, mode),
+            Stage::TailMul => return tail(Middle::Product, mode),
+            Stage::Carry1 if emulated => (
+                "@group(0) @binding(1) var<storage, read> f31: array<u32>;
+@group(0) @binding(2) var<storage, read> f61: array<W>;
+@group(0) @binding(3) var<storage, read_write> words: array<i32>;
+@group(0) @binding(4) var<storage, read_write> carries: array<W>;"
+                    .to_string(),
+                format!(
+                    "    let j0 = i * {CARRY_CHUNK}u;
+    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
+    var carry = W(0u, 0u);
+    for (var j = j0; j < j1; j = j + 1u) {{
+        let r31 = shl31(f31[2u * j], unshift(j, 31u, prm.e31));
+        let r61 = shl61(f61[2u * j], unshift(j, 61u, prm.e61));
+        let v = crt(r31, r61);
+        let sp = split(v.hi, wadd(v.lo, carry), bits(j));
+        words[j] = sp.d;
+        carry = sp.carry;
+    }}
+    carries[i] = carry;"
+                ),
+            ),
+            Stage::Carry2 if emulated => (
+                "@group(0) @binding(1) var<storage, read_write> words: array<i32>;
+@group(0) @binding(2) var<storage, read> carries: array<W>;
+@group(0) @binding(3) var<storage, read_write> flag: array<u32>;"
+                    .to_string(),
+                format!(
+                    "    let chunks = (prm.n + {CARRY_CHUNK}u - 1u) / {CARRY_CHUNK}u;
+    var carry = carries[(i + chunks - 1u) % chunks];
+    let j0 = i * {CARRY_CHUNK}u;
+    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
+    for (var j = j0; j < j1 && wnonzero(carry); j = j + 1u) {{
+        let sp = split(W(0u, 0u), wadd(wfromi(words[j]), carry), bits(j));
+        words[j] = sp.d;
+        carry = sp.carry;
+    }}
+    if (wnonzero(carry)) {{ flag[0] = 1u; }}"
+                ),
+            ),
             Stage::Carry1 => (
                 "@group(0) @binding(1) var<storage, read> f31: array<u32>;
 @group(0) @binding(2) var<storage, read> f61: array<u64>;
@@ -291,7 +482,7 @@ impl Stage {
             ),
         };
         format!(
-            "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}
+            "{prefix}
 {decls}
 
 @compute @workgroup_size({WORKGROUP})
@@ -300,24 +491,97 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     if (i >= prm.count) {{ return; }}
 {body}
 }}
-"
+",
+            prefix = prefix(mode)
         )
     }
 }
 
-/// The [`Stage::Tail`] shader (its own entry point: it branches on the workgroup, not the
-/// invocation, so every invocation of a workgroup reaches every barrier).
-fn tail() -> String {
+/// What a tail does between its forward and inverse stages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Middle {
+    /// [`Stage::Tail`]: the pointwise square.
+    Square,
+    /// [`Stage::TailMul`]: the pointwise product with `other`.
+    Product,
+    /// [`Stage::TailFwd`]: nothing, and no inverse stages either.
+    None,
+}
+
+/// The [`Stage::Tail`], [`Stage::TailFwd`] or [`Stage::TailMul`] shader (its own entry point: it
+/// branches on the workgroup, not the invocation, so every invocation of a workgroup reaches every
+/// barrier).
+fn tail(middle: Middle, mode: Int64Mode) -> String {
     let mut fields = String::new();
-    for (q, word) in [("31", "u32"), ("61", "u64")] {
+    for (q, word) in [("31", "u32"), ("61", word61(mode))] {
+        // Bindings in `Stage::bindings()` order: GF(M31^2)'s, then GF(M61^2)'s, then the operands.
+        let (decls, inner) = match middle {
+            Middle::None => {
+                let b0 = if q == "31" { 1 } else { 3 };
+                (
+                    format!(
+                        "@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{word}>;
+@group(0) @binding({b1}) var<storage, read> fwd{q}: array<{word}>;",
+                        b1 = b0 + 1
+                    ),
+                    String::new(),
+                )
+            }
+            Middle::Square | Middle::Product => {
+                let b0 = if q == "31" { 1 } else { 4 };
+                let mut decls = format!(
+                    "@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{word}>;
+@group(0) @binding({b1}) var<storage, read> fwd{q}: array<{word}>;
+@group(0) @binding({b2}) var<storage, read> inv{q}: array<{word}>;",
+                    b1 = b0 + 1,
+                    b2 = b0 + 2
+                );
+                let point = if middle == Middle::Square {
+                    format!("csq{q}(get{q}(e))")
+                } else {
+                    decls.push_str(&format!(
+                        "
+@group(0) @binding({b}) var<storage, read> other{q}: array<{word}>;",
+                        b = if q == "31" { 7 } else { 8 }
+                    ));
+                    format!(
+                        "cmul{q}(get{q}(e), C{q}(other{q}[2u * (base + e)], other{q}[2u * (base + e) + 1u]))"
+                    )
+                };
+                (
+                    decls,
+                    format!(
+                        "
+    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
+        put{q}(e, {point});
+    }}
+    workgroupBarrier();
+    // Decimation in time, half-size 2^(s - 1) for s = 1 up to log2b.
+    for (var s = 1u; s <= prm.log2h; s = s + 1u) {{
+        let h = 1u << (s - 1u);
+        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
+            let j = k & (h - 1u);
+            let i0 = ((k >> (s - 1u)) << s) + j;
+            let t = j << (prm.log2n - s);
+            let w = C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
+            let u = get{q}(i0);
+            let v = cmul{q}(get{q}(i0 + h), w);
+            put{q}(i0, cadd{q}(u, v));
+            put{q}(i0 + h, csub{q}(u, v));
+        }}
+        workgroupBarrier();
+    }}"
+                    ),
+                )
+            }
+        };
         fields.push_str(&format!(
             "
-@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{word}>;
-@group(0) @binding({b1}) var<storage, read> fwd{q}: array<{word}>;
-@group(0) @binding({b2}) var<storage, read> inv{q}: array<{word}>;
+{decls}
 
 // One block of 2^log2b points of GF(M{q}^2), the block-th of the vector, transformed in the tile:
-// the same butterflies, twiddles and order as the Dif and Dit stages and the square would apply.
+// the same butterflies, twiddles and order as the Dif and Dit stages and the pointwise step would
+// apply.
 fn tail{q}(block: u32, lid: u32) {{
     let b = 1u << prm.log2h;
     let base = block * b;
@@ -339,41 +603,20 @@ fn tail{q}(block: u32, lid: u32) {{
             put{q}(i0 + h, cmul{q}(csub{q}(u, v), w));
         }}
         workgroupBarrier();
-    }}
-    for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
-        put{q}(e, csq{q}(get{q}(e)));
-    }}
-    workgroupBarrier();
-    // Decimation in time, half-size 2^(s - 1) for s = 1 up to log2b.
-    for (var s = 1u; s <= prm.log2h; s = s + 1u) {{
-        let h = 1u << (s - 1u);
-        for (var k = lid; k < b / 2u; k = k + {WORKGROUP}u) {{
-            let j = k & (h - 1u);
-            let i0 = ((k >> (s - 1u)) << s) + j;
-            let t = j << (prm.log2n - s);
-            let w = C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
-            let u = get{q}(i0);
-            let v = cmul{q}(get{q}(i0 + h), w);
-            put{q}(i0, cadd{q}(u, v));
-            put{q}(i0 + h, csub{q}(u, v));
-        }}
-        workgroupBarrier();
-    }}
+    }}{inner}
     for (var e = lid; e < b; e = e + {WORKGROUP}u) {{
         let c = get{q}(e);
         data{q}[2u * (base + e)] = c.re;
         data{q}[2u * (base + e) + 1u] = c.im;
     }}
 }}
-",
-            b0 = if q == "31" { 1 } else { 4 },
-            b1 = if q == "31" { 2 } else { 5 },
-            b2 = if q == "31" { 3 } else { 6 },
+"
         ));
     }
     format!(
-        "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}{tile}{fields}{main}",
-        tile = tile_wgsl(),
+        "{prefix}{tile}{fields}{main}",
+        prefix = prefix(mode),
+        tile = tile_wgsl(mode),
         main = by_workgroup("tail"),
     )
 }
@@ -382,8 +625,26 @@ fn tail{q}(block: u32, lid: u32) {{
 /// the workgroup memory limit counts every declared array (a GF(M31^2) point is 2 words, re and im;
 /// a GF(M61^2) point 4, re low and high, im low and high). `4 2^TAIL_LOG2B` words =
 /// `2^TAIL_LOG2B` GF(M61^2) points = 16 KiB.
-fn tile_wgsl() -> String {
+fn tile_wgsl(mode: Int64Mode) -> String {
     let words = 4u32 << TAIL_LOG2B;
+    if mode == Int64Mode::Emulated {
+        return format!(
+            "
+var<workgroup> tile: array<u32, {words}>;
+fn get31(e: u32) -> C31 {{ return C31(tile[2u * e], tile[2u * e + 1u]); }}
+fn put31(e: u32, c: C31) {{ tile[2u * e] = c.re; tile[2u * e + 1u] = c.im; }}
+fn get61(e: u32) -> C61 {{
+    return C61(W(tile[4u * e], tile[4u * e + 1u]), W(tile[4u * e + 2u], tile[4u * e + 3u]));
+}}
+fn put61(e: u32, c: C61) {{
+    tile[4u * e] = c.re.x;
+    tile[4u * e + 1u] = c.re.y;
+    tile[4u * e + 2u] = c.im.x;
+    tile[4u * e + 3u] = c.im.y;
+}}
+"
+        );
+    }
     format!(
         "
 var<workgroup> tile: array<u32, {words}>;
@@ -425,9 +686,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 }
 
 /// The [`Stage::Dif`] or [`Stage::Dit`] shader: one pass of `m` stages over tiles of strided rows.
-fn head(dit: bool) -> String {
+fn head(dit: bool, mode: Int64Mode) -> String {
     let mut fields = String::new();
-    for (q, word, b0) in [("31", "u32", 1), ("61", "u64", 3)] {
+    for (q, word, b0) in [("31", "u32", 1), ("61", word61(mode), 3)] {
         let (stages, step) = if dit {
             (
                 "for (var s = 1u; s <= m; s = s + 1u)",
@@ -505,8 +766,9 @@ fn head{q}(g: u32, lid: u32) {{
         ));
     }
     format!(
-        "{ENABLE_INT64}{FIELD_WGSL}{ENGINE_WGSL}{tile}{fields}{main}",
-        tile = tile_wgsl(),
+        "{prefix}{tile}{fields}{main}",
+        prefix = prefix(mode),
+        tile = tile_wgsl(mode),
         main = by_workgroup("head"),
     )
 }
@@ -527,12 +789,14 @@ mod tests {
             .map_err(|e| format!("{e:?}"))
     }
 
+    const N: Int64Mode = Int64Mode::Native;
+
     #[test]
-    fn every_stage_validates_with_int64_and_not_without() {
+    fn every_native_stage_validates_with_int64_and_not_without() {
         for stage in Stage::ALL {
-            validates(&stage.source(), true).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
+            validates(&stage.source(N), true).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
             assert!(
-                validates(&stage.source(), false).is_err(),
+                validates(&stage.source(N), false).is_err(),
                 "{} should need int64",
                 stage.name()
             );
@@ -540,9 +804,28 @@ mod tests {
     }
 
     #[test]
-    fn every_stage_binds_what_it_declares() {
+    fn every_emulated_stage_validates_without_int64_and_has_no_64_bit_types() {
         for stage in Stage::ALL {
-            let src = stage.source();
+            let src = stage.source(Int64Mode::Emulated);
+            validates(&src, false).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
+            // Outside comments, no 64-bit type and no directive.
+            let code: String = src
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect();
+            for word in ["u64", "i64", "enable"] {
+                assert!(!code.contains(word), "{}: has {word}", stage.name());
+            }
+        }
+    }
+
+    #[test]
+    fn every_stage_binds_what_it_declares() {
+        for (stage, mode) in Stage::ALL
+            .into_iter()
+            .flat_map(|s| Int64Mode::ALL.map(|m| (s, m)))
+        {
+            let src = stage.source(mode);
             for (i, name) in stage.bindings().iter().enumerate() {
                 let decl = format!("@binding({}) var<storage", i + 1);
                 assert!(
@@ -583,12 +866,47 @@ mod tests {
     }
 
     #[test]
+    fn every_stage_fits_the_default_storage_buffer_limit() {
+        let limit = wgpu::Limits::default().max_storage_buffers_per_shader_stage as usize;
+        for stage in Stage::ALL {
+            assert!(stage.bindings().len() <= limit, "{}", stage.name());
+            assert_eq!(
+                stage.source(N).matches("var<storage").count(),
+                stage.bindings().len(),
+                "{} declares other storage buffers than it binds",
+                stage.name()
+            );
+        }
+        assert_eq!(
+            Stage::TailMul.bindings().len(),
+            limit,
+            "TailMul uses all eight"
+        );
+    }
+
+    #[test]
+    fn the_tails_differ_only_where_they_should() {
+        let (sq, fwd, mul) = (
+            Stage::Tail.source(N),
+            Stage::TailFwd.source(N),
+            Stage::TailMul.source(N),
+        );
+        assert!(sq.contains("csq31(get31(e))") && sq.contains("csq61(get61(e))"));
+        assert!(!fwd.contains("put31(e, csq31"));
+        assert!(!fwd.contains("inv31") && !fwd.contains("Decimation in time"));
+        assert!(
+            mul.contains("other31[2u * (base + e)]") && mul.contains("other61[2u * (base + e)]")
+        );
+        assert!(!mul.contains("put31(e, csq31"));
+    }
+
+    #[test]
     fn the_tail_fits_the_default_workgroup_memory() {
         let words = 4u64 << TAIL_LOG2B;
         assert!(4 * words <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
         assert!(
             Stage::Tail
-                .source()
+                .source(N)
                 .contains(&format!("array<u32, {words}>"))
         );
     }
@@ -597,7 +915,7 @@ mod tests {
     fn the_carry_chunk_is_the_cpu_twins() {
         assert!(
             Stage::Carry1
-                .source()
+                .source(N)
                 .contains(&format!("{}u", crate::arith::mersenne::CARRY_CHUNK))
         );
     }

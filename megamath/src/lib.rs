@@ -26,8 +26,10 @@
 //!   [`kernel::limb_ops`] generates embeddable WGSL for multi-limb multiply/add/subtract, and
 //!   [`kernel::multiply`] the stage kernels of the huge multiply that [`executor::gpu::hugemul`] runs.
 //!   [`kernel::mersenne`] holds the stages of the Mersenne engine, [`executor::gpu::mersenne`]
-//!   ([`executor::gpu::mersenne::MersenneEngine`]) runs them with the number resident on the GPU (native
-//!   only, needs `SHADER_INT64`; measured only on an NVIDIA GPU).
+//!   ([`executor::gpu::mersenne::MersenneEngine`]) runs them with the number resident on the GPU
+//!   (measured only on an NVIDIA GPU). Both use `SHADER_INT64` where the device has it and emulate
+//!   64-bit integers with pairs of `u32` where it does not ([`kernel::Int64Mode`]), so they also run
+//!   in a browser.
 //! - [`tune`] and [`validate`]: choosing the fastest kernel shape for an adapter and checking it
 //!   against known answers.
 //! - [`policy`]: [`policy::Hybrid`], GPU first with CPU re-checks and fallback on device loss.

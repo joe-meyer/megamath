@@ -12,6 +12,7 @@
 //! - [`HugeInt`] is the owned value, with conversions from and to `u32`, `u64`, `i64`, limb slices,
 //!   `BigUint` and `BigInt`, and `*` through the same ladder.
 
+pub mod check;
 pub mod karatsuba;
 pub mod limbs;
 pub mod ntt;

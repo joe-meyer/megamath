@@ -4,13 +4,17 @@ mod common;
 use megamath::arith::hugeint::ntt;
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::hugemul::HugeMul;
+use megamath::kernel::Int64Mode;
 use megamath::kernel::multiply::requires;
 use megamath::scheme::Caps;
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
 
 fn open(what: &str) -> Option<(Gpu, HugeMul)> {
-    let gpu = common::open_gpu_caps(&format!("huge multiply {what}"), requires())?;
+    let gpu = common::open_gpu_caps(
+        &format!("huge multiply {what}"),
+        requires(Int64Mode::Native),
+    )?;
     let mul = pollster::block_on(HugeMul::new_async(&gpu)).expect("compile the stages");
     Some((gpu, mul))
 }
@@ -91,6 +95,91 @@ fn products_match_num_bigint_at_every_boundary_size() {
             check(&gpu, &mul, &x, &y, &format!("kind {kind}"));
         }
     }
+}
+
+/// The emulated form (pairs of `u32`, what a browser runs) gives the native form's products exactly,
+/// and `num-bigint`'s, at sizes with no head pass, one and two, including the longest carry chains;
+/// the device's default form is the native one.
+#[test]
+fn emulated_products_match_native_and_num_bigint() {
+    let Some((gpu, native)) = open("emulated against native") else {
+        return;
+    };
+    assert_eq!(native.int64_mode(), Int64Mode::Native);
+    let emulated = pollster::block_on(HugeMul::new_in_async(&gpu, Int64Mode::Emulated))
+        .expect("compile the emulated stages");
+    assert_eq!(emulated.int64_mode(), Int64Mode::Emulated);
+    let mut rng = XorShift64::new(76);
+    for (la, lb) in [
+        (1usize, 1usize),
+        (5, 3),
+        (33, 70),
+        (1024, 1025),
+        (5000, 3000),
+        (70_000, 65_536),
+        (300_000, 262_145),
+    ] {
+        for kind in 0..6 {
+            let (a, b) = (operand(&mut rng, la, kind), operand(&mut rng, lb, kind + 1));
+            let want = pollster::block_on(native.mul_limbs_async(&gpu, &a, &b)).expect("native");
+            let got = pollster::block_on(emulated.mul_limbs_async(&gpu, &a, &b)).expect("emulated");
+            assert!(
+                got == want,
+                "{la}x{lb} kind {kind}: emulated differs from native"
+            );
+            if la <= 70_000 {
+                assert!(
+                    got == expected(&a, &b),
+                    "{la}x{lb} kind {kind}: against num-bigint"
+                );
+            }
+        }
+    }
+}
+
+/// With the residue check on, right products come back unchanged at sizes with and without head
+/// passes, including the longest carry chains.
+#[test]
+fn checked_products_match_num_bigint() {
+    let Some((gpu, mul)) = open("checked products") else {
+        return;
+    };
+    let mul = mul.with_check(true);
+    assert!(mul.checks());
+    let mut rng = XorShift64::new(74);
+    for (la, lb) in [
+        (1usize, 1usize),
+        (33, 70),
+        (1000, 1000),
+        (5000, 3000),
+        (70_000, 65_536),
+    ] {
+        for kind in 0..3 {
+            let (a, b) = (operand(&mut rng, la, kind), operand(&mut rng, lb, kind + 1));
+            check(&gpu, &mul, &a, &b, &format!("checked kind {kind}"));
+        }
+    }
+}
+
+/// A product corrupted after the GPU computed it (one flipped bit, as a faulty device or transfer
+/// would) is an error with the check on, and comes back wrong with it off; the corruption is
+/// one-shot, so the next product is right either way.
+#[test]
+fn the_residue_check_catches_a_corrupted_product() {
+    let Some((gpu, mul)) = open("corrupted product") else {
+        return;
+    };
+    let mut rng = XorShift64::new(75);
+    let (a, b) = (operand(&mut rng, 4000, 5), operand(&mut rng, 3000, 5));
+    let want = expected(&a, &b);
+    mul.corrupt_next_product();
+    let wrong = pollster::block_on(mul.mul_limbs_async(&gpu, &a, &b)).expect("unchecked");
+    assert_ne!(wrong, want, "the hook corrupts the product");
+    let mul = mul.with_check(true);
+    mul.corrupt_next_product();
+    let err = pollster::block_on(mul.mul_limbs_async(&gpu, &a, &b)).unwrap_err();
+    assert!(err.contains("residue check"), "{err}");
+    check(&gpu, &mul, &a, &b, "after a caught corruption");
 }
 
 #[test]
@@ -193,20 +282,26 @@ fn a_product_longer_than_the_device_can_transform_is_refused_with_the_limit() {
 }
 
 #[test]
-fn a_device_without_int64_is_refused_with_a_reason() {
+fn a_device_without_int64_runs_the_emulated_form_and_refuses_the_native_one() {
     // Only meaningful on an adapter that lacks SHADER_INT64 (for instance DX12 on the AMD card the
-    // project is developed on, MEGAMATH_BACKEND=Dx12); elsewhere there is nothing to refuse.
-    let Some(gpu) = common::open_gpu_caps("huge multiply refusal", Caps::default()) else {
+    // project is developed on, MEGAMATH_BACKEND=Dx12); elsewhere the emulated form is tested against
+    // the native one above.
+    let Some(gpu) = common::open_gpu_caps("huge multiply without int64", Caps::default()) else {
         return;
     };
     if gpu.has_int64 {
         eprintln!("adapter has SHADER_INT64: nothing to refuse");
         return;
     }
-    let err = pollster::block_on(HugeMul::new_async(&gpu))
+    let err = pollster::block_on(HugeMul::new_in_async(&gpu, Int64Mode::Native))
         .err()
         .expect("must refuse");
     assert!(err.contains("int64"), "{err}");
+    let mul = pollster::block_on(HugeMul::new_async(&gpu)).expect("the emulated form");
+    assert_eq!(mul.int64_mode(), Int64Mode::Emulated);
+    let mut rng = XorShift64::new(77);
+    let (a, b) = (operand(&mut rng, 5000, 0), operand(&mut rng, 3000, 3));
+    check(&gpu, &mul, &a, &b, "emulated on a device without int64");
 }
 
 /// Residue of the limbs modulo `m` (`m` below 2^64): `sum limb_i 2^(32 i) mod m`.

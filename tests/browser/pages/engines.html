@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>megamath huge multiply and Mersenne engine in the browser</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; max-width: 980px; }
+  pre { background: #f4f4f4; padding: 10px; overflow: auto; white-space: pre-wrap; }
+  @media (prefers-color-scheme: dark) { body { background: #111; color: #ddd; } pre { background: #1c1c1c; } }
+</style>
+</head>
+<body>
+<h3>megamath huge multiply and Mersenne engine on WebGPU</h3>
+<p>Runs the GPU huge multiply and the GPU Mersenne engine (<code>megamath</code>, compiled to wasm by
+<code>megamath-wasm</code>) on this browser's WebGPU, where they use their emulated 64-bit form, and checks every
+result against BigInt: products of random and all-ones operands, squarings and products modulo <code>2^p - 1</code>, and
+the Gerbicz-Li checked probable-prime test on known Mersenne primes and composites. Needs <code>pkg/</code>, built as
+described in tests/browser/README.md. Query: <code>?big=1</code> adds a larger product (a million limbs each) and
+<code>M44497</code>. Results are also in <code>window.__engines</code>.</p>
+<pre id="out">starting...</pre>
+<script type="module">
+import init, { Engine } from "./pkg/megamath_wasm.js";
+
+const out = document.getElementById("out");
+const lines = [];
+const log = (s) => { lines.push(s); out.textContent = lines.join("\n"); };
+const q = new URLSearchParams(location.search);
+const big = q.get("big") === "1";
+window.__engines = { done: false, ok: false, adapter: null, mode: null, runs: [], error: null };
+
+// ---- BigInt oracle (nothing here is shared with the Rust code) ----
+function rnd(bits) {
+  // getRandomValues gives at most 65,536 bytes a call; hex digits build the BigInt in one parse.
+  const nb = Math.ceil(bits / 8), a = new Uint8Array(nb);
+  for (let i = 0; i < nb; i += 65536) crypto.getRandomValues(a.subarray(i, Math.min(nb, i + 65536)));
+  let h = "";
+  for (const b of a) h += b.toString(16).padStart(2, "0");
+  return BigInt("0x0" + h) & ((1n << BigInt(bits)) - 1n);
+}
+const ones = (bits) => (1n << BigInt(bits)) - 1n;
+const hex = (v) => v.toString(16);
+const big_ = (h) => BigInt("0x" + h);
+// Reduction modulo 2^p - 1 by folding (2^p = 1), fast for BigInt.
+function modM(v, p) {
+  const P = BigInt(p), m = ones(p);
+  while (v > m) v = (v & m) + (v >> P);
+  return v === m ? 0n : v;
+}
+
+let allOk = true;
+function record(run, ok) {
+  run.ok = ok;
+  window.__engines.runs.push(run);
+  if (!ok) allOk = false;
+}
+
+try {
+  if (!navigator.gpu) throw new Error("this browser has no WebGPU (navigator.gpu is undefined)");
+  await init();
+  const engine = await Engine.open();
+  window.__engines.adapter = engine.describe();
+  window.__engines.mode = engine.huge_mul_mode();
+  log("adapter: " + window.__engines.adapter);
+  log("64-bit arithmetic: " + window.__engines.mode);
+
+  // ---- huge multiply ----
+  const limbs = [[1, 1], [5, 3], [33, 70], [1024, 1025], [5000, 3000], [70000, 65536]];
+  if (big) limbs.push([1000000, 1000000]);
+  for (const [la, lb] of limbs) {
+    for (const kind of ["random", "all ones"]) {
+      const a = kind === "random" ? rnd(32 * la) | 1n : ones(32 * la);
+      const b = kind === "random" ? rnd(32 * lb) | 1n : ones(32 * lb);
+      const t0 = performance.now();
+      const got = big_(await engine.huge_mul_hex(hex(a), hex(b), true));
+      const ms = Math.round(performance.now() - t0);
+      const ok = got === a * b;
+      record({ what: "huge multiply", la, lb, kind, ms }, ok);
+      log(`multiply ${la} x ${lb} limbs (${kind}): ${ok ? "ok" : "MISMATCH"}, ${ms} ms (includes compile)`);
+    }
+  }
+
+  // ---- Mersenne engine: squarings and products against BigInt ----
+  const K = 5;
+  for (const p of [89, 521, 4423, 86243]) {
+    const x = modM(rnd(p), p), d = modM(rnd(p), p);
+    const t0 = performance.now();
+    const [sq, prod] = (await engine.mersenne_square_mul_hex(p, hex(x), hex(d), K)).map(big_);
+    const ms = Math.round(performance.now() - t0);
+    let want = x;
+    for (let i = 0; i < K; i++) want = modM(want * want, p);
+    const ok = sq === want && prod === modM(d * x, p);
+    record({ what: "mersenne square and multiply", p, k: K, ms }, ok);
+    log(`M${p}: ${K} squarings and a product ${ok ? "ok" : "MISMATCH"}, ${ms} ms (includes compile)`);
+  }
+
+  // ---- Mersenne engine: the checked probable-prime test ----
+  const prps = [[521, true], [523, false], [1279, true], [2203, true], [4423, true], [9689, true], [9691, false]];
+  if (big) prps.push([44497, true]);
+  for (const [p, prime] of prps) {
+    const t0 = performance.now();
+    const [res, ver, err] = await engine.mersenne_prp3(p, 100, 4);
+    const ms = Math.round(performance.now() - t0);
+    const ok = (big_(res) === 9n) === prime && Number(err) === 0;
+    record({ what: "mersenne prp3 checked", p, prime, verifications: Number(ver), errors: Number(err), ms }, ok);
+    log(`M${p}: residue ${res.length > 12 ? res.slice(0, 12) + "..." : res} (${prime ? "prime" : "composite"}), ` +
+        `${ver} verifications, ${err} errors: ${ok ? "ok" : "WRONG"}, ${ms} ms`);
+  }
+
+  window.__engines.ok = allOk;
+  log(allOk ? "PASS: every result equals the BigInt oracle" : "FAIL");
+} catch (e) {
+  window.__engines.error = String(e && e.message || e);
+  log("ERROR: " + window.__engines.error);
+}
+window.__engines.done = true;
+</script>
+</body>
+</html>

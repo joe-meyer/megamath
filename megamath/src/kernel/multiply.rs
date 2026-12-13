@@ -1,13 +1,15 @@
 //! WGSL for the huge multiply: the stage kernels of the three-prime number-theoretic transform
 //! ([`crate::arith::hugeint::ntt`] is the CPU twin of every arithmetic step) and the carry resolve.
 //!
-//! All stages are native-only: the modular product is one `u64` product, so a device needs
-//! `SHADER_INT64` ([`requires`]). Every stage is one compute entry point `main` over bind group 0 with
+//! The modular product is one 32 x 32 -> 64 product and the reconstruction sums three-word values, so
+//! every stage comes in two forms ([`Int64Mode`]): with `u64` (`SHADER_INT64`, native only) and with
+//! pairs of `u32` (no optional feature, browsers included), which compute the same words. Every stage is one compute entry point `main` over bind group 0 with
 //! workgroups of [`WORKGROUP`] invocations; a dispatch may be two-dimensional (the host splits more
 //! than 65,535 workgroups over `x` and `y`), and a kernel recovers its linear index from
 //! `global_invocation_id` and `num_workgroups`. Binding 0 is always the stage's uniform parameters;
 //! the layout of each parameter block is documented on its stage and mirrored by the runner.
 
+use super::{Int64Mode, wide_wgsl};
 use crate::scheme::Caps;
 
 /// Invocations per workgroup in every stage.
@@ -49,12 +51,10 @@ pub fn head_passes(log2n: u32) -> Vec<(u32, u32)> {
 /// Positions one invocation handles in the carry stages.
 pub const CARRY_CHUNK: u32 = 64;
 
-/// What the stages need from the device.
-pub fn requires() -> Caps {
-    Caps {
-        subgroups: false,
-        int64: true,
-    }
+/// What the stages need from the device in `mode`: `SHADER_INT64` for [`Int64Mode::Native`], nothing
+/// for [`Int64Mode::Emulated`].
+pub fn requires(mode: Int64Mode) -> Caps {
+    mode.requires()
 }
 
 /// Words in the parameter block of the transform stages ([`Stage::Load`], [`Stage::Dif`],
@@ -173,8 +173,9 @@ impl Stage {
         matches!(self, Stage::Dif | Stage::Dit | Stage::Tail)
     }
 
-    /// The complete shader source of the stage. It starts with `enable wgpu_int64;`.
-    pub fn source(self) -> String {
+    /// The complete shader source of the stage in `mode`. In [`Int64Mode::Native`] it starts with
+    /// `enable wgpu_int64;`; in [`Int64Mode::Emulated`] it uses no optional feature.
+    pub fn source(self, mode: Int64Mode) -> String {
         let body = match self {
             Stage::Load => ntt_stage(
                 "@group(0) @binding(1) var<storage, read> src_a: array<u32>;
@@ -205,9 +206,74 @@ impl Stage {
             Stage::CarryScan => format!("{CARRY_HEADER}{CARRY_SCAN_BODY}"),
             Stage::CarryApply => format!("{CARRY_HEADER}{CARRY_APPLY_BODY}"),
         };
-        format!("{}{body}", super::ENABLE_INT64)
+        match mode {
+            Int64Mode::Native => format!("{}{body}", super::ENABLE_INT64),
+            Int64Mode::Emulated => {
+                let mut src = body;
+                for (native, emulated) in EMULATED {
+                    src = src.replace(native, emulated);
+                }
+                format!("{}{src}", wide_wgsl())
+            }
+        }
     }
 }
+
+/// The only 64-bit code of the stages, as `(native, emulated)`: each native snippet is replaced by
+/// its twin on `W = vec2<u32>` (`kernel::wide_wgsl`), which computes the same values. The Montgomery
+/// product in [`header`]: `t + m p < 2^64`, so its high word is the quotient. The same in the CRT
+/// stage. The CRT's three-word sum. The carry-free totals of the CRT's positions.
+const EMULATED: [(&str, &str); 4] = [
+    (
+        "    let t = u64(a) * u64(b);
+    let m = u32(t) * mninv;
+    var u = u32((t + u64(m) * u64(mp)) >> 32u);",
+        "    let t = wmul(a, b);
+    let m = t.x * mninv;
+    var u = wadd(t, wmul(m, mp)).y;",
+    ),
+    (
+        "    let t = u64(a) * u64(b);
+    let m = u32(t) * ninv;
+    var u = u32((t + u64(m) * u64(p)) >> 32u);",
+        "    let t = wmul(a, b);
+    let m = t.x * ninv;
+    var u = wadd(t, wmul(m, p)).y;",
+    ),
+    (
+        "    let mask = u64(0xffffffffu);
+    let low = u64(v0) + u64(prm.p0) * u64(v1);
+    let a = u64(prm.p01lo) * u64(v2);
+    let b = u64(prm.p01hi) * u64(v2);
+    let a1 = (a >> 32u) + (b & mask);
+    let a2 = (b >> 32u) + (a1 >> 32u);
+    let s0 = (a & mask) + (low & mask);
+    let s1 = (a1 & mask) + (low >> 32u) + (s0 >> 32u);
+    return vec3<u32>(u32(s0), u32(s1), u32(a2 + (s1 >> 32u)));",
+        "    let low = wadd(W(v0, 0u), wmul(prm.p0, v1));
+    let a = wmul(prm.p01lo, v2);
+    let b = wmul(prm.p01hi, v2);
+    let a1 = wadd(W(a.y, 0u), W(b.x, 0u));
+    let a2 = b.y + a1.y;
+    let s0 = wadd(W(a.x, 0u), W(low.x, 0u));
+    let s1 = wadd(wadd(W(a1.x, 0u), W(low.y, 0u)), W(s0.y, 0u));
+    return vec3<u32>(s0.x, s1.x, a2 + s1.y);",
+    ),
+    (
+        "        let s_m = u64(x0.x) + u64(x1.y) + u64(x2.z);
+        let s_prev = u64(x1.x) + u64(x2.y) + u64(x3.z);
+        // Position m receives the low word of S_m and the high part of S_(m-1).
+        let total = u64(u32(s_m)) + (s_prev >> 32u);
+        l[m] = u32(total);
+        if ((total >> 32u) != u64(0u)) {",
+        "        let s_m = wadd(wadd(W(x0.x, 0u), W(x1.y, 0u)), W(x2.z, 0u));
+        let s_prev = wadd(wadd(W(x1.x, 0u), W(x2.y, 0u)), W(x3.z, 0u));
+        // Position m receives the low word of S_m and the high part of S_(m-1).
+        let total = wadd(W(s_m.x, 0u), W(s_prev.y, 0u));
+        l[m] = total.x;
+        if (total.y != 0u) {",
+    ),
+];
 
 /// The names of the six transform buffers: `a0, a1, a2, b0, b1, b2` (transform `g` is `NAMES[g]`).
 const NAMES: [&str; 6] = ["a0", "a1", "a2", "b0", "b1", "b2"];
@@ -711,7 +777,31 @@ mod tests {
     #[test]
     fn every_stage_validates_with_int64() {
         for stage in Stage::ALL {
-            validates(&stage.source(), true).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
+            validates(&stage.source(N), true).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
+        }
+    }
+
+    const N: Int64Mode = Int64Mode::Native;
+
+    #[test]
+    fn every_emulated_stage_validates_without_int64_and_has_no_64_bit_types() {
+        for (native, _) in EMULATED {
+            assert!(
+                Stage::ALL.iter().any(|s| s.source(N).contains(native)),
+                "a native snippet the emulated form replaces is gone: {native}"
+            );
+        }
+        for stage in Stage::ALL {
+            let src = stage.source(Int64Mode::Emulated);
+            validates(&src, false).unwrap_or_else(|e| panic!("{}: {e}", stage.name()));
+            // Outside comments, no 64-bit type and no directive.
+            let code: String = src
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect();
+            for word in ["u64", "i64", "enable"] {
+                assert!(!code.contains(word), "{}: has {word}", stage.name());
+            }
         }
     }
 
@@ -723,7 +813,7 @@ mod tests {
                 Stage::CarryChunks | Stage::CarryScan | Stage::CarryApply
             );
             assert_eq!(
-                validates(&stage.source(), false).is_err(),
+                validates(&stage.source(N), false).is_err(),
                 needs,
                 "{}",
                 stage.name()
@@ -758,7 +848,7 @@ mod tests {
     fn the_transform_stages_fit_the_default_binding_limits() {
         let limits = wgpu::Limits::default();
         for stage in Stage::ALL {
-            let src = stage.source();
+            let src = stage.source(N);
             let storage = src.matches("var<storage").count() as u32;
             assert!(
                 storage <= limits.max_storage_buffers_per_shader_stage,
@@ -803,13 +893,14 @@ mod tests {
         assert_eq!(2 << TAIL_LOG2B, TILE_WORDS);
         assert!(
             Stage::Tail
-                .source()
+                .source(N)
                 .contains(&format!("array<u32, {TILE_WORDS}>"))
         );
     }
 
     #[test]
-    fn requires_int64_only() {
-        assert!(requires().int64 && !requires().subgroups);
+    fn native_requires_int64_only_and_emulated_nothing() {
+        assert!(requires(N).int64 && !requires(N).subgroups);
+        assert!(!requires(Int64Mode::Emulated).int64 && !requires(Int64Mode::Emulated).subgroups);
     }
 }

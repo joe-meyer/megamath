@@ -281,42 +281,78 @@ impl Ibdwt {
     /// One squaring modulo `2^p - 1`, in place, through the same stages as the GPU: weight and load,
     /// forward transform, square, inverse transform, unweight, CRT, the two carry passes.
     pub fn square(&self, words: &mut [i32], t31: &Twiddles, t61: &Twiddles) -> Result<(), String> {
-        let half = self.n() / 2;
-        if words.len() != self.n() {
+        self.product(words, None, t31, t61)
+    }
+
+    /// One product `a <- a b mod 2^p - 1`, in place, through the same stages as the GPU's multiply:
+    /// `b` weighted, loaded and forward-transformed (the GPU's `TailFwd` path), `a` the same, the
+    /// pointwise product (`TailMul`), then the inverse transform, unweight, CRT and carries as in
+    /// [`Ibdwt::square`]. `b` must be balanced words of this transform.
+    pub fn mul(
+        &self,
+        a: &mut [i32],
+        b: &[i32],
+        t31: &Twiddles,
+        t61: &Twiddles,
+    ) -> Result<(), String> {
+        self.product(a, Some(b), t31, t61)
+    }
+
+    /// The weighted field vector of `words` in `f`, forward-transformed (bit-reversed order).
+    fn transformed(&self, f: Mersenne, words: &[i32], t: &Twiddles) -> Vec<Complex> {
+        let mut a: Vec<Complex> = words
+            .iter()
+            .enumerate()
+            .map(|(j, &d)| (f.shl(to_field(f, d), self.weight_shift(f, j)), 0))
+            .collect();
+        forward(f, &mut a, &t.forward, self.log2n);
+        a
+    }
+
+    /// `words <- words * other` (`other = None`: the square), through the transform.
+    fn product(
+        &self,
+        words: &mut [i32],
+        other: Option<&[i32]>,
+        t31: &Twiddles,
+        t61: &Twiddles,
+    ) -> Result<(), String> {
+        let (n, half) = (self.n(), self.n() / 2);
+        let what = if other.is_some() { "mul" } else { "square" };
+        if words.len() != n || other.is_some_and(|b| b.len() != n) {
             return Err(format!(
-                "square: {} words, but the transform has {} points",
+                "{what}: {} and {} words, but the transform has {n} points",
                 words.len(),
-                self.n()
+                other.map_or(words.len(), <[i32]>::len)
             ));
         }
         if [t31, t61]
             .iter()
             .any(|t| t.forward.len() != half || t.inverse.len() != half)
         {
-            return Err(format!("square: twiddle tables must have {half} entries"));
+            return Err(format!("{what}: twiddle tables must have {half} entries"));
         }
         let mut residues = [Vec::new(), Vec::new()];
         for (slot, (f, t)) in residues.iter_mut().zip([(M31, t31), (M61, t61)]) {
-            let mut a: Vec<Complex> = words
-                .iter()
-                .enumerate()
-                .map(|(j, &d)| (f.shl(to_field(f, d), self.weight_shift(f, j)), 0))
-                .collect();
-            forward(f, &mut a, &t.forward, self.log2n);
-            for x in a.iter_mut() {
-                *x = f.csq(*x);
+            let mut a = self.transformed(f, words, t);
+            match other {
+                None => a.iter_mut().for_each(|x| *x = f.csq(*x)),
+                Some(b) => {
+                    let b = self.transformed(f, b, t);
+                    a.iter_mut().zip(b).for_each(|(x, y)| *x = f.cmul(*x, y));
+                }
             }
             inverse(f, &mut a, &t.inverse, self.log2n);
             *slot = a
                 .iter()
                 .enumerate()
                 .map(|(j, x)| {
-                    debug_assert_eq!(x.1, 0, "the square of real words is real");
+                    debug_assert_eq!(x.1, 0, "the product of real words is real");
                     f.shl(x.0, self.unweight_shift(f, j))
                 })
                 .collect::<Vec<u64>>();
         }
-        let values: Vec<(i64, i64)> = (0..self.n())
+        let values: Vec<(i64, i64)> = (0..n)
             .map(|j| crt(residues[0][j], residues[1][j]))
             .collect();
         self.carry(&values, words)
