@@ -21,12 +21,18 @@
 //! longer is an error naming the limit. Device memory is about `8 n` words for a transform of `n`
 //! points (about 1.07 GB at `n = 2^25`). That total is not checked up front, only the binding and
 //! buffer sizes: an allocation the device refuses comes back as an `Err` (the buffers are created
-//! under error scopes), but that path was not run on a small-memory adapter. Needs `SHADER_INT64`.
+//! under error scopes), but that path was not run on a small-memory adapter.
+//!
+//! The stages use `SHADER_INT64` where the device has it and pairs of 32-bit words where it does not
+//! ([`Int64Mode`]), so the multiply also runs under WebGPU in a browser; both forms give the same
+//! product. [`HugeMul::new_async`] picks the faster form, [`HugeMul::new_in_async`] a given one.
 
 use super::compute::Program;
 use super::{Gpu, guarded};
+use crate::arith::hugeint::check::product_residues_agree;
 use crate::arith::hugeint::ntt::{self, Garner, PRIMES};
 use crate::arith::hugeint::{HugeInt, Thresholds};
+use crate::kernel::Int64Mode;
 use crate::kernel::multiply::{
     CARRY_CHUNK, PARAM_WORDS, Stage, TAIL_LOG2B, TILE_WORDS, WORKGROUP, head_passes, requires,
     twiddle_tables,
@@ -48,6 +54,13 @@ pub struct HugeMul {
     stages: Vec<(Stage, Program)>,
     /// The plan of the last product size, taken out by a multiply while it runs.
     cached: Mutex<Option<Plan>>,
+    /// How the stages do their 64-bit arithmetic.
+    mode: Int64Mode,
+    /// Check every GPU product by residues ([`HugeMul::with_check`]).
+    check: bool,
+    /// Test only: flip one bit of the next GPU product before it is checked and returned.
+    #[cfg(feature = "fault-injection")]
+    corrupt_next: std::sync::atomic::AtomicBool,
 }
 
 /// A recorded dispatch: the stage, the bindings after the parameters, the parameter slot and the
@@ -94,12 +107,20 @@ fn grid(threads: u64) -> (u32, u32) {
 }
 
 impl HugeMul {
-    /// Compiles the stages. An error when the device lacks `SHADER_INT64`.
+    /// Compiles the stages in the faster form the device runs ([`Int64Mode::for_caps`]: native 64-bit
+    /// integers with `SHADER_INT64`, emulated ones otherwise, as in every browser).
     pub async fn new_async(gpu: &Gpu) -> Result<HugeMul, String> {
-        let missing = gpu.caps().missing(requires());
+        Self::new_in_async(gpu, Int64Mode::for_caps(gpu.caps())).await
+    }
+
+    /// Compiles the stages in `mode`. An error when the device cannot run it ([`Int64Mode::Native`]
+    /// without `SHADER_INT64`).
+    pub async fn new_in_async(gpu: &Gpu, mode: Int64Mode) -> Result<HugeMul, String> {
+        let missing = gpu.caps().missing(requires(mode));
         if !missing.is_empty() {
             return Err(format!(
-                "the huge multiply needs {}, which the adapter lacks",
+                "the huge multiply in {} needs {}, which the adapter lacks",
+                mode.name(),
                 missing.join(" and ")
             ));
         }
@@ -108,7 +129,7 @@ impl HugeMul {
             let program = Program::compile_with_async(
                 gpu,
                 stage.name(),
-                stage.source(),
+                stage.source(mode),
                 !stage.writes_workgroup_memory_first(),
             )
             .await?;
@@ -117,7 +138,41 @@ impl HugeMul {
         Ok(HugeMul {
             stages,
             cached: Mutex::new(None),
+            mode,
+            check: false,
+            #[cfg(feature = "fault-injection")]
+            corrupt_next: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Turns the residue check on or off (off by default). With it on, every product the GPU
+    /// computes is checked on the host before it is returned:
+    /// [`crate::arith::hugeint::check::product_residues_agree`] compares it with the operands modulo
+    /// `2^64 - 1` and `2^61 - 1`, one linear pass over the limbs (against the `n log n` multiply and
+    /// the read-back it already pays). A product that fails is an `Err` naming the check, never a
+    /// wrong value; a wrong product passes only if its error is a multiple of both moduli. Products
+    /// [`HugeMul::mul_auto_async`] leaves on the CPU are not checked.
+    pub fn with_check(mut self, on: bool) -> HugeMul {
+        self.check = on;
+        self
+    }
+
+    /// How the stages do their 64-bit arithmetic.
+    pub fn int64_mode(&self) -> Int64Mode {
+        self.mode
+    }
+
+    /// Whether the residue check is on ([`HugeMul::with_check`]).
+    pub fn checks(&self) -> bool {
+        self.check
+    }
+
+    /// Test only: flip one bit of the next product the GPU computes, after it is read back and before
+    /// the residue check, as a faulty device would.
+    #[cfg(feature = "fault-injection")]
+    pub fn corrupt_next_product(&self) {
+        self.corrupt_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The most limbs a product (`la + lb`) can have on this device: the largest power of two whose
@@ -208,9 +263,28 @@ impl HugeMul {
             ));
         }
         gpu.check_health()?;
-        self.run(gpu, a, b, (width - 1).next_power_of_two().max(2))
+        #[allow(unused_mut)]
+        let mut product = self
+            .run(gpu, a, b, (width - 1).next_power_of_two().max(2))
             .await
-            .map_err(|e| gpu.explain(e))
+            .map_err(|e| gpu.explain(e))?;
+        #[cfg(feature = "fault-injection")]
+        if self
+            .corrupt_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let k = product.len() / 2;
+            product[k] ^= 1 << 7;
+        }
+        if self.check && !product_residues_agree(a, b, &product) {
+            return Err(format!(
+                "the GPU product of {} by {} limbs failed its residue check (modulo 2^64 - 1 and \
+                 2^61 - 1): the device computed it wrongly",
+                a.len(),
+                b.len()
+            ));
+        }
+        Ok(product)
     }
 
     async fn run(&self, gpu: &Gpu, a: &[u32], b: &[u32], n: usize) -> Result<Vec<u32>, String> {

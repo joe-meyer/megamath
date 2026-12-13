@@ -13,13 +13,20 @@
 //! Limits: `p` from 64 to about 2.6e8 (a transform of at most 2^23 points, so one GF(M61^2) vector fits
 //! one 128 MiB storage binding; checked up to 2^23 points, see `tests/mersenne_engine.rs`). Device memory
 //! is about 56.5 `n` bytes in all (words 4, the two field vectors 8 and 16, the four twiddle tables
-//! 4 + 4 + 8 + 8 = 24, staging 4, the carries 0.5, per point).
-//! Needs `SHADER_INT64`.
+//! 4 + 4 + 8 + 8 = 24, staging 4, the carries 0.5, per point); the Gerbicz-Li state of
+//! [`MersenneEngine::enable_check_async`] adds about 36 `n` (three word vectors and a second pair of
+//! field vectors). [`prp3_checked_async`] runs the probable-prime test under that check.
+//!
+//! The stages do their 64-bit arithmetic with `SHADER_INT64` where the device has it and with pairs of
+//! 32-bit words where it does not ([`Int64Mode`]), so the engine also runs under WebGPU in a browser;
+//! the two forms give the same words bit for bit. [`MersenneEngine::new_async`] picks the device's
+//! faster form, [`MersenneEngine::new_in_async`] a given one.
 
 use super::compute::Program;
 use super::{Gpu, guarded};
 use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, crt_inverse};
+use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{PARAM_BYTES, Stage, TAIL_LOG2B, WORKGROUP, head_passes, requires};
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
@@ -85,6 +92,26 @@ struct Buffers {
     staging_flag: wgpu::Buffer,
 }
 
+/// The Gerbicz-Li state and its recorded dispatches ([`MersenneEngine::enable_check_async`]).
+struct Check {
+    /// The check product `D`, balanced words.
+    check: wgpu::Buffer,
+    /// A scratch copy of `D` that the verification squares.
+    aux: wgpu::Buffer,
+    /// The words of 3 (the test's base), uploaded once. Held with the engine; only the recorded
+    /// dispatches use it, as they do `g31` and `g61`.
+    _three: wgpu::Buffer,
+    /// The second operand of a multiply, fully forward-transformed.
+    _g31: wgpu::Buffer,
+    _g61: wgpu::Buffer,
+    /// `aux <- aux^2`, the same dispatches as a squaring of the state.
+    square_aux: Vec<Recorded>,
+    /// `D <- D x`.
+    mul_check: Vec<Recorded>,
+    /// `aux <- 3 aux`.
+    mul_aux_three: Vec<Recorded>,
+}
+
 /// Repeated squarings modulo one Mersenne number, resident on one device. Made by
 /// [`MersenneEngine::new_async`]; it belongs to that [`Gpu`] and, after any error other than a refused
 /// argument, refuses further work (its buffers are then in an unknown state).
@@ -93,7 +120,214 @@ pub struct MersenneEngine {
     t: Ibdwt,
     b: Buffers,
     iteration: Vec<Recorded>,
+    /// Everything the dispatches need to be recorded again on other buffers.
+    plan: Plan,
+    check: Option<Check>,
+    mode: Int64Mode,
     failed: bool,
+}
+
+/// The compiled stages, parameter slots and grids, kept to record more dispatch sequences later.
+struct Plan {
+    programs: Vec<(Stage, Program)>,
+    full_slot: (u64, u64),
+    pass_slots: Vec<(u64, u64)>,
+    tail_slot: (u64, u64),
+    chunk_slot: (u64, u64),
+    grids: Grids,
+}
+
+#[derive(Clone, Copy)]
+struct Grids {
+    full: (u32, u32),
+    tiles: (u32, u32),
+    blocks: (u32, u32),
+    per_chunk: (u32, u32),
+}
+
+impl Plan {
+    fn program(&self, s: Stage) -> &Program {
+        &self
+            .programs
+            .iter()
+            .find(|(x, _)| *x == s)
+            .expect("compiled")
+            .1
+    }
+
+    /// One dispatch of `stage` with `buffers` bound in `Stage::bindings()` order after the parameters.
+    fn rec(
+        &self,
+        device: &wgpu::Device,
+        params: &wgpu::Buffer,
+        stage: Stage,
+        buffers: &[&wgpu::Buffer],
+        slot: (u64, u64),
+        grid: (u32, u32),
+    ) -> Recorded {
+        debug_assert_eq!(buffers.len(), stage.bindings().len(), "{}", stage.name());
+        let pipeline = self.program(stage).pipeline().clone();
+        let layout = pipeline.get_bind_group_layout(0);
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: params,
+                offset: slot.0,
+                size: NonZeroU64::new(slot.1),
+            }),
+        }];
+        for (i, buffer) in buffers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: i as u32 + 1,
+                resource: buffer.as_entire_binding(),
+            });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(stage.name()),
+            layout: &layout,
+            entries: &entries,
+        });
+        Recorded {
+            pipeline,
+            group,
+            grid,
+        }
+    }
+
+    /// The forward passes before the tail on the field vectors `v31`, `v61`.
+    fn head(
+        &self,
+        device: &wgpu::Device,
+        b: &Buffers,
+        v31: &wgpu::Buffer,
+        v61: &wgpu::Buffer,
+    ) -> Vec<Recorded> {
+        let fwd = [v31, &b.tables[0], v61, &b.tables[2]];
+        self.pass_slots
+            .iter()
+            .map(|&slot| self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles))
+            .collect()
+    }
+
+    /// The inverse passes after the tail (on `f31`, `f61`), then the unweighting and carries into
+    /// `words`.
+    fn finish(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
+        let inv = [&b.f31, &b.tables[1], &b.f61, &b.tables[3]];
+        let mut steps: Vec<Recorded> = self
+            .pass_slots
+            .iter()
+            .rev()
+            .map(|&slot| self.rec(device, &b.params, Stage::Dit, &inv, slot, self.grids.tiles))
+            .collect();
+        steps.push(self.rec(
+            device,
+            &b.params,
+            Stage::Carry1,
+            &[&b.f31, &b.f61, words, &b.carries],
+            self.chunk_slot,
+            self.grids.per_chunk,
+        ));
+        steps.push(self.rec(
+            device,
+            &b.params,
+            Stage::Carry2,
+            &[words, &b.carries, &b.flag],
+            self.chunk_slot,
+            self.grids.per_chunk,
+        ));
+        steps
+    }
+
+    /// `words <- words^2`: load into `f31`, `f61`, the forward passes, the tail, [`Plan::finish`].
+    fn squaring(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
+        let mut steps = vec![self.rec(
+            device,
+            &b.params,
+            Stage::Load,
+            &[words, &b.f31, &b.f61],
+            self.full_slot,
+            self.grids.full,
+        )];
+        steps.extend(self.head(device, b, &b.f31, &b.f61));
+        let tail = [
+            &b.f31,
+            &b.tables[0],
+            &b.tables[1],
+            &b.f61,
+            &b.tables[2],
+            &b.tables[3],
+        ];
+        steps.push(self.rec(
+            device,
+            &b.params,
+            Stage::Tail,
+            &tail,
+            self.tail_slot,
+            self.grids.blocks,
+        ));
+        steps.extend(self.finish(device, b, words));
+        steps
+    }
+
+    /// `dst <- dst src`: `src` loaded and forward-transformed into `g31`, `g61` (the passes, then
+    /// `TailFwd`), `dst` loaded into `f31`, `f61` and transformed, `TailMul` against `g`, then
+    /// [`Plan::finish`] into `dst`.
+    fn product(
+        &self,
+        device: &wgpu::Device,
+        b: &Buffers,
+        dst: &wgpu::Buffer,
+        src: &wgpu::Buffer,
+        g31: &wgpu::Buffer,
+        g61: &wgpu::Buffer,
+    ) -> Vec<Recorded> {
+        let mut steps = vec![self.rec(
+            device,
+            &b.params,
+            Stage::Load,
+            &[src, g31, g61],
+            self.full_slot,
+            self.grids.full,
+        )];
+        steps.extend(self.head(device, b, g31, g61));
+        steps.push(self.rec(
+            device,
+            &b.params,
+            Stage::TailFwd,
+            &[g31, &b.tables[0], g61, &b.tables[2]],
+            self.tail_slot,
+            self.grids.blocks,
+        ));
+        steps.push(self.rec(
+            device,
+            &b.params,
+            Stage::Load,
+            &[dst, &b.f31, &b.f61],
+            self.full_slot,
+            self.grids.full,
+        ));
+        steps.extend(self.head(device, b, &b.f31, &b.f61));
+        let tail = [
+            &b.f31,
+            &b.tables[0],
+            &b.tables[1],
+            &b.f61,
+            &b.tables[2],
+            &b.tables[3],
+            g31,
+            g61,
+        ];
+        steps.push(self.rec(
+            device,
+            &b.params,
+            Stage::TailMul,
+            &tail,
+            self.tail_slot,
+            self.grids.blocks,
+        ));
+        steps.extend(self.finish(device, b, dst));
+        steps
+    }
 }
 
 fn flatten32(v: &[Complex]) -> Vec<u32> {
@@ -107,22 +341,40 @@ fn flatten64(v: &[Complex]) -> Vec<u64> {
 }
 
 impl MersenneEngine {
-    /// An engine for `2^p - 1`, its transform chosen by [`Ibdwt::new`], its twiddle tables uploaded.
+    /// An engine for `2^p - 1`, its transform chosen by [`Ibdwt::new`], its twiddle tables uploaded,
+    /// its stages in the faster form the device runs ([`Int64Mode::for_caps`]: native 64-bit integers
+    /// where the device has `SHADER_INT64`, emulated ones otherwise, as in every browser).
     pub async fn new_async(gpu: &Gpu, p: u32) -> Result<MersenneEngine, String> {
-        let missing = gpu.caps().missing(requires());
+        Self::new_in_async(gpu, p, Int64Mode::for_caps(gpu.caps())).await
+    }
+
+    /// [`MersenneEngine::new_async`] with the stages in `mode`. An error when the device cannot run
+    /// it ([`Int64Mode::Native`] without `SHADER_INT64`).
+    pub async fn new_in_async(
+        gpu: &Gpu,
+        p: u32,
+        mode: Int64Mode,
+    ) -> Result<MersenneEngine, String> {
+        let missing = gpu.caps().missing(requires(mode));
         if !missing.is_empty() {
             return Err(format!(
-                "the Mersenne engine needs {}, which the adapter lacks",
+                "the Mersenne engine in {} needs {}, which the adapter lacks",
+                mode.name(),
                 missing.join(" and ")
             ));
         }
         let t = Ibdwt::new(p)?;
         check_limits(&gpu.device.limits(), &t)?;
         gpu.check_health()?;
-        Self::build(gpu, t).await.map_err(|e| gpu.explain(e))
+        Self::build(gpu, t, mode).await.map_err(|e| gpu.explain(e))
     }
 
-    async fn build(gpu: &Gpu, t: Ibdwt) -> Result<MersenneEngine, String> {
+    /// How the stages do their 64-bit arithmetic.
+    pub fn int64_mode(&self) -> Int64Mode {
+        self.mode
+    }
+
+    async fn build(gpu: &Gpu, t: Ibdwt, mode: Int64Mode) -> Result<MersenneEngine, String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
         let (n, log2n) = (t.n(), t.log2n());
         let chunks = n.div_ceil(CARRY_CHUNK);
@@ -133,13 +385,12 @@ impl MersenneEngine {
                 Program::compile_with_async(
                     gpu,
                     stage.name(),
-                    stage.source(),
+                    stage.source(mode),
                     !stage.writes_workgroup_memory_first(),
                 )
                 .await?,
             ));
         }
-        let program = |s: Stage| &programs.iter().find(|(x, _)| *x == s).expect("compiled").1;
 
         // Parameter blocks, packed at the device's uniform alignment: one for `count = n` (the load),
         // one per head pass (`count` = tiles per field, `log2h` = the pass's lowest stage `lo`, `m` its
@@ -178,8 +429,8 @@ impl MersenneEngine {
         let tail_slot = slot(n >> log2b, log2b, 0);
         let chunk_slot = slot(chunks, 0, 0);
 
-        // Millions of sequential multiplies on this thread at the largest lengths: fine natively, the
-        // only target (the engine needs `SHADER_INT64`), but not a pattern for wasm-reachable code.
+        // Millions of sequential multiplies on this thread at the largest lengths: fine natively; in a
+        // browser this blocks the page for a moment at large `p`.
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let storage = wgpu::BufferUsages::STORAGE;
         let n64 = n as u64;
@@ -256,88 +507,25 @@ impl MersenneEngine {
         })
         .await?;
 
-        // Every dispatch binds its buffers in exactly `Stage::bindings()` order.
-        // The workgroup-memory stages: one workgroup per tile or block and field.
-        let (full, tiles, blocks, per_chunk) = (
-            grid(n64),
-            grid(((2 * n64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
-            grid(((2 * n64) >> log2b) * u64::from(WORKGROUP)),
-            grid(chunks as u64),
-        );
+        // Every dispatch binds its buffers in exactly `Stage::bindings()` order (see `Plan`). The
+        // workgroup-memory stages: one workgroup per tile or block and field. The forward passes run
+        // top stages first, the inverse passes in reverse; the stages of half-size below 2^log2b run
+        // inside the tail.
+        let plan = Plan {
+            programs,
+            full_slot,
+            pass_slots,
+            tail_slot,
+            chunk_slot,
+            grids: Grids {
+                full: grid(n64),
+                tiles: grid(((2 * n64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
+                blocks: grid(((2 * n64) >> log2b) * u64::from(WORKGROUP)),
+                per_chunk: grid(chunks as u64),
+            },
+        };
         let iteration = guarded(device, "mersenne engine bind groups", || {
-            let rec =
-                |stage: Stage, buffers: &[&wgpu::Buffer], slot: (u64, u64), grid: (u32, u32)| {
-                    debug_assert_eq!(buffers.len(), stage.bindings().len(), "{}", stage.name());
-                    let pipeline = program(stage).pipeline().clone();
-                    let layout = pipeline.get_bind_group_layout(0);
-                    let mut entries = vec![wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &b.params,
-                            offset: slot.0,
-                            size: NonZeroU64::new(slot.1),
-                        }),
-                    }];
-                    for (i, buffer) in buffers.iter().enumerate() {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: i as u32 + 1,
-                            resource: buffer.as_entire_binding(),
-                        });
-                    }
-                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some(stage.name()),
-                        layout: &layout,
-                        entries: &entries,
-                    });
-                    Recorded {
-                        pipeline,
-                        group,
-                        grid,
-                    }
-                };
-            // Load: words, f31, f61.
-            let mut steps = vec![rec(
-                Stage::Load,
-                &[&b.words, &b.f31, &b.f61],
-                full_slot,
-                full,
-            )];
-            // Dif/Dit: data31, tab31, data61, tab61. Tail: data31, fwd31, inv31, data61, fwd61,
-            // inv61. The forward passes run top stages first, the inverse passes in reverse; the
-            // stages of half-size below 2^log2b run inside the tail.
-            let (fwd, inv) = (
-                [&b.f31, &b.tables[0], &b.f61, &b.tables[2]],
-                [&b.f31, &b.tables[1], &b.f61, &b.tables[3]],
-            );
-            for &slot in &pass_slots {
-                steps.push(rec(Stage::Dif, &fwd, slot, tiles));
-            }
-            let tail = [
-                &b.f31,
-                &b.tables[0],
-                &b.tables[1],
-                &b.f61,
-                &b.tables[2],
-                &b.tables[3],
-            ];
-            steps.push(rec(Stage::Tail, &tail, tail_slot, blocks));
-            for &slot in pass_slots.iter().rev() {
-                steps.push(rec(Stage::Dit, &inv, slot, tiles));
-            }
-            // Carry1: f31, f61, words, carries. Carry2: words, carries, flag.
-            steps.push(rec(
-                Stage::Carry1,
-                &[&b.f31, &b.f61, &b.words, &b.carries],
-                chunk_slot,
-                per_chunk,
-            ));
-            steps.push(rec(
-                Stage::Carry2,
-                &[&b.words, &b.carries, &b.flag],
-                chunk_slot,
-                per_chunk,
-            ));
-            steps
+            plan.squaring(device, &b, &b.words)
         })
         .await?;
 
@@ -346,7 +534,83 @@ impl MersenneEngine {
             t,
             b,
             iteration,
+            plan,
+            check: None,
+            mode,
             failed: false,
+        })
+    }
+
+    /// Allocates the Gerbicz-Li state (three more word vectors and one more pair of field vectors:
+    /// about 36 `n` bytes more) and records the dispatches the check uses. Needed by
+    /// [`MersenneEngine::set_check`], [`MersenneEngine::mul_check_async`],
+    /// [`MersenneEngine::verify_async`] and [`prp3_checked_async`]. Does nothing if already enabled.
+    pub async fn enable_check_async(&mut self, gpu: &Gpu) -> Result<(), String> {
+        self.usable(gpu)?;
+        if self.check.is_some() {
+            return Ok(());
+        }
+        gpu.check_health()?;
+        let out = self.build_check(gpu).await;
+        match out {
+            Ok(check) => {
+                self.check = Some(check);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(gpu.explain(e))
+            }
+        }
+    }
+
+    async fn build_check(&self, gpu: &Gpu) -> Result<Check, String> {
+        let device = &gpu.device;
+        let n64 = self.t.n() as u64;
+        let three = self.t.to_words(&BigUint::from(3u32));
+        let words_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let (check, aux, three, g31, g61) = guarded(device, "mersenne check buffers", || {
+            let make = |label: &str, bytes: u64, usage: wgpu::BufferUsages| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: bytes,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            let three_buf = make("mersenne three", 4 * n64, words_usage);
+            gpu.queue
+                .write_buffer(&three_buf, 0, bytemuck::cast_slice(&three));
+            (
+                make("mersenne check", 4 * n64, words_usage),
+                make("mersenne check aux", 4 * n64, words_usage),
+                three_buf,
+                make("mersenne g31", 8 * n64, wgpu::BufferUsages::STORAGE),
+                make("mersenne g61", 16 * n64, wgpu::BufferUsages::STORAGE),
+            )
+        })
+        .await?;
+        let (plan, b) = (&self.plan, &self.b);
+        let (square_aux, mul_check, mul_aux_three) =
+            guarded(device, "mersenne check bind groups", || {
+                (
+                    plan.squaring(device, b, &aux),
+                    plan.product(device, b, &check, &b.words, &g31, &g61),
+                    plan.product(device, b, &aux, &three, &g31, &g61),
+                )
+            })
+            .await?;
+        Ok(Check {
+            check,
+            aux,
+            _three: three,
+            _g31: g31,
+            _g61: g61,
+            square_aux,
+            mul_check,
+            mul_aux_three,
         })
     }
 
@@ -372,23 +636,7 @@ impl MersenneEngine {
     /// clears the carry flag.
     pub fn set_words(&mut self, gpu: &Gpu, words: &[i32]) -> Result<(), String> {
         self.usable(gpu)?;
-        if words.len() != self.t.n() {
-            return Err(format!(
-                "this engine holds {} words, not {}",
-                self.t.n(),
-                words.len()
-            ));
-        }
-        for (j, &w) in words.iter().enumerate() {
-            let half = 1i64 << (self.t.bits(j) - 1);
-            if !(-half..half).contains(&i64::from(w)) {
-                return Err(format!(
-                    "word {j} is {w}, outside the balanced range {}..{half} of its {} bits",
-                    -half,
-                    self.t.bits(j)
-                ));
-            }
-        }
+        self.balanced(words)?;
         gpu.queue
             .write_buffer(&self.b.words, 0, bytemuck::cast_slice(words));
         gpu.queue
@@ -412,18 +660,24 @@ impl MersenneEngine {
     }
 
     async fn run(&self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
-        let per_squaring = self.iteration.len() as u64;
+        self.run_steps(gpu, &self.iteration, iterations).await
+    }
+
+    /// Replays `steps` `times` times: batches of at most 2^23 / n repetitions and
+    /// [`DISPATCH_BUDGET`] dispatches (at least one repetition), waiting after each.
+    async fn run_steps(&self, gpu: &Gpu, steps: &[Recorded], times: u64) -> Result<(), String> {
+        let per = steps.len() as u64;
         let batch = ((1u64 << 23) >> self.t.log2n())
-            .min(DISPATCH_BUDGET / per_squaring)
+            .min(DISPATCH_BUDGET / per)
             .max(1);
         let mut done = 0;
-        while done < iterations {
-            let count = batch.min(iterations - done);
+        while done < times {
+            let count = batch.min(times - done);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 for _ in 0..count {
-                    for step in &self.iteration {
+                    for step in steps {
                         pass.set_pipeline(&step.pipeline);
                         pass.set_bind_group(0, &step.group, &[]);
                         pass.dispatch_workgroups(step.grid.0, step.grid.1, 1);
@@ -438,12 +692,15 @@ impl MersenneEngine {
         Ok(())
     }
 
-    /// Reads the words back. `Err` (and the engine refuses further work) if a carry ran past its
-    /// chunk since the last [`MersenneEngine::set_words`].
-    pub async fn words_async(&mut self, gpu: &Gpu) -> Result<Vec<i32>, String> {
+    /// Runs `f` if the engine is usable and the device healthy; any error marks the engine failed.
+    async fn guard<T>(
+        &mut self,
+        gpu: &Gpu,
+        f: impl AsyncFnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.usable(gpu)?;
         let out = match gpu.check_health() {
-            Ok(()) => self.read(gpu).await,
+            Ok(()) => f(self).await,
             Err(e) => Err(e),
         };
         if out.is_err() {
@@ -452,28 +709,136 @@ impl MersenneEngine {
         out.map_err(|e| gpu.explain(e))
     }
 
-    async fn read(&self, gpu: &Gpu) -> Result<Vec<i32>, String> {
-        let bytes = 4 * self.t.n() as u64;
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.b.words, 0, &self.b.staging_words, 0, bytes);
-        enc.copy_buffer_to_buffer(&self.b.flag, 0, &self.b.staging_flag, 0, 4);
-        gpu.queue.submit([enc.finish()]);
-        let words = gpu.read_back_async(&self.b.staging_words, bytes).await?;
-        let flag = gpu.read_back_async(&self.b.staging_flag, 4).await?;
-        if flag[0] != 0 {
+    fn check_state(&self) -> Result<&Check, String> {
+        self.check.as_ref().ok_or_else(|| {
+            "the Gerbicz-Li state is not enabled; call MersenneEngine::enable_check_async"
+                .to_string()
+        })
+    }
+
+    /// Reads the words back. `Err` (and the engine refuses further work) if a carry ran past its
+    /// chunk since the last [`MersenneEngine::set_words`].
+    pub async fn words_async(&mut self, gpu: &Gpu) -> Result<Vec<i32>, String> {
+        self.guard(gpu, async |e| e.read_flagged(gpu, &e.b.words).await)
+            .await
+    }
+
+    /// Reads the check product `D` back. As [`MersenneEngine::words_async`]. Needs
+    /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
+    pub async fn check_words_async(&mut self, gpu: &Gpu) -> Result<Vec<i32>, String> {
+        self.check_state()?;
+        self.guard(gpu, async |e| {
+            e.read_flagged(gpu, &e.check_state()?.check).await
+        })
+        .await
+    }
+
+    /// The state and whether the carry flag is set, without treating the flag as an error (for
+    /// [`prp3_checked_async`], which rolls back instead).
+    async fn state_flagged_async(&mut self, gpu: &Gpu) -> Result<(Vec<i32>, bool), String> {
+        self.guard(gpu, async |e| e.read(gpu, &e.b.words).await)
+            .await
+    }
+
+    /// [`MersenneEngine::read`], with a set carry flag as an error.
+    async fn read_flagged(&self, gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<Vec<i32>, String> {
+        let (words, flag) = self.read(gpu, buffer).await?;
+        if flag {
             return Err(
                 "a carry ran past the end of its chunk; the state is no longer trustworthy"
                     .to_string(),
             );
         }
-        Ok(words.into_iter().map(|w| w as i32).collect())
+        Ok(words)
+    }
+
+    /// The words of `buffer` (one of the engine's word vectors) and whether the carry flag is set.
+    async fn read(&self, gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<(Vec<i32>, bool), String> {
+        let bytes = 4 * self.t.n() as u64;
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(buffer, 0, &self.b.staging_words, 0, bytes);
+        enc.copy_buffer_to_buffer(&self.b.flag, 0, &self.b.staging_flag, 0, 4);
+        gpu.queue.submit([enc.finish()]);
+        let words = gpu.read_back_async(&self.b.staging_words, bytes).await?;
+        let flag = gpu.read_back_async(&self.b.staging_flag, 4).await?;
+        Ok((words.into_iter().map(|w| w as i32).collect(), flag[0] != 0))
+    }
+
+    /// An error unless `words` are `n` balanced words of this transform.
+    fn balanced(&self, words: &[i32]) -> Result<(), String> {
+        if words.len() != self.t.n() {
+            return Err(format!(
+                "this engine holds {} words, not {}",
+                self.t.n(),
+                words.len()
+            ));
+        }
+        for (j, &w) in words.iter().enumerate() {
+            let half = 1i64 << (self.t.bits(j) - 1);
+            if !(-half..half).contains(&i64::from(w)) {
+                return Err(format!(
+                    "word {j} is {w}, outside the balanced range {}..{half} of its {} bits",
+                    -half,
+                    self.t.bits(j)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the check product `D` with `words` (balanced, as for
+    /// [`MersenneEngine::set_words`]). Leaves the carry flag alone: the state shares it, so clearing
+    /// it here would hide a carry the state overflowed; [`MersenneEngine::set_words`] clears it.
+    /// Needs [`MersenneEngine::enable_check_async`].
+    pub fn set_check(&mut self, gpu: &Gpu, words: &[i32]) -> Result<(), String> {
+        self.usable(gpu)?;
+        self.balanced(words)?;
+        let check = &self.check_state()?.check;
+        gpu.queue
+            .write_buffer(check, 0, bytemuck::cast_slice(words));
+        Ok(())
+    }
+
+    /// `D <- D x mod 2^p - 1`: the check product times the state. Needs
+    /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
+    pub async fn mul_check_async(&mut self, gpu: &Gpu) -> Result<(), String> {
+        self.check_state()?;
+        self.guard(gpu, async |e| {
+            e.run_steps(gpu, &e.check_state()?.mul_check, 1).await
+        })
+        .await
+    }
+
+    /// One Gerbicz-Li verification over the last `block` squarings: with `D` the check product
+    /// before this call and `x` the state, computes `3 D^(2^block)` in a scratch vector, then
+    /// `D <- D x`, and returns whether the two agree modulo `2^p - 1` (and no carry ran past its
+    /// chunk since the flag was last cleared). When `x` is `block` squarings past the last value
+    /// multiplied into `D`, and `D` is the product of every `block`-th value from the start `3`, the
+    /// two agree exactly when no error crept into the state or `D` (with overwhelming probability).
+    /// A mismatch leaves the engine usable; the caller rolls back. Needs
+    /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
+    pub async fn verify_async(&mut self, gpu: &Gpu, block: u64) -> Result<bool, String> {
+        self.check_state()?;
+        self.guard(gpu, async |e| {
+            let c = e.check_state()?;
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&c.check, 0, &c.aux, 0, 4 * e.t.n() as u64);
+            gpu.queue.submit([enc.finish()]);
+            e.run_steps(gpu, &c.square_aux, block).await?;
+            e.run_steps(gpu, &c.mul_aux_three, 1).await?;
+            e.run_steps(gpu, &c.mul_check, 1).await?;
+            let (aux, flag_a) = e.read(gpu, &c.aux).await?;
+            let (check, flag_c) = e.read(gpu, &c.check).await?;
+            Ok(!flag_a && !flag_c && e.t.value(&aux) == e.t.value(&check))
+        })
+        .await
     }
 }
 
 /// `3^(2^p) mod 2^p - 1` on the GPU: 9 when `2^p - 1` is a probable prime. Reads the words back every
-/// [`CHECKPOINT`] squarings (checking the carry flag) and calls `progress(done, p)` there. There is no
-/// Gerbicz-Li check yet (planned): the carry flag is the only error detection, so a wrong result that
-/// keeps every carry in range goes unnoticed.
+/// [`CHECKPOINT`] squarings (checking the carry flag) and calls `progress(done, p)` there. No
+/// Gerbicz-Li check: the carry flag is the only error detection, so a wrong result that keeps every
+/// carry in range goes unnoticed. [`prp3_checked_async`] adds the check.
 pub async fn prp3_async(
     gpu: &Gpu,
     p: u32,
@@ -493,6 +858,205 @@ pub async fn prp3_async(
         progress(done, total);
     }
     Ok(engine.ibdwt().value(&last))
+}
+
+/// How [`prp3_checked_async`] checks its work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckOptions {
+    /// Squarings per Gerbicz-Li block: the state is multiplied into the check product after every
+    /// `block` squarings (one multiply, about two squarings' work). At least 1.
+    pub block: u32,
+    /// Blocks between two verifications. A verification costs `block` squarings and two multiplies,
+    /// and a failed one rolls back to the previous verified state, so this bounds the work lost to an
+    /// error at about `block * blocks_per_verify` squarings. At least 1. The run also verifies after
+    /// its second block (to catch a bad device early) and after its last.
+    pub blocks_per_verify: u32,
+    /// Failed verifications in a row before the run gives up with an error (a fault that keeps
+    /// coming back, rather than a transient one).
+    pub max_consecutive_errors: u32,
+    /// The form of the engine's stages: `None` (the default) for the device's faster one
+    /// ([`MersenneEngine::new_async`]), or a given one ([`MersenneEngine::new_in_async`]).
+    pub int64: Option<Int64Mode>,
+    /// Test only: corruptions to inject, in order of their `iteration`.
+    #[cfg(feature = "fault-injection")]
+    pub faults: Vec<Fault>,
+}
+
+impl Default for CheckOptions {
+    /// Blocks of 1,000 squarings, a verification every 1,000 blocks (a million squarings), giving up
+    /// after 3 failures in a row: about 0.3% more work than an unchecked run.
+    fn default() -> CheckOptions {
+        CheckOptions {
+            block: 1000,
+            blocks_per_verify: 1000,
+            max_consecutive_errors: 3,
+            int64: None,
+            #[cfg(feature = "fault-injection")]
+            faults: Vec::new(),
+        }
+    }
+}
+
+/// Test only: one corruption for [`prp3_checked_async`] to inject.
+#[cfg(feature = "fault-injection")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    /// Applied at the end of the block that contains this squaring (`start < iteration <= end`), before
+    /// that boundary's check update, when it is the next fault in the list. Each fault fires once; a
+    /// rollback does not re-arm it, but the next fault (with the same iteration, say) fires when the
+    /// redone work crosses that block again. A fault whose block the run never crosses again (an
+    /// earlier one, or iteration 0) never fires, and holds back those after it.
+    pub iteration: u64,
+    /// What to corrupt.
+    pub target: FaultTarget,
+}
+
+/// Test only: what a [`Fault`] corrupts (word 0, by flipping its lowest bit).
+#[cfg(feature = "fault-injection")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultTarget {
+    /// The state `x`.
+    State,
+    /// The check product `D`.
+    Check,
+}
+
+/// What [`prp3_checked_async`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prp3Report {
+    /// `3^(2^p) mod 2^p - 1`: 9 when `2^p - 1` is a probable prime.
+    pub residue: BigUint,
+    /// Verifications that passed.
+    pub verifications: u64,
+    /// Verifications that failed (each followed by a rollback to the last verified state), and
+    /// residue reads that disagreed.
+    pub errors: u32,
+}
+
+/// A verified point to roll back to: blocks done, the state, the check product.
+struct Saved {
+    blocks: u64,
+    x: Vec<i32>,
+    d: Vec<i32>,
+}
+
+/// [`prp3_async`] under the Gerbicz-Li error check. With `B = opts.block` and `u_j` the state after
+/// `j B` squarings (`u_0 = 3`), the check product is `D_t = u_0 u_1 ... u_t`. Since
+/// `u_(j+1) = u_j^(2^B)`, `D_t = 3 D_(t-1)^(2^B)`: every `opts.blocks_per_verify` blocks the run
+/// computes both sides on the GPU ([`MersenneEngine::verify_async`]) and compares them. An error in
+/// the state or in `D` anywhere since the last verification makes them differ (with overwhelming
+/// probability); the run then rolls back to the last verified state and redoes the work. The
+/// residue is read (twice, and compared) at `p` squarings, and the run goes on to the next block
+/// boundary and verifies there, so the residue it returns has passed a verification.
+///
+/// `progress(done, p)` is called after every block. `Err` on a device error, after
+/// `opts.max_consecutive_errors` failed verifications in a row, or for a zero `block` or
+/// `blocks_per_verify`. Needs about 36 `n` bytes more device memory than [`prp3_async`].
+pub async fn prp3_checked_async(
+    gpu: &Gpu,
+    p: u32,
+    opts: &CheckOptions,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Prp3Report, String> {
+    if opts.block == 0 || opts.blocks_per_verify == 0 {
+        return Err("block and blocks_per_verify must be at least 1".to_string());
+    }
+    let mode = opts.int64.unwrap_or(Int64Mode::for_caps(gpu.caps()));
+    let mut engine = MersenneEngine::new_in_async(gpu, p, mode).await?;
+    engine.enable_check_async(gpu).await?;
+    let three = engine.ibdwt().to_words(&BigUint::from(3u32));
+    let (block, total) = (u64::from(opts.block), u64::from(p));
+    let blocks = total.div_ceil(block);
+    let mut saved = Saved {
+        blocks: 0,
+        x: three.clone(),
+        d: three,
+    };
+    #[cfg(feature = "fault-injection")]
+    let mut faults = opts.faults.iter().peekable();
+    let (mut verifications, mut errors, mut in_a_row) = (0u64, 0u32, 0u32);
+    let mut residue: Option<BigUint> = None;
+    'restart: loop {
+        engine.set_words(gpu, &saved.x)?;
+        engine.set_check(gpu, &saved.d)?;
+        if saved.blocks * block < total {
+            residue = None;
+        }
+        let mut t = saved.blocks;
+        while t < blocks {
+            let (start, end) = (t * block, (t + 1) * block);
+            if start < total && total <= end {
+                engine.square_async(gpu, total - start).await?;
+                // A carry past its chunk is an error the check would also catch: roll back, as for
+                // two reads that disagree.
+                let (first, flag) = engine.state_flagged_async(gpu).await?;
+                let (second, _) = engine.state_flagged_async(gpu).await?;
+                if flag || first != second {
+                    errors += 1;
+                    in_a_row += 1;
+                    if in_a_row >= opts.max_consecutive_errors {
+                        return Err(format!(
+                            "{in_a_row} errors in a row (the last: the residue read at {total} \
+                             squarings was inconsistent); the device is not computing reliably"
+                        ));
+                    }
+                    continue 'restart;
+                }
+                residue = Some(engine.ibdwt().value(&first));
+                engine.square_async(gpu, end - total).await?;
+            } else {
+                engine.square_async(gpu, block).await?;
+            }
+            t += 1;
+            #[cfg(feature = "fault-injection")]
+            if let Some(f) = faults.next_if(|f| start < f.iteration && f.iteration <= end) {
+                let words = match f.target {
+                    FaultTarget::State => engine.words_async(gpu).await?,
+                    FaultTarget::Check => engine.check_words_async(gpu).await?,
+                };
+                // Flipping the lowest bit keeps a balanced word balanced: the top of the range is odd,
+                // the bottom even.
+                let mut words = words;
+                words[0] ^= 1;
+                match f.target {
+                    FaultTarget::State => engine.set_words(gpu, &words)?,
+                    FaultTarget::Check => engine.set_check(gpu, &words)?,
+                }
+            }
+            progress(end.min(total), total);
+            let verify =
+                t == blocks || t == 2 || t.is_multiple_of(u64::from(opts.blocks_per_verify));
+            if !verify {
+                engine.mul_check_async(gpu).await?;
+                continue;
+            }
+            if engine.verify_async(gpu, block).await? {
+                verifications += 1;
+                in_a_row = 0;
+                saved = Saved {
+                    blocks: t,
+                    x: engine.words_async(gpu).await?,
+                    d: engine.check_words_async(gpu).await?,
+                };
+                continue;
+            }
+            errors += 1;
+            in_a_row += 1;
+            if in_a_row >= opts.max_consecutive_errors {
+                return Err(format!(
+                    "{in_a_row} errors in a row (the last: a failed Gerbicz-Li verification after \
+                     {end} squarings); the device is not computing reliably"
+                ));
+            }
+            continue 'restart;
+        }
+        let residue = residue.ok_or("internal: the run ended without reading its residue")?;
+        return Ok(Prp3Report {
+            residue,
+            verifications,
+            errors,
+        });
+    }
 }
 
 #[cfg(test)]

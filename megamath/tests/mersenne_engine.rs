@@ -4,13 +4,19 @@ mod common;
 use megamath::arith::gfq::{M31, M61};
 use megamath::arith::mersenne::Ibdwt;
 use megamath::executor::gpu::Gpu;
-use megamath::executor::gpu::mersenne::{MersenneEngine, prp3_async};
+use megamath::executor::gpu::mersenne::{
+    CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
+};
+use megamath::kernel::Int64Mode;
 use megamath::kernel::mersenne::requires;
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
 
 fn open(what: &str) -> Option<Gpu> {
-    common::open_gpu_caps(&format!("mersenne engine {what}"), requires())
+    common::open_gpu_caps(
+        &format!("mersenne engine {what}"),
+        requires(Int64Mode::Native),
+    )
 }
 
 fn random_below(rng: &mut XorShift64, n: &BigUint) -> BigUint {
@@ -83,6 +89,314 @@ fn prp3_gives_the_known_answers_on_the_gpu() {
         assert_eq!(got, want, "M{p}");
         assert_ne!(got, BigUint::from(9u32), "M{p} is composite");
     }
+}
+
+/// The GPU multiply (`D <- D x`) against the CPU twin's `mul`, word for word, and `num-bigint`:
+/// lengths with and without head passes, random operands and the extreme words (every word at the
+/// bottom of its range, the largest convolution coefficients).
+#[test]
+fn products_match_the_cpu_twin_and_num_bigint() {
+    let Some(gpu) = open("products") else {
+        return;
+    };
+    let mut rng = XorShift64::new(62);
+    for p in [89u32, 521, 4423, 86243, 1_000_003] {
+        let t = Ibdwt::new(p).unwrap();
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let n = t.modulus();
+        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
+        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
+        let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
+        let pairs = [
+            (random(&mut rng), random(&mut rng)),
+            (low.clone(), low.clone()),
+        ];
+        for (k, (d, x)) in pairs.into_iter().enumerate() {
+            engine.set_words(&gpu, &x).unwrap();
+            engine.set_check(&gpu, &d).unwrap();
+            pollster::block_on(engine.mul_check_async(&gpu)).unwrap();
+            let got = pollster::block_on(engine.check_words_async(&gpu)).unwrap();
+            let mut cpu = d.clone();
+            t.mul(&mut cpu, &x, &t31, &t61).unwrap();
+            assert!(
+                got == cpu,
+                "M{p} pair {k}: GPU words differ from the CPU twin"
+            );
+            assert_eq!(
+                t.value(&got),
+                t.value(&d) * t.value(&x) % &n,
+                "M{p} pair {k}: against num-bigint"
+            );
+            // The state is untouched by a multiply into D.
+            let state = pollster::block_on(engine.words_async(&gpu)).unwrap();
+            assert!(state == x, "M{p} pair {k}: the multiply changed the state");
+        }
+    }
+}
+
+/// The emulated form (pairs of `u32`, what a browser runs) gives the native form's words exactly, and
+/// both the CPU twin's: squarings and products, random values and the extreme words (every word at
+/// the bottom or the top of its range, the longest carries), from the shortest transform to 2^18.
+#[test]
+fn the_emulated_engine_matches_native_word_for_word() {
+    let Some(gpu) = open("emulated against native") else {
+        return;
+    };
+    let mut rng = XorShift64::new(64);
+    for p in [89u32, 521, 4423, 86243, 1_000_003, 6_000_001] {
+        let t = Ibdwt::new(p).unwrap();
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let n = t.modulus();
+        let engine = |mode| {
+            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
+            assert_eq!(e.int64_mode(), mode);
+            pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
+            e
+        };
+        let (mut native, mut emulated) = (engine(Int64Mode::Native), engine(Int64Mode::Emulated));
+        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
+        let high: Vec<i32> = (0..t.n()).map(|j| (1i32 << (t.bits(j) - 1)) - 1).collect();
+        let x = t.to_words(&random_below(&mut rng, &n));
+        let d = t.to_words(&random_below(&mut rng, &n));
+        for (k, (d, x)) in [(d, x), (low.clone(), low), (high.clone(), high)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut words = Vec::new();
+            for e in [&mut native, &mut emulated] {
+                e.set_words(&gpu, &x).unwrap();
+                e.set_check(&gpu, &d).unwrap();
+                pollster::block_on(e.mul_check_async(&gpu)).unwrap();
+                pollster::block_on(e.square_async(&gpu, 3)).unwrap();
+                words.push((
+                    pollster::block_on(e.words_async(&gpu)).unwrap(),
+                    pollster::block_on(e.check_words_async(&gpu)).unwrap(),
+                ));
+            }
+            assert!(
+                words[0] == words[1],
+                "M{p} case {k}: emulated words differ from native"
+            );
+            let (mut sq, mut prod) = (x.clone(), d.clone());
+            for _ in 0..3 {
+                t.square(&mut sq, &t31, &t61).unwrap();
+            }
+            t.mul(&mut prod, &x, &t31, &t61).unwrap();
+            assert!(
+                words[1] == (sq, prod),
+                "M{p} case {k}: emulated words differ from the CPU twin"
+            );
+        }
+    }
+}
+
+/// The checked test in the emulated form: the known answers, and a fault caught and redone.
+#[test]
+fn checked_prp3_in_the_emulated_form_gives_the_known_answers() {
+    let Some(gpu) = open("checked prp3 emulated") else {
+        return;
+    };
+    let emulated = |block, bpv| CheckOptions {
+        int64: Some(Int64Mode::Emulated),
+        ..opts(block, bpv)
+    };
+    for (p, prime) in [(521u32, true), (523, false), (1279, true), (4423, true)] {
+        let report = pollster::block_on(prp3_checked_async(&gpu, p, &emulated(64, 3), |_, _| {}))
+            .unwrap_or_else(|e| panic!("M{p}: {e}"));
+        assert_eq!(report.residue == BigUint::from(9u32), prime, "M{p}");
+        assert_eq!(report.errors, 0, "M{p}");
+    }
+    let faulty = CheckOptions {
+        faults: vec![Fault {
+            iteration: 300,
+            target: FaultTarget::State,
+        }],
+        ..emulated(64, 3)
+    };
+    let report = pollster::block_on(prp3_checked_async(&gpu, 1279, &faulty, |_, _| {})).unwrap();
+    assert_eq!((report.residue, report.errors), (BigUint::from(9u32), 1));
+}
+
+/// `verify_async` passes exactly when `D` and the state are consistent: `D = 3`, the state 3 squared
+/// `B` times; then the same with `D` off by one.
+#[test]
+fn a_verification_passes_on_consistent_state_and_fails_otherwise() {
+    let Some(gpu) = open("verification") else {
+        return;
+    };
+    let p = 4423u32;
+    let t = Ibdwt::new(p).unwrap();
+    let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+    pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
+    let three = t.to_words(&BigUint::from(3u32));
+    let block = 37u64;
+    for tamper in [false, true] {
+        engine.set_words(&gpu, &three).unwrap();
+        let mut d = three.clone();
+        if tamper {
+            d[5] ^= 1;
+        }
+        engine.set_check(&gpu, &d).unwrap();
+        pollster::block_on(engine.square_async(&gpu, block)).unwrap();
+        let ok = pollster::block_on(engine.verify_async(&gpu, block)).unwrap();
+        assert_eq!(ok, !tamper, "tampered: {tamper}");
+        // D is now D x either way: 3 * 3^(2^37) when untampered.
+        let n = t.modulus();
+        let x = BigUint::from(3u32).modpow(&(BigUint::from(1u32) << block), &n);
+        let got = pollster::block_on(engine.check_words_async(&gpu)).unwrap();
+        assert_eq!(t.value(&got), t.value(&d) * x % &n, "tampered: {tamper}");
+    }
+}
+
+fn opts(block: u32, blocks_per_verify: u32) -> CheckOptions {
+    CheckOptions {
+        block,
+        blocks_per_verify,
+        ..CheckOptions::default()
+    }
+}
+
+#[test]
+fn checked_prp3_gives_the_known_answers() {
+    let Some(gpu) = open("checked known answers") else {
+        return;
+    };
+    // Blocks that divide p (the residue's block ends exactly at p: one block of p squarings, and
+    // blocks of one), that do not, one block longer than p, and the defaults.
+    for (p, o) in [
+        (1279u32, opts(1279, 1)),
+        (127, opts(1, 16)),
+        (521, opts(10, 3)),
+        (1279, opts(64, 2)),
+        (2203, opts(5000, 1)),
+        (4423, CheckOptions::default()),
+    ] {
+        let r = pollster::block_on(prp3_checked_async(&gpu, p, &o, |_, _| {})).unwrap();
+        assert_eq!(r.residue, BigUint::from(9u32), "M{p} is prime");
+        assert_eq!(r.errors, 0, "M{p}");
+        assert!(r.verifications >= 1, "M{p}");
+    }
+    for p in [523u32, 9691] {
+        let n = (BigUint::from(1u32) << p) - 1u32;
+        let want = BigUint::from(3u32).modpow(&(BigUint::from(1u32) << p), &n);
+        let r = pollster::block_on(prp3_checked_async(&gpu, p, &opts(100, 4), |_, _| {})).unwrap();
+        assert_eq!(r.residue, want, "M{p}");
+        assert_ne!(r.residue, BigUint::from(9u32), "M{p} is composite");
+        assert_eq!(r.errors, 0, "M{p}");
+    }
+}
+
+/// The schedule: p = 1279 with blocks of 10 is 128 blocks; verifications after block 2, every 25th
+/// block (25, 50, 75, 100, 125) and the last (128).
+#[test]
+fn checked_prp3_verifies_on_schedule() {
+    let Some(gpu) = open("checked schedule") else {
+        return;
+    };
+    let mut calls = Vec::new();
+    let r = pollster::block_on(prp3_checked_async(
+        &gpu,
+        1279,
+        &opts(10, 25),
+        |done, total| calls.push((done, total)),
+    ))
+    .unwrap();
+    assert_eq!(r.residue, BigUint::from(9u32));
+    assert_eq!(r.verifications, 7);
+    assert_eq!(calls.len(), 128);
+    assert_eq!(calls.last(), Some(&(1279, 1279)));
+}
+
+/// A corrupted state or check product is caught by the next verification, the run rolls back and
+/// still returns the right residue; faults before and after the residue is read, in either vector.
+#[test]
+fn checked_prp3_recovers_from_injected_faults() {
+    let Some(gpu) = open("checked faults") else {
+        return;
+    };
+    let p = 1279u32;
+    for (faults, errors) in [
+        (vec![(55, FaultTarget::State)], 1),
+        (vec![(55, FaultTarget::Check)], 1),
+        // After the residue is read (at 1279), before the final verification at 1280.
+        (vec![(1280, FaultTarget::State)], 1),
+        // Two faults in different verification intervals, then one in the first block.
+        (
+            vec![
+                (10, FaultTarget::State),
+                (300, FaultTarget::Check),
+                (900, FaultTarget::State),
+            ],
+            3,
+        ),
+    ] {
+        let o = CheckOptions {
+            faults: faults
+                .iter()
+                .map(|&(iteration, target)| Fault { iteration, target })
+                .collect(),
+            ..opts(10, 25)
+        };
+        let r = pollster::block_on(prp3_checked_async(&gpu, p, &o, |_, _| {})).unwrap();
+        assert_eq!(r.residue, BigUint::from(9u32), "{faults:?}");
+        assert_eq!(r.errors, errors, "{faults:?}");
+    }
+}
+
+/// A fault that comes back every time the run passes the same point is not transient: the run
+/// gives up after `max_consecutive_errors` failed verifications instead of looping.
+#[test]
+fn checked_prp3_gives_up_on_a_persistent_fault() {
+    let Some(gpu) = open("checked persistent fault") else {
+        return;
+    };
+    let o = CheckOptions {
+        faults: vec![
+            Fault {
+                iteration: 40,
+                target: FaultTarget::State,
+            };
+            3
+        ],
+        ..opts(10, 25)
+    };
+    let err = pollster::block_on(prp3_checked_async(&gpu, 1279, &o, |_, _| {})).unwrap_err();
+    assert!(
+        err.contains("3 errors in a row") && err.contains("failed Gerbicz-Li verification"),
+        "{err}"
+    );
+    let zero = CheckOptions {
+        block: 0,
+        ..CheckOptions::default()
+    };
+    assert!(pollster::block_on(prp3_checked_async(&gpu, 1279, &zero, |_, _| {})).is_err());
+}
+
+#[test]
+fn the_check_needs_enabling() {
+    let Some(gpu) = open("check not enabled") else {
+        return;
+    };
+    let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, 1279)).unwrap();
+    let t = Ibdwt::new(1279).unwrap();
+    let err = engine.set_check(&gpu, &vec![0; t.n()]).unwrap_err();
+    assert!(err.contains("enable_check_async"), "{err}");
+    for err in [
+        pollster::block_on(engine.mul_check_async(&gpu)).unwrap_err(),
+        pollster::block_on(engine.check_words_async(&gpu)).unwrap_err(),
+        pollster::block_on(engine.verify_async(&gpu, 1)).unwrap_err(),
+    ] {
+        assert!(err.contains("enable_check_async"), "{err}");
+    }
+    // Argument errors: the engine stays usable.
+    engine
+        .set_words(&gpu, &t.to_words(&BigUint::from(3u32)))
+        .unwrap();
+    pollster::block_on(engine.square_async(&gpu, 1)).unwrap();
+    let words = pollster::block_on(engine.words_async(&gpu)).unwrap();
+    assert_eq!(t.value(&words), BigUint::from(9u32));
 }
 
 #[test]
@@ -176,6 +490,23 @@ fn large_lengths_match_the_cpu_twin() {
         }
         eprintln!("p {p}: 2^{log2n} points match");
     }
+}
+
+#[test]
+#[ignore = "manual: minutes on a fast GPU"]
+fn m756839_is_a_probable_prime_under_the_check() {
+    let Some(gpu) = open("M756839 checked") else {
+        return;
+    };
+    let r = pollster::block_on(prp3_checked_async(
+        &gpu,
+        756_839,
+        &CheckOptions::default(),
+        |_, _| {},
+    ))
+    .unwrap();
+    assert_eq!(r.residue, BigUint::from(9u32));
+    assert_eq!(r.errors, 0);
 }
 
 #[test]

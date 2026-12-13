@@ -15,10 +15,14 @@
 //!   cargo run --release -p megamath --example mersenne_prp -- 216091 --engine
 //!   cargo run --release -p megamath --example mersenne_prp -- 216091 --gpu
 //!
-//! `--engine` runs the GPU-resident Mersenne engine (`executor::gpu::mersenne::prp3_async`), which
-//! squares modulo `2^p - 1` by a weighted transform. `--cpu` keeps every multiply on the CPU
+//! `--engine` runs the GPU-resident Mersenne engine under the Gerbicz-Li error check
+//! (`executor::gpu::mersenne::prp3_checked_async`), which squares modulo `2^p - 1` by a weighted
+//! transform; `--engine --no-check` runs it unchecked (`prp3_async`); `--engine --emulated` runs the
+//! checked engine with its 64-bit arithmetic emulated by pairs of 32-bit words (what a browser runs)
+//! even on a device with `SHADER_INT64`. `--cpu` keeps every multiply on the CPU
 //! ladder; `--gpu` forces the GPU multiply whatever the size; with neither flag the GPU is used
-//! above `Thresholds::default().gpu` limbs when an adapter with `SHADER_INT64` is found.
+//! above `Thresholds::default().gpu` limbs when an adapter is found (with 64-bit integers emulated
+//! where it lacks `SHADER_INT64`).
 //!
 //! `--engine` computes and prints `3^(2^p) mod N` (a probable prime gives 9); the other paths
 //! compute `3^(N-1) mod N` (a probable prime gives 1).
@@ -102,10 +106,9 @@ fn times_three(x: &[u32]) -> Vec<u32> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let p: usize = args
-        .iter()
-        .find_map(|a| a.parse().ok())
-        .expect("usage: mersenne_prp <odd exponent p >= 5> [--cpu | --gpu | --engine]");
+    let p: usize = args.iter().find_map(|a| a.parse().ok()).expect(
+        "usage: mersenne_prp <odd exponent p >= 5> [--cpu | --gpu | --engine [--no-check | --emulated]]",
+    );
     assert!(p >= 5 && p % 2 == 1, "p must be odd and at least 5");
     if args.iter().any(|a| a == "--engine") {
         let fail = |msg: String| -> ! {
@@ -117,17 +120,36 @@ fn main() {
         };
         let gpu = gpu_env::open().unwrap_or_else(|e| fail(format!("no adapter: {e}")));
         println!("p = {p}: Mersenne engine on {}", gpu.describe());
+        let unchecked = args.iter().any(|a| a == "--no-check");
+        let emulated = args.iter().any(|a| a == "--emulated");
+        if unchecked && emulated {
+            fail("--emulated runs the checked engine; drop --no-check".to_string());
+        }
         let start = Instant::now();
-        let v = pollster::block_on(megamath::executor::gpu::mersenne::prp3_async(
-            &gpu,
-            p32,
-            |done, total| {
-                if done % 100_000 == 0 || done == total {
-                    println!("  {done} / {total}, {:.1} s", start.elapsed().as_secs_f64());
-                }
-            },
-        ))
-        .unwrap_or_else(|e| fail(format!("the Mersenne engine failed: {e}")));
+        let report = |done: u64, total: u64| {
+            if done.is_multiple_of(100_000) || done == total {
+                println!("  {done} / {total}, {:.1} s", start.elapsed().as_secs_f64());
+            }
+        };
+        use megamath::executor::gpu::mersenne::{CheckOptions, prp3_async, prp3_checked_async};
+        let (v, checked) = if unchecked {
+            let v = pollster::block_on(prp3_async(&gpu, p32, report));
+            (v, None)
+        } else {
+            match pollster::block_on(prp3_checked_async(
+                &gpu,
+                p32,
+                &CheckOptions {
+                    int64: emulated.then_some(megamath::kernel::Int64Mode::Emulated),
+                    ..CheckOptions::default()
+                },
+                report,
+            )) {
+                Ok(r) => (Ok(r.residue), Some((r.verifications, r.errors))),
+                Err(e) => (Err(e), None),
+            }
+        };
+        let v = v.unwrap_or_else(|e| fail(format!("the Mersenne engine failed: {e}")));
         let secs = start.elapsed().as_secs_f64();
         let digits = v.to_u64_digits();
         println!(
@@ -140,10 +162,15 @@ fn main() {
             digits.first().copied().unwrap_or(0),
             secs * 1000.0 / p as f64
         );
-        println!(
-            "  not verified: the engine checks only its carry flag, so a wrong value that stays in range \
-             (a GPU or driver fault) gives a wrong verdict; no Gerbicz-Li check yet"
-        );
+        match checked {
+            Some((verifications, errors)) => println!(
+                "  Gerbicz-Li: {verifications} verifications passed, {errors} failed and redone"
+            ),
+            None => println!(
+                "  not verified (--no-check): the engine checks only its carry flag, so a wrong value \
+                 that stays in range (a GPU or driver fault) gives a wrong verdict"
+            ),
+        }
         return;
     }
     let cpu_only = args.iter().any(|a| a == "--cpu");
@@ -159,7 +186,11 @@ fn main() {
     let force_gpu = args.iter().any(|a| a == "--gpu");
     let on_gpu = gpu_mul.is_some() && (force_gpu || width >= thresholds.gpu);
     match (&gpu, on_gpu) {
-        (Some(g), true) => println!("p = {p} ({width} limbs): GPU multiply on {}", g.describe()),
+        (Some(g), true) => println!(
+            "p = {p} ({width} limbs): GPU multiply ({}) on {}",
+            gpu_mul.as_ref().map_or("", |(_, m)| m.int64_mode().name()),
+            g.describe()
+        ),
         _ => println!(
             "p = {p} ({width} limbs): CPU multiply ({})",
             if cpu_only {
