@@ -12,13 +12,14 @@
 //!
 //! `PROBE_BATCH=N` makes the stand-in schedules submit `N` squarings at a time instead of the
 //! engine's batch (`2^23 / n`, at most 16,384 dispatches); the real engine keeps its own.
+//! `PROBE_SQUARINGS=N` times `N` squarings a run instead of 5,000 (for the longest transforms).
 //!
 //! An experiment, not a benchmark: one device, medians of a few runs.
 
 #[path = "../tests/common/gpu_env.rs"]
 mod gpu_env;
 
-use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt};
+use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::MersenneEngine;
 use megamath::kernel::mersenne::{TAIL_LOG2B, WORKGROUP, head_passes, tail_log2b};
@@ -26,7 +27,16 @@ use num_bigint::BigUint;
 use std::time::Instant;
 
 const DISPATCH_BUDGET: u64 = 1 << 14;
-const SQUARINGS: u64 = 5_000;
+/// Squarings a run: `PROBE_SQUARINGS` (a positive integer), or 5,000 when it is unset.
+fn squarings() -> u64 {
+    match std::env::var("PROBE_SQUARINGS") {
+        Err(_) => 5_000,
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => n,
+            _ => panic!("PROBE_SQUARINGS={v:?} is not a positive integer"),
+        },
+    }
+}
 const REPEATS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,49 +61,58 @@ fn grid(threads: u64) -> (u32, u32) {
     (x as u32, groups.div_ceil(x) as u32)
 }
 
-/// Stand-in WGSL for one stage: the same bindings (types, access) as the real stage.
-fn source(kind: Kind, mode: Mode) -> String {
+/// Stand-in WGSL for one stage: the same bindings (types, access) as the real stage, with words of
+/// `width` (`i32` or, for wide words, `i64`: the same bytes as the emulated form's `vec2<u32>`).
+fn source(kind: Kind, mode: Mode, width: WordWidth) -> String {
+    let (wt, to61) = match width {
+        WordWidth::Narrow => ("i32", "u64(u32(d))"),
+        WordWidth::Wide => ("i64", "u64(d)"),
+    };
     let (decls, body) = match kind {
         Kind::Load => (
-            "@group(0) @binding(1) var<storage, read> words: array<i32>;
+            format!(
+                "@group(0) @binding(1) var<storage, read> words: array<{wt}>;
 @group(0) @binding(2) var<storage, read_write> f31: array<u32>;
 @group(0) @binding(3) var<storage, read_write> f61: array<u64>;"
-                .to_string(),
-            "    let d = words[i] ^ i32(prm.zero);
+            ),
+            format!(
+                "    let d = words[i] ^ {wt}(prm.zero);
     f31[i] = u32(d);
-    f61[i] = u64(u32(d));"
-                .to_string(),
+    f61[i] = {to61};"
+            ),
         ),
         Kind::Head => return head_source(mode),
         Kind::Tail => return tail_source(mode),
         Kind::Carry1 => (
-            "@group(0) @binding(1) var<storage, read> f31: array<u32>;
+            format!(
+                "@group(0) @binding(1) var<storage, read> f31: array<u32>;
 @group(0) @binding(2) var<storage, read> f61: array<u64>;
-@group(0) @binding(3) var<storage, read_write> words: array<i32>;
+@group(0) @binding(3) var<storage, read_write> words: array<{wt}>;
 @group(0) @binding(4) var<storage, read_write> carries: array<i64>;"
-                .to_string(),
+            ),
             format!(
                 "    let j0 = i * {CARRY_CHUNK}u;
     let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
     var carry = i64(0);
     for (var j = j0; j < j1; j = j + 1u) {{
         let v = i64(f31[j]) ^ i64(f61[j]);
-        words[j] = i32(v) ^ i32(prm.zero);
+        words[j] = {wt}(v) ^ {wt}(prm.zero);
         carry = carry ^ (v & i64(prm.zero));
     }}
     carries[i] = carry;"
             ),
         ),
         Kind::Carry2 => (
-            "@group(0) @binding(1) var<storage, read_write> words: array<i32>;
+            format!(
+                "@group(0) @binding(1) var<storage, read_write> words: array<{wt}>;
 @group(0) @binding(2) var<storage, read> carries: array<i64>;
 @group(0) @binding(3) var<storage, read_write> flag: array<u32>;"
-                .to_string(),
+            ),
             format!(
                 "    let chunks = (prm.n + {CARRY_CHUNK}u - 1u) / {CARRY_CHUNK}u;
     let carry = carries[(i + chunks - 1u) % chunks];
     let j0 = i * {CARRY_CHUNK}u;
-    words[j0] = words[j0] ^ i32(carry & i64(prm.zero));
+    words[j0] = words[j0] ^ {wt}(carry & i64(prm.zero));
     if (prm.zero != 0u) {{ flag[0] = 1u; }}"
             ),
         ),
@@ -330,7 +349,7 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
             .write_buffer(&b, 0, &vec![0u8; bytes.max(16) as usize]);
         b
     };
-    let words = buf("words", 4 * n);
+    let words = buf("words", t.word_width().bytes() * n);
     let f31 = buf("f31", 8 * points);
     let f61 = buf("f61", 16 * points);
     let tabs = [
@@ -364,7 +383,7 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> Vec<Step> {
 
     let mut cache: Vec<(String, wgpu::ComputePipeline)> = Vec::new();
     let mut pipeline = |kind: Kind| {
-        let src = source(kind, mode);
+        let src = source(kind, mode, t.word_width());
         if let Some((_, p)) = cache.iter().find(|(s, _)| *s == src) {
             return p.clone();
         }
@@ -489,7 +508,8 @@ fn main() {
     let gpu = gpu_env::open().expect("no adapter");
     println!("adapter: {}", gpu.describe());
     println!(
-        "{SQUARINGS} squarings per run, median of {REPEATS} runs (variants interleaved), times per squaring"
+        "{} squarings per run, median of {REPEATS} runs (variants interleaved), times per squaring",
+        squarings()
     );
     for p in ps {
         let t = Ibdwt::new(p).expect("exponent");
@@ -511,21 +531,25 @@ fn main() {
                 let v = (k + r) % 4;
                 let secs = if v == 0 {
                     let start = Instant::now();
-                    pollster::block_on(engine.square_async(&gpu, SQUARINGS)).expect("square");
+                    pollster::block_on(engine.square_async(&gpu, squarings())).expect("square");
                     start.elapsed().as_secs_f64()
                 } else {
-                    replay(&gpu, &schedules[v - 1], t.log2n(), SQUARINGS)
+                    replay(&gpu, &schedules[v - 1], t.log2n(), squarings())
                 };
-                times[v].push(secs * 1e6 / SQUARINGS as f64);
+                times[v].push(secs * 1e6 / squarings() as f64);
             }
         }
         // The real engine's state must still be a sane value: read it back (checks the carry flag).
         pollster::block_on(engine.words_async(&gpu)).expect("carry flag");
         let real = median(times[0].clone());
         println!(
-            "\n2^{p} - 1: n = 2^{} words in 2^{} points, {dispatches} dispatches per squaring",
+            "\n2^{p} - 1: n = 2^{} words in 2^{} points, {dispatches} dispatches per squaring{}",
             t.log2n(),
-            t.log2_points()
+            t.log2_points(),
+            match t.word_width() {
+                WordWidth::Narrow => "",
+                WordWidth::Wide => ", 64-bit words",
+            }
         );
         for (v, name) in ["real", "memory", "empty", "tiny"].iter().enumerate() {
             let m = median(times[v].clone());
