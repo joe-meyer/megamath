@@ -1,21 +1,22 @@
 //! The Mersenne squaring engine: `x <- x^2 mod 2^p - 1`, repeated, with `x` resident on the GPU, by an
 //! irrational-base discrete weighted transform over GF(M31^2) and GF(M61^2) ([`crate::kernel::mersenne`];
-//! CPU twin [`crate::arith::mersenne`]). One squaring is a load with weights; the forward
-//! transform's first `log2 n - b` radix-2 stages in passes of at most 7 stages, each pass one
-//! dispatch in workgroup memory ([`head_passes`]); one dispatch that runs the remaining `b` forward
-//! stages, the pointwise square and the first `b` inverse stages in workgroup memory, on blocks of
-//! `2^b` points (`b = min(TAIL_LOG2B, log2 n) = min(10, log2 n)`); the inverse transform's last
-//! `log2 n - b` stages in the same passes; then the unweighting, the reconstruction and two carry
-//! passes. Every dispatch works in both fields at once: `2 ceil((log2 n - b) / 7) + 4` dispatches
-//! (6 up to n = 2^17, 8 up to 2^23), all recorded once.
-//! Many squarings go into one submission; the host reads the words back only when asked.
+//! CPU twin [`crate::arith::mersenne`]). The weighted words are real, so the transform is packed: two
+//! words a point, `m = n / 2` points. One squaring is a load with weights; the forward transform's
+//! first `log2 m - b` radix-2 stages in passes of at most 7 stages, each pass one dispatch in
+//! workgroup memory ([`head_passes`]); one dispatch that runs the remaining `b` forward stages on a
+//! block of `2^b` points and its mirror block, the pointwise square of each pair of mirror
+//! frequencies and the first `b` inverse stages ([`tail_log2b`]: `b = log2 m` up to `m = 2^10`, then
+//! 9); the inverse transform's last `log2 m - b` stages in the same passes; then the unweighting,
+//! the reconstruction and two carry passes. Every dispatch works in both fields at once: `2 ceil((log2
+//! m - b) / 7) + 4` dispatches (4 up to n = 2^11 words, 6 up to 2^17, 8 up to 2^24), all recorded
+//! once. Many squarings go into one submission; the host reads the words back only when asked.
 //!
-//! Limits: `p` from 64 to about 2.6e8 (a transform of at most 2^23 points, so one GF(M61^2) vector fits
-//! one 128 MiB storage binding; checked up to 2^23 points, see `tests/mersenne_engine.rs`). Device memory
-//! is about 56.5 `n` bytes in all (words 4, the two field vectors 8 and 16, the four twiddle tables
-//! 4 + 4 + 8 + 8 = 24, staging 4, the carries 0.5, per point); the Gerbicz-Li state of
-//! [`MersenneEngine::enable_check_async`] adds about 36 `n` (three word vectors and a second pair of
-//! field vectors). [`prp3_checked_async`] runs the probable-prime test under that check.
+//! Limits: `p` from 64 to about 5.2e8 (at most 2^24 words in 2^23 points, so one GF(M61^2) vector
+//! fits one 128 MiB storage binding; checked up to 2^24 words, see `tests/mersenne_engine.rs`).
+//! Device memory is about 32.5 bytes a word in all (words 4, the two field vectors 4 and 8, the four
+//! twiddle tables 2 + 2 + 4 + 4 = 12, staging 4, the carries 0.5); the Gerbicz-Li state of
+//! [`MersenneEngine::enable_check_async`] adds about 24 bytes a word (three word vectors and a second
+//! pair of field vectors). [`prp3_checked_async`] runs the probable-prime test under that check.
 //!
 //! The stages do their 64-bit arithmetic with `SHADER_INT64` where the device has it and with pairs of
 //! 32-bit words where it does not ([`Int64Mode`]), so the engine also runs under WebGPU in a browser;
@@ -27,7 +28,9 @@ use super::{Gpu, guarded};
 use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, crt_inverse};
 use crate::kernel::Int64Mode;
-use crate::kernel::mersenne::{PARAM_BYTES, Stage, TAIL_LOG2B, WORKGROUP, head_passes, requires};
+use crate::kernel::mersenne::{
+    PARAM_BYTES, Stage, TAIL_LOG2B, WORKGROUP, head_passes, requires, tail_log2b,
+};
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
 
@@ -49,9 +52,9 @@ fn grid(threads: u64) -> (u32, u32) {
     (x as u32, groups.div_ceil(x) as u32)
 }
 
-/// Bytes of the largest buffer the engine binds: the GF(M61^2) vector, 16 bytes a point.
+/// Bytes of the largest buffer the engine binds: the GF(M61^2) vector, 16 bytes a point (8 a word).
 fn largest_binding(t: &Ibdwt) -> u64 {
-    16 * t.n() as u64
+    16 * t.points() as u64
 }
 
 /// An error, before anything is allocated, if the largest buffer exceeds the adapter's limits (the
@@ -66,7 +69,7 @@ fn check_limits(limits: &wgpu::Limits, t: &Ibdwt) -> Result<(), String> {
             "2^{} - 1 needs a transform of 2^{} points, whose GF(M61^2) vector is {need} bytes, but \
              the adapter binds at most {limit} bytes in one storage buffer",
             t.p(),
-            t.log2n()
+            t.log2_points()
         ));
     }
     Ok(())
@@ -376,7 +379,8 @@ impl MersenneEngine {
 
     async fn build(gpu: &Gpu, t: Ibdwt, mode: Int64Mode) -> Result<MersenneEngine, String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
-        let (n, log2n) = (t.n(), t.log2n());
+        let (n, log2n, log2m) = (t.n(), t.log2n(), t.log2_points());
+        let points = t.points();
         let chunks = n.div_ceil(CARRY_CHUNK);
         let mut programs = Vec::new();
         for stage in Stage::ALL {
@@ -394,8 +398,8 @@ impl MersenneEngine {
 
         // Parameter blocks, packed at the device's uniform alignment: one for `count = n` (the load),
         // one per head pass (`count` = tiles per field, `log2h` = the pass's lowest stage `lo`, `m` its
-        // stages), one for the tail (`count` = blocks per field, `log2h` = the block's `log2b`), one
-        // for the chunks.
+        // stages), one for the tails (`count` = workgroups per field, one per pair of blocks,
+        // `log2h` = the block's `log2b`), one for the chunks. `lp` = log2 of the points in each.
         let stride = (u64::from(device.limits().min_uniform_buffer_offset_alignment)
             .max(SLOT_BYTES)
             / 4) as usize;
@@ -412,7 +416,7 @@ impl MersenneEngine {
                 t.e(M61),
                 crt_inverse() as u32,
                 m,
-                0,
+                log2m,
                 0,
                 0,
             ]);
@@ -420,20 +424,22 @@ impl MersenneEngine {
             (offset, PARAM_BYTES)
         };
         let full_slot = slot(n, 0, 0);
-        let passes = head_passes(log2n);
+        let passes = head_passes(log2m);
         let pass_slots: Vec<(u64, u64)> = passes
             .iter()
-            .map(|&(lo, m)| slot(n >> TAIL_LOG2B, lo, m))
+            .map(|&(lo, m)| slot(points >> TAIL_LOG2B, lo, m))
             .collect();
-        let log2b = TAIL_LOG2B.min(log2n);
-        let tail_slot = slot(n >> log2b, log2b, 0);
+        let log2b = tail_log2b(log2m);
+        // One workgroup per block and its mirror; one for the single block when there is one.
+        let tail_groups = (points >> log2b).div_ceil(2);
+        let tail_slot = slot(tail_groups, log2b, 0);
         let chunk_slot = slot(chunks, 0, 0);
 
         // Millions of sequential multiplies on this thread at the largest lengths: fine natively; in a
         // browser this blocks the page for a moment at large `p`.
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let storage = wgpu::BufferUsages::STORAGE;
-        let n64 = n as u64;
+        let (n64, points64) = (n as u64, points as u64);
         let b = guarded(device, "mersenne engine buffers", || {
             let make = |label: &str, bytes: u64, usage: wgpu::BufferUsages| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -463,8 +469,8 @@ impl MersenneEngine {
                     4 * n64,
                     storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 ),
-                f31: make("mersenne f31", 8 * n64, storage),
-                f61: make("mersenne f61", 16 * n64, storage),
+                f31: make("mersenne f31", 8 * points64, storage),
+                f61: make("mersenne f61", 16 * points64, storage),
                 tables: [
                     upload(
                         "tw31 forward",
@@ -519,8 +525,8 @@ impl MersenneEngine {
             chunk_slot,
             grids: Grids {
                 full: grid(n64),
-                tiles: grid(((2 * n64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
-                blocks: grid(((2 * n64) >> log2b) * u64::from(WORKGROUP)),
+                tiles: grid(((2 * points64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
+                blocks: grid(2 * tail_groups as u64 * u64::from(WORKGROUP)),
                 per_chunk: grid(chunks as u64),
             },
         };
@@ -542,7 +548,7 @@ impl MersenneEngine {
     }
 
     /// Allocates the Gerbicz-Li state (three more word vectors and one more pair of field vectors:
-    /// about 36 `n` bytes more) and records the dispatches the check uses. Needed by
+    /// about 24 bytes a word more) and records the dispatches the check uses. Needed by
     /// [`MersenneEngine::set_check`], [`MersenneEngine::mul_check_async`],
     /// [`MersenneEngine::verify_async`] and [`prp3_checked_async`]. Does nothing if already enabled.
     pub async fn enable_check_async(&mut self, gpu: &Gpu) -> Result<(), String> {
@@ -566,7 +572,7 @@ impl MersenneEngine {
 
     async fn build_check(&self, gpu: &Gpu) -> Result<Check, String> {
         let device = &gpu.device;
-        let n64 = self.t.n() as u64;
+        let (n64, points64) = (self.t.n() as u64, self.t.points() as u64);
         let three = self.t.to_words(&BigUint::from(3u32));
         let words_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
@@ -587,8 +593,8 @@ impl MersenneEngine {
                 make("mersenne check", 4 * n64, words_usage),
                 make("mersenne check aux", 4 * n64, words_usage),
                 three_buf,
-                make("mersenne g31", 8 * n64, wgpu::BufferUsages::STORAGE),
-                make("mersenne g61", 16 * n64, wgpu::BufferUsages::STORAGE),
+                make("mersenne g31", 8 * points64, wgpu::BufferUsages::STORAGE),
+                make("mersenne g61", 16 * points64, wgpu::BufferUsages::STORAGE),
             )
         })
         .await?;
@@ -645,7 +651,7 @@ impl MersenneEngine {
     }
 
     /// Squares the state `iterations` times. Submits batches of at most 2^23 / n squarings and at
-    /// most 2^14 dispatches (6 to 8 a squaring, see the module docs), at least one squaring, and waits after each,
+    /// most 2^14 dispatches (4 to 8 a squaring, see the module docs), at least one squaring, and waits after each,
     /// so no submission runs long and a failure surfaces promptly.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         self.usable(gpu)?;
@@ -951,7 +957,7 @@ struct Saved {
 ///
 /// `progress(done, p)` is called after every block. `Err` on a device error, after
 /// `opts.max_consecutive_errors` failed verifications in a row, or for a zero `block` or
-/// `blocks_per_verify`. Needs about 36 `n` bytes more device memory than [`prp3_async`].
+/// `blocks_per_verify`. Needs about 24 bytes a word more device memory than [`prp3_async`].
 pub async fn prp3_checked_async(
     gpu: &Gpu,
     p: u32,
@@ -1065,7 +1071,8 @@ mod tests {
 
     #[test]
     fn the_largest_transform_fits_the_default_limits_and_a_smaller_limit_is_an_error() {
-        let t = Ibdwt::with_log2n(250_000_000, 23).expect("a 2^23-point transform");
+        let t = Ibdwt::with_log2n(500_000_000, 24).expect("2^24 words, a 2^23-point transform");
+        assert_eq!(t.log2_points(), 23);
         let defaults = wgpu::Limits::default();
         assert_eq!(check_limits(&defaults, &t), Ok(()));
         let small = wgpu::Limits {

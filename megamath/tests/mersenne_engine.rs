@@ -192,6 +192,71 @@ fn the_emulated_engine_matches_native_word_for_word() {
     }
 }
 
+/// The packed engine (two words a point) against the full-length transform it replaced: the CPU
+/// twin's `square_unpacked` and `mul_unpacked`, which the unpacked engine matched word for word. Both
+/// int64 forms; random values and the extreme words; every shape of the packed tail and head passes:
+/// one block of 2 points (M64, M89) up to one of 2^10 (M44497), the first paired blocks with one head
+/// pass of 2 stages (M86243), one pass of 3, 5 and 7 stages (M216091, M756839, M2976221) and two
+/// passes of 4 (M6000001, 2^18 words in 2^17 points).
+#[test]
+fn the_packed_engine_matches_the_unpacked_transform_word_for_word() {
+    let Some(gpu) = open("packed against unpacked") else {
+        return;
+    };
+    let mut rng = XorShift64::new(65);
+    for p in [
+        64u32, 89, 1279, 4423, 44497, 86243, 216_091, 756_839, 2_976_221, 6_000_001,
+    ] {
+        let t = Ibdwt::new(p).unwrap();
+        let n = t.modulus();
+        let low: Vec<i32> = (0..t.n()).map(|j| -(1i32 << (t.bits(j) - 1))).collect();
+        let high: Vec<i32> = (0..t.n()).map(|j| (1i32 << (t.bits(j) - 1)) - 1).collect();
+        let x = t.to_words(&random_below(&mut rng, &n));
+        let d = t.to_words(&random_below(&mut rng, &n));
+        let cases = [(d, x), (low.clone(), low), (high.clone(), high)];
+        let want: Vec<(Vec<i32>, Vec<i32>)> = cases
+            .iter()
+            .map(|(d, x)| {
+                let mut sq = x.clone();
+                for _ in 0..2 {
+                    t.square_unpacked(&mut sq).unwrap();
+                }
+                let mut prod = d.clone();
+                t.mul_unpacked(&mut prod, x).unwrap();
+                (sq, prod)
+            })
+            .collect();
+        for mode in Int64Mode::ALL {
+            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
+            pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
+            for (k, ((d, x), want)) in cases.iter().zip(&want).enumerate() {
+                e.set_words(&gpu, x).unwrap();
+                e.set_check(&gpu, d).unwrap();
+                pollster::block_on(e.mul_check_async(&gpu)).unwrap();
+                pollster::block_on(e.square_async(&gpu, 2)).unwrap();
+                let sq = pollster::block_on(e.words_async(&gpu)).unwrap();
+                let prod = pollster::block_on(e.check_words_async(&gpu)).unwrap();
+                assert!(
+                    sq == want.0,
+                    "M{p} {} case {k}: squares differ",
+                    mode.name()
+                );
+                assert!(
+                    prod == want.1,
+                    "M{p} {} case {k}: products differ",
+                    mode.name()
+                );
+            }
+        }
+        eprintln!(
+            "M{p}: 2^{} words in 2^{} points match",
+            t.log2n(),
+            t.log2_points()
+        );
+    }
+}
+
 /// The checked test in the emulated form: the known answers, and a fault caught and redone.
 #[test]
 fn checked_prp3_in_the_emulated_form_gives_the_known_answers() {
@@ -405,7 +470,7 @@ fn the_engine_refuses_what_it_cannot_do() {
         return;
     };
     assert!(pollster::block_on(MersenneEngine::new_async(&gpu, 63)).is_err());
-    assert!(pollster::block_on(MersenneEngine::new_async(&gpu, 300_000_000)).is_err());
+    assert!(pollster::block_on(MersenneEngine::new_async(&gpu, 600_000_000)).is_err());
     let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, 1279)).unwrap();
     let err = engine.set_words(&gpu, &[0; 3]).unwrap_err();
     assert!(err.contains("words"), "{err}");
@@ -436,8 +501,9 @@ fn a_lost_device_errs_and_then_refuses() {
     assert!(err.contains("failed earlier"), "{err}");
 }
 
-/// The advertised range, at 2^18, 2^20 and 2^23 points: two squarings on the GPU against two of the CPU
-/// twin, word for word (and at 2^18 also against `num-bigint`).
+/// The advertised range, at 2^18, 2^20, 2^23 and 2^24 words (2^17 to 2^23 points): two squarings on
+/// the GPU against two of the full-length CPU reference ([`Ibdwt::square_unpacked`]), word for word,
+/// and at 2^18 also against `num-bigint`.
 #[test]
 #[ignore = "manual: large lengths, minutes"]
 fn large_lengths_match_the_cpu_twin() {
@@ -445,13 +511,18 @@ fn large_lengths_match_the_cpu_twin() {
         return;
     };
     let mut rng = XorShift64::new(23);
-    for (p, log2n) in [(6_000_001u32, 18u32), (20_000_001, 20), (259_999_999, 23)] {
+    for (p, log2n) in [
+        (6_000_001u32, 18u32),
+        (20_000_001, 20),
+        (259_999_999, 23),
+        (519_999_999, 24),
+    ] {
         let t = Ibdwt::new(p).unwrap();
         assert_eq!(t.log2n(), log2n, "p {p}");
         let start = std::time::Instant::now();
         let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
         eprintln!(
-            "p {p}, 2^{log2n} points: engine built in {:.1?}",
+            "p {p}, 2^{log2n} words: engine built in {:.1?}",
             start.elapsed()
         );
         let x = random_below(&mut rng, &t.modulus());
@@ -465,16 +536,15 @@ fn large_lengths_match_the_cpu_twin() {
             start.elapsed()
         );
         let start = std::time::Instant::now();
-        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let mut cpu = words;
         for _ in 0..2 {
-            t.square(&mut cpu, &t31, &t61).unwrap();
+            t.square_unpacked(&mut cpu).unwrap();
         }
         eprintln!(
-            "p {p}: 2 squarings on the CPU twin in {:.1?}",
+            "p {p}: 2 squarings on the full-length CPU reference in {:.1?}",
             start.elapsed()
         );
-        assert!(got == cpu, "p {p}: GPU words differ from the CPU twin");
+        assert!(got == cpu, "p {p}: GPU words differ from the CPU reference");
         if log2n == 18 {
             // num-bigint's division is quadratic, so reduce by folding: 2^p = 1.
             let fold = |v: BigUint| {
@@ -488,7 +558,7 @@ fn large_lengths_match_the_cpu_twin() {
             let sq = fold(&x * &x);
             assert_eq!(t.value(&got), fold(&sq * &sq), "p {p}");
         }
-        eprintln!("p {p}: 2^{log2n} points match");
+        eprintln!("p {p}: 2^{log2n} words match");
     }
 }
 
