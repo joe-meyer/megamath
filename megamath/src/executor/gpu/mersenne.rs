@@ -40,7 +40,7 @@ use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
     PARAM_BYTES, Stage, TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP,
-    head_passes, requires, tail_log2b,
+    head_passes, requires, tail_log2b, tail_twiddles,
 };
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
@@ -52,6 +52,11 @@ pub const CHECKPOINT: u64 = 10_000;
 /// at the shortest transforms (where a squaring is many tiny dispatches), so no wait nears the poll
 /// timeout on a slow adapter (a timed-out wait poisons the whole [`Gpu`]) and encoding stays small.
 const DISPATCH_BUDGET: u64 = 1 << 14;
+
+/// Compute passes a submission of [`MersenneEngine::stage_times_async`], one a dispatch, two
+/// timestamps each (so well inside one query set's 4,096): an RX 6700 XT (Vulkan, Windows) lost the
+/// device on 2,044 passes in one submission.
+const TIMED_PASSES: u64 = 512;
 
 /// Parameter blocks sit at this stride at least (the device's uniform alignment when larger).
 const SLOT_BYTES: u64 = 256;
@@ -108,8 +113,31 @@ fn check_limits(limits: &wgpu::Limits, t: &Ibdwt) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a squaring's GPU time goes, from [`MersenneEngine::stage_times_async`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageTimes {
+    /// The dispatches of one squaring, in order.
+    pub squaring: Vec<StageTime>,
+    /// The dispatches that end each batch of squarings (carry pass 2, which settles the words;
+    /// none when the transform has no head pass): once a batch, not once a squaring.
+    pub settle: Vec<StageTime>,
+}
+
+/// The mean GPU time of one dispatch, from [`MersenneEngine::stage_times_async`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageTime {
+    /// The stage dispatched.
+    pub stage: Stage,
+    /// Workgroups in its grid.
+    pub workgroups: u64,
+    /// Mean time between the GPU timestamps at the start and the end of its compute pass, in
+    /// microseconds.
+    pub micros: f64,
+}
+
 /// A dispatch recorded once and replayed by every squaring.
 struct Recorded {
+    stage: Stage,
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     grid: (u32, u32),
@@ -233,6 +261,7 @@ impl Plan {
             entries: &entries,
         });
         Recorded {
+            stage,
             pipeline,
             group,
             grid,
@@ -614,22 +643,22 @@ impl MersenneEngine {
                 tables: [
                     upload(
                         "tw31 forward",
-                        bytemuck::cast_slice(&flatten32(&t31.forward)),
+                        bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.forward, log2m))),
                         storage,
                     ),
                     upload(
                         "tw31 inverse",
-                        bytemuck::cast_slice(&flatten32(&t31.inverse)),
+                        bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.inverse, log2m))),
                         storage,
                     ),
                     upload(
                         "tw61 forward",
-                        bytemuck::cast_slice(&flatten64(&t61.forward)),
+                        bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.forward, log2m))),
                         storage,
                     ),
                     upload(
                         "tw61 inverse",
-                        bytemuck::cast_slice(&flatten64(&t61.inverse)),
+                        bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.inverse, log2m))),
                         storage,
                     ),
                 ],
@@ -870,6 +899,149 @@ impl MersenneEngine {
             done += count;
         }
         Ok(())
+    }
+
+    /// Squares the state `iterations` times, as [`MersenneEngine::square_async`] does, with each
+    /// dispatch in a compute pass of its own that writes a GPU timestamp at its start and its end;
+    /// returns the mean GPU time of each dispatch of a squaring and of the settle that ends a batch
+    /// ([`StageTimes`]). For finding where a squaring spends its
+    /// time: the separate passes can cost what dispatches in one pass do not, so the times need not
+    /// add up to what `square_async` takes, and a browser may round timestamps coarsely.
+    ///
+    /// Needs a device with `wgpu::Features::TIMESTAMP_QUERY`, which [`Gpu::open`] does not request;
+    /// without it, or with `iterations == 0`, an error, and the engine stays usable. So does a device
+    /// that writes no timestamps (the squarings are done, the words settled); a device error fails
+    /// the engine, as in `square_async`.
+    pub async fn stage_times_async(
+        &mut self,
+        gpu: &Gpu,
+        iterations: u64,
+    ) -> Result<StageTimes, String> {
+        if !gpu
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            return Err("stage timing needs a device with wgpu::Features::TIMESTAMP_QUERY".into());
+        }
+        if iterations == 0 {
+            return Err("stage timing needs at least one squaring".into());
+        }
+        self.guard(gpu, async |e: &Self| e.time_steps(gpu, iterations).await)
+            .await?
+    }
+
+    /// [`MersenneEngine::stage_times_async`] after its checks: batches as [`MersenneEngine::run_steps`]
+    /// makes them, but of at most [`TIMED_PASSES`] passes, each read back after its wait. The inner
+    /// `Err`: the device wrote no timestamps, which leaves the engine usable.
+    async fn time_steps(
+        &self,
+        gpu: &Gpu,
+        times: u64,
+    ) -> Result<Result<StageTimes, String>, String> {
+        let (steps, settle) = (&self.iteration, &self.settle);
+        let per = steps.len() as u64;
+        let batch = ((1u64 << 23) >> self.t.log2n())
+            .min(TIMED_PASSES.saturating_sub(settle.len() as u64) / per)
+            .max(1);
+        let slots = batch.min(times) * per + settle.len() as u64;
+        let set = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("mersenne stage times"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2 * slots as u32,
+        });
+        let bytes = 16 * slots;
+        let buffer = |label, usage| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolved = buffer(
+            "mersenne stage times",
+            wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let staging = buffer(
+            "mersenne stage times staging",
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        // Ticks summed per dispatch of a squaring, then per dispatch of the settle.
+        let mut ticks = vec![0u64; steps.len() + settle.len()];
+        let mut batches = 0u64;
+        let mut done = 0;
+        while done < times {
+            let count = batch.min(times - done);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let mut used = 0u32;
+            for step in (0..count).flat_map(|_| steps).chain(settle) {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(step.stage.name()),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &set,
+                        beginning_of_pass_write_index: Some(used),
+                        end_of_pass_write_index: Some(used + 1),
+                    }),
+                });
+                pass.set_pipeline(&step.pipeline);
+                pass.set_bind_group(0, &step.group, &[]);
+                pass.dispatch_workgroups(step.grid.0, step.grid.1, 1);
+                used += 2;
+            }
+            gpu.queue.submit([enc.finish()]);
+            gpu.wait_async().await?;
+            gpu.check_health()?;
+            // Resolved in a submission of its own, once the batch is done: resolved in the same
+            // one, the first timestamps a process wrote read back as zeros on an RX 6700 XT (Vulkan,
+            // Windows).
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            enc.resolve_query_set(&set, 0..used, &resolved, 0);
+            enc.copy_buffer_to_buffer(&resolved, 0, &staging, 0, 8 * u64::from(used));
+            gpu.queue.submit([enc.finish()]);
+            gpu.wait_async().await?;
+            let raw = gpu.read_back_async(&staging, 8 * u64::from(used)).await?;
+            let stamps: Vec<u64> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[lo, hi]| u64::from(*lo) | (u64::from(*hi) << 32))
+                .collect();
+            if stamps.iter().all(|&s| s == 0) {
+                // The batch ran and settled: the words are right, only the times are missing.
+                return Ok(Err("the device wrote no timestamps".into()));
+            }
+            for (k, [begin, end]) in stamps.as_chunks::<2>().0.iter().enumerate() {
+                // Dispatches of the squarings, in order, then the settle's.
+                let slot = if (k as u64) < count * per {
+                    k % steps.len()
+                } else {
+                    steps.len() + (k - (count * per) as usize)
+                };
+                ticks[slot] += end.saturating_sub(*begin);
+            }
+            done += count;
+            batches += 1;
+        }
+        let nanos_a_tick = f64::from(gpu.queue.get_timestamp_period());
+        let time = |s: &Recorded, t: u64, runs: u64| StageTime {
+            stage: s.stage,
+            workgroups: u64::from(s.grid.0) * u64::from(s.grid.1),
+            micros: t as f64 * nanos_a_tick / 1000.0 / runs as f64,
+        };
+        let (a, b) = ticks.split_at(steps.len());
+        Ok(Ok(StageTimes {
+            squaring: steps
+                .iter()
+                .zip(a)
+                .map(|(s, &t)| time(s, t, times))
+                .collect(),
+            settle: settle
+                .iter()
+                .zip(b)
+                .map(|(s, &t)| time(s, t, batches))
+                .collect(),
+        }))
     }
 
     /// Runs `f` if the engine is usable and the device healthy; any error marks the engine failed.

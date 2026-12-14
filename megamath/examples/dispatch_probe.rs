@@ -14,6 +14,15 @@
 //! engine's batch (`2^23 / n`, at most 16,384 dispatches); the real engine keeps its own.
 //! `PROBE_SQUARINGS=N` times `N` squarings a run instead of 5,000 (for the longest transforms).
 //!
+//! Where the adapter has timestamp queries (`wgpu::Features::TIMESTAMP_QUERY`), it then times every
+//! dispatch on the GPU, each in a compute pass of its own: the real engine's
+//! (`MersenneEngine::stage_times_async`) next to the `memory` stand-in's, so each stage shows how
+//! far it is from its memory floor, and the sum of the stages how much of a squaring falls between
+//! the dispatches.
+//!
+//! The stand-ins use the engine's planar tile layout and its tail twiddle table, so `memory` makes
+//! the same accesses as the real stages.
+//!
 //! An experiment, not a benchmark: one device, medians of a few runs.
 
 #[path = "../tests/common/gpu_env.rs"]
@@ -21,7 +30,7 @@ mod gpu_env;
 
 use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth};
 use megamath::executor::gpu::Gpu;
-use megamath::executor::gpu::mersenne::MersenneEngine;
+use megamath::executor::gpu::mersenne::{MersenneEngine, StageTime};
 use megamath::kernel::mersenne::{
     TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP, head_passes, tail_log2b,
 };
@@ -161,7 +170,8 @@ fn tail_source(mode: Mode) -> String {
             let kk = k & (b / 2u - 1u);
             let j = kk & (h - 1u);
             let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
-            let t = j << (prm.log2n - s);
+            // The tail's compact table, after the 2^(lp - 1) powers, as the engine reads it.
+            let t = (1u << (prm.log2n - 1u)) + (j << (lb - s));
             let w = C{q}({tab}{q}[2u * t] & z, {tab}{q}[2u * t + 1u] & z);
             let u = get{q}(i0);
             let v = get{q}(i0 + h);
@@ -384,17 +394,17 @@ struct C31 {{ re: u32, im: u32 }}
 struct C61 {{ re: u64, im: u64 }}
 var<workgroup> t31: array<u32, {w31}>;
 var<workgroup> t61: array<u32, {w61}>;
-fn get31(e: u32) -> C31 {{ return C31(t31[2u * e], t31[2u * e + 1u]); }}
-fn put31(e: u32, c: C31) {{ t31[2u * e] = c.re; t31[2u * e + 1u] = c.im; }}
+fn get31(e: u32) -> C31 {{ return C31(t31[e], t31[e + 1024u]); }}
+fn put31(e: u32, c: C31) {{ t31[e] = c.re; t31[e + 1024u] = c.im; }}
 fn get61(e: u32) -> C61 {{
-    return C61(u64(t61[4u * e]) | (u64(t61[4u * e + 1u]) << 32u),
-               u64(t61[4u * e + 2u]) | (u64(t61[4u * e + 3u]) << 32u));
+    return C61(u64(t61[e]) | (u64(t61[e + 1024u]) << 32u),
+               u64(t61[e + 2048u]) | (u64(t61[e + 3072u]) << 32u));
 }}
 fn put61(e: u32, c: C61) {{
-    t61[4u * e] = u32(c.re);
-    t61[4u * e + 1u] = u32(c.re >> 32u);
-    t61[4u * e + 2u] = u32(c.im);
-    t61[4u * e + 3u] = u32(c.im >> 32u);
+    t61[e] = u32(c.re);
+    t61[e + 1024u] = u32(c.re >> 32u);
+    t61[e + 2048u] = u32(c.im);
+    t61[e + 3072u] = u32(c.im >> 32u);
 }}
 @group(0) @binding(1) var<storage, read> data31: array<u32>;
 @group(0) @binding(2) var<storage, read> tab31: array<u32>;
@@ -501,17 +511,17 @@ struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pa
 struct C31 {{ re: u32, im: u32 }}
 struct C61 {{ re: u64, im: u64 }}
 var<workgroup> tile: array<u32, {words}>;
-fn get31(e: u32) -> C31 {{ return C31(tile[2u * e], tile[2u * e + 1u]); }}
-fn put31(e: u32, c: C31) {{ tile[2u * e] = c.re; tile[2u * e + 1u] = c.im; }}
+fn get31(e: u32) -> C31 {{ return C31(tile[e], tile[e + 1024u]); }}
+fn put31(e: u32, c: C31) {{ tile[e] = c.re; tile[e + 1024u] = c.im; }}
 fn get61(e: u32) -> C61 {{
-    return C61(u64(tile[4u * e]) | (u64(tile[4u * e + 1u]) << 32u),
-               u64(tile[4u * e + 2u]) | (u64(tile[4u * e + 3u]) << 32u));
+    return C61(u64(tile[e]) | (u64(tile[e + 1024u]) << 32u),
+               u64(tile[e + 2048u]) | (u64(tile[e + 3072u]) << 32u));
 }}
 fn put61(e: u32, c: C61) {{
-    tile[4u * e] = u32(c.re);
-    tile[4u * e + 1u] = u32(c.re >> 32u);
-    tile[4u * e + 2u] = u32(c.im);
-    tile[4u * e + 3u] = u32(c.im >> 32u);
+    tile[e] = u32(c.re);
+    tile[e + 1024u] = u32(c.re >> 32u);
+    tile[e + 2048u] = u32(c.im);
+    tile[e + 3072u] = u32(c.im >> 32u);
 }}
 {fields}
 @compute @workgroup_size({WORKGROUP})
@@ -556,11 +566,13 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
     let words = buf("words", t.word_width().bytes() * n);
     let f31 = buf("f31", 8 * points);
     let f61 = buf("f61", 16 * points);
+    // The powers, then the tails' compact table (`kernel::mersenne::tail_twiddles`).
+    let entries = points / 2 + (1u64 << (tail_log2b(log2m) - 1));
     let tabs = [
-        buf("tw31f", 4 * points),
-        buf("tw31i", 4 * points),
-        buf("tw61f", 8 * points),
-        buf("tw61i", 8 * points),
+        buf("tw31f", 8 * entries),
+        buf("tw31i", 8 * entries),
+        buf("tw61f", 16 * entries),
+        buf("tw61i", 16 * entries),
     ];
     let carries = buf("carries", 8 * chunks);
     let flag = buf("flag", 4);
@@ -725,6 +737,139 @@ fn replay(gpu: &Gpu, (steps, settle): &(Vec<Step>, Vec<Step>), log2n: u32, itera
     start.elapsed().as_secs_f64()
 }
 
+/// The mean GPU time of each dispatch of `steps`, then of `settle`, in microseconds: `steps`
+/// `iterations` times, each dispatch in a compute pass of its own with timestamps at its start and
+/// end, in batches of `2^23 / n` squarings and at most `TIMED_PASSES` passes, each ending with
+/// `settle` (as `MersenneEngine::stage_times_async` times the engine).
+fn time_passes(
+    gpu: &Gpu,
+    (steps, settle): &(Vec<Step>, Vec<Step>),
+    log2n: u32,
+    iterations: u64,
+) -> (Vec<f64>, Vec<f64>) {
+    const TIMED_PASSES: u64 = 512;
+    let per = steps.len() as u64;
+    let batch = ((1u64 << 23) >> log2n)
+        .min((TIMED_PASSES - settle.len() as u64) / per)
+        .max(1);
+    let slots = batch.min(iterations) * per + settle.len() as u64;
+    let set = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("probe times"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 2 * slots as u32,
+    });
+    let buffer = |usage| {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe times"),
+            size: 16 * slots,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+    let staging = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let mut ticks = vec![0u64; steps.len() + settle.len()];
+    let (mut done, mut batches) = (0, 0u64);
+    while done < iterations {
+        let count = batch.min(iterations - done);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        let mut used = 0u32;
+        for s in (0..count).flat_map(|_| steps).chain(settle) {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("probe"),
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &set,
+                    beginning_of_pass_write_index: Some(used),
+                    end_of_pass_write_index: Some(used + 1),
+                }),
+            });
+            pass.set_pipeline(&s.pipeline);
+            pass.set_bind_group(0, &s.group, &[]);
+            pass.dispatch_workgroups(s.grid.0, s.grid.1, 1);
+            used += 2;
+        }
+        gpu.queue.submit([enc.finish()]);
+        pollster::block_on(gpu.wait_async()).expect("wait");
+        // Resolved once the batch is done, as the engine does.
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.resolve_query_set(&set, 0..used, &resolved, 0);
+        enc.copy_buffer_to_buffer(&resolved, 0, &staging, 0, 8 * u64::from(used));
+        gpu.queue.submit([enc.finish()]);
+        pollster::block_on(gpu.wait_async()).expect("wait");
+        let raw = gpu
+            .read_back(&staging, 8 * u64::from(used))
+            .expect("timestamps");
+        for (k, [b0, b1, e0, e1]) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let begin = u64::from(*b0) | (u64::from(*b1) << 32);
+            let end = u64::from(*e0) | (u64::from(*e1) << 32);
+            let slot = if (k as u64) < count * per {
+                k % steps.len()
+            } else {
+                steps.len() + k - (count * per) as usize
+            };
+            ticks[slot] += end.saturating_sub(begin);
+        }
+        done += count;
+        batches += 1;
+    }
+    let us = f64::from(gpu.queue.get_timestamp_period()) / 1000.0;
+    let (a, b) = ticks.split_at(steps.len());
+    (
+        a.iter()
+            .map(|&t| t as f64 * us / iterations as f64)
+            .collect(),
+        b.iter().map(|&t| t as f64 * us / batches as f64).collect(),
+    )
+}
+
+/// `gpu`'s adapter opened again with timestamp queries as well, and the same limits; `None` when
+/// the adapter has none.
+fn with_timestamps(gpu: &Gpu) -> Option<Gpu> {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: gpu_env::instance_backends().unwrap_or(wgpu::Backends::all()),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .await
+            .into_iter()
+            .find(|a| a.get_info() == gpu.info)?;
+        if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: gpu.device.features() | wgpu::Features::TIMESTAMP_QUERY,
+                required_limits: gpu.device.limits(),
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        let mut timed = Gpu::from_parts(gpu.info.clone(), gpu.has_subgroups, device, queue);
+        if let Some(timeout) = gpu_env::poll_timeout() {
+            timed.set_poll_timeout(timeout);
+        }
+        Some(timed)
+    })
+}
+
+/// One line of the stage table: the engine's dispatch, the stand-in's time (if it has one) and its
+/// share of the stages' sum.
+fn stage_line(real: &StageTime, memory: Option<f64>, sum: f64) {
+    let mem = match memory {
+        Some(m) => format!("{m:9.1}  {:6.2}x", real.micros / m),
+        None => format!("{:>9}  {:>7}", "-", "-"),
+    };
+    println!(
+        "    {:<24} {:>8} {:9.1} {mem}  {:5.1}%",
+        real.stage.name(),
+        real.workgroups,
+        real.micros,
+        100.0 * real.micros / sum
+    );
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
@@ -741,7 +886,18 @@ fn main() {
         ps
     };
     let gpu = gpu_env::open().expect("no adapter");
-    println!("adapter: {}", gpu.describe());
+    // The stage table runs on a second device with timestamp queries; the rest on `gpu` as opened
+    // for the engine (enabling timestamps may change a driver's speed).
+    let timed = with_timestamps(&gpu);
+    println!(
+        "adapter: {}{}",
+        gpu.describe(),
+        if timed.is_some() {
+            ""
+        } else {
+            " (no timestamp queries: no stage table)"
+        }
+    );
     println!(
         "{} squarings per run, median of {REPEATS} runs (variants interleaved), times per squaring",
         squarings()
@@ -797,6 +953,52 @@ fn main() {
                 "  {name:<7} {m:8.1} us/squaring  ({:5.2} us/dispatch, {:5.1}% of real)  range {lo:.1}..{hi:.1}",
                 m / dispatches as f64,
                 100.0 * m / real
+            );
+        }
+        drop(engine);
+        drop(schedules);
+        if let Some(tg) = &timed {
+            let n = squarings();
+            let mut e = pollster::block_on(MersenneEngine::new_async(tg, p)).expect("engine");
+            e.set_words(tg, &w).expect("words");
+            let memory = build(tg, &t, Mode::Memory);
+            // Warm up as above.
+            pollster::block_on(e.stage_times_async(tg, 500)).expect("stage times");
+            time_passes(tg, &memory, t.log2n(), 500);
+            let st = pollster::block_on(e.stage_times_async(tg, n)).expect("stage times");
+            let (mem, mem_settle) = time_passes(tg, &memory, t.log2n(), n);
+            let sum: f64 = st.squaring.iter().map(|s| s.micros).sum();
+            println!(
+                "  stages (GPU timestamps, one pass a dispatch, {n} squarings; `memory` = the stand-in):"
+            );
+            println!(
+                "    {:<24} {:>8} {:>9} {:>9}  {:>7}  {:>6}",
+                "stage", "groups", "real us", "memory us", "ratio", "share"
+            );
+            // The stand-ins model every stage but the 16 KiB `DitCarry`: compare them only when
+            // the schedules line up.
+            let aligned = mem.len() == st.squaring.len();
+            for (k, s) in st.squaring.iter().enumerate() {
+                stage_line(s, aligned.then(|| mem[k]), sum);
+            }
+            let settle_sum: f64 = st.settle.iter().map(|s| s.micros).sum();
+            for (k, s) in st.settle.iter().enumerate() {
+                println!(
+                    "    then once a batch: {} {:.1} us (memory {:.1})",
+                    s.stage.name(),
+                    s.micros,
+                    mem_settle.get(k).copied().unwrap_or(f64::NAN)
+                );
+            }
+            println!(
+                "    sum of a squaring's stages {sum:.1} us, real {real:.1} us: {:.1} us ({:.1}%) outside them{}",
+                real - sum,
+                100.0 * (real - sum) / real,
+                if settle_sum > 0.0 {
+                    " (the settle runs once a batch, so is not in the sum)"
+                } else {
+                    ""
+                }
             );
         }
     }
