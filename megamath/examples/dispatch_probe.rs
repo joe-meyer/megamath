@@ -156,40 +156,81 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 
 /// Stand-in for `Stage::Tail`: the same loads and stores of a block and its mirror block, the same
-/// tile, the same per-stage twiddle reads, tile traffic and barriers, and a pair step that reads a
+/// tile, the same twiddle reads, tile traffic and barriers (two stages between barriers, as the
+/// engine's tail runs them), and a pair step that reads a
 /// twiddle and two tile elements and writes both, the arithmetic replaced by XORs with zero.
 /// (`prm.log2n` holds log2 of the points here, as `lp` does in the engine.)
 fn tail_source(mode: Mode) -> String {
     let mut fields = String::new();
     for (q, w, b0) in [("31", "u32", 1), ("61", "u64", 4)] {
-        let pass = |tab: &str| {
+        // Two stages between barriers, as the engine's tail runs them: four points and three
+        // twiddles an invocation (`QUAD` holds the stage pair's group shift and twiddle shifts).
+        let quad = |tab: &str, grp: &str, ta: &str, tb: &str, tc: &str| {
             format!(
-                "    for (var s = S0; COND; s = NEXT) {{
-        let h = 1u << (s - 1u);
-        for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
-            let kk = k & (b / 2u - 1u);
-            let j = kk & (h - 1u);
-            let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
-            // The tail's compact table, after the 2^(lp - 1) powers, as the engine reads it.
-            let t = (1u << (prm.log2n - 1u)) + (j << (lb - s));
-            let w = C{q}({tab}{q}[2u * t] & z, {tab}{q}[2u * t + 1u] & z);
-            let u = get{q}(i0);
-            let v = get{q}(i0 + h);
-            put{q}(i0, C{q}(u.re ^ w.re, u.im ^ w.im));
-            put{q}(i0 + h, C{q}(v.re ^ w.re, v.im ^ w.im));
+                "        for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
+            let kk = k & (b / 4u - 1u);
+            let j = kk & (hq - 1u);
+            let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> ({grp})) << ({grp} + 2u)) + j;
+            let base = 1u << (prm.log2n - 1u);
+            let ta = base + (j << ({ta}));
+            let tb = base + ((j + hq) << ({tb}));
+            let tc = base + (j << ({tc}));
+            let wa = C{q}({tab}{q}[2u * ta] & z, {tab}{q}[2u * ta + 1u] & z);
+            let wb = C{q}({tab}{q}[2u * tb] & z, {tab}{q}[2u * tb + 1u] & z);
+            let wc = C{q}({tab}{q}[2u * tc] & z, {tab}{q}[2u * tc + 1u] & z);
+            let x0 = get{q}(i0);
+            let x1 = get{q}(i0 + hq);
+            let x2 = get{q}(i0 + h);
+            let x3 = get{q}(i0 + h + hq);
+            put{q}(i0, C{q}(x0.re ^ wa.re, x0.im ^ wb.im));
+            put{q}(i0 + hq, C{q}(x1.re ^ wb.re, x1.im ^ wc.im));
+            put{q}(i0 + h, C{q}(x2.re ^ wc.re, x2.im ^ wa.im));
+            put{q}(i0 + h + hq, C{q}(x3.re ^ wa.re, x3.im ^ wc.im));
         }}
-        workgroupBarrier();
-    }}"
+        workgroupBarrier();"
             )
         };
-        let dif = pass("fwd")
-            .replace("S0", "lb")
-            .replace("COND", "s > 0u")
-            .replace("NEXT", "s - 1u");
-        let dit = pass("inv")
-            .replace("S0", "1u")
-            .replace("COND", "s <= lb")
-            .replace("NEXT", "s + 1u");
+        // Stage 1 alone: pairs of neighbours, twiddle entry 0.
+        let single = |tab: &str| {
+            format!(
+                "        for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
+            let t = 1u << (prm.log2n - 1u);
+            let w = C{q}({tab}{q}[2u * t] & z, {tab}{q}[2u * t + 1u] & z);
+            let u = get{q}(2u * k);
+            let v = get{q}(2u * k + 1u);
+            put{q}(2u * k, C{q}(u.re ^ w.re, u.im ^ w.im));
+            put{q}(2u * k + 1u, C{q}(v.re ^ w.re, v.im ^ w.im));
+        }}
+        workgroupBarrier();"
+            )
+        };
+        let dif = format!(
+            "    var s = lb;
+    for (; s >= 2u; s = s - 2u) {{
+        let h = 1u << (s - 1u);
+        let hq = h / 2u;
+{q4}
+    }}
+    if (s == 1u) {{
+{one}
+    }}",
+            q4 = quad("fwd", "s - 2u", "lb - s", "lb - s", "lb - s + 1u"),
+            one = single("fwd"),
+        );
+        let dit = format!(
+            "    s = 1u;
+    if ((lb & 1u) == 1u) {{
+{one}
+        s = 2u;
+    }}
+    for (; s < lb; s = s + 2u) {{
+        let hq = 1u << (s - 1u);
+        let h = 2u * hq;
+{q4}
+    }}",
+            q4 = quad("inv", "s - 1u", "lb - s", "lb - s - 1u", "lb - s - 1u"),
+            one = single("inv"),
+        );
         fields.push_str(&format!(
             "
 @group(0) @binding({b0}) var<storage, read_write> data{q}: array<{w}>;
