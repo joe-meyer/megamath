@@ -434,8 +434,10 @@ fn the_emulated_engine_matches_native_word_for_word() {
 /// The packed engine (two words a point) against the full-length transform it replaced: the CPU
 /// twin's `square_unpacked` and `mul_unpacked`, which the unpacked engine matched word for word. Both
 /// int64 forms; random values and the extreme words; every shape of the packed tail and head passes:
-/// one block of 2 points (M64, M89) up to one of 2^10 (M44497), the first paired blocks with one head
-/// pass of 2 stages (M86243), one pass of 3, 5 and 7 stages (M216091, M756839, M2976221) and two
+/// one block of every size from 2 points (M64, M89) to 2^10 (M331, M521, M2203, M9689, M19937,
+/// M21701, M44497, with M1279 and M4423 below for 2^4 and 2^6: the tail runs its stages two at a
+/// time, so this covers both parities), the first paired blocks with one head pass of 2 stages
+/// (M86243), one pass of 3, 5 and 7 stages (M216091, M756839, M2976221) and two
 /// passes of 4 (M6000001, 2^18 words in 2^17 points). Then the same shapes with wide words (more than
 /// 31 bits, stored as 64-bit integers): 2^5 words of 40 bits (M1279) and 2^7 of 35 (M4423), and at the
 /// most bits a word their length allows, 2^2 words of 44 bits (p 175), 2^12 of 39, 2^15 of 37, 2^17 of
@@ -447,8 +449,8 @@ fn the_packed_engine_matches_the_unpacked_transform_word_for_word() {
     };
     let mut rng = XorShift64::new(65);
     for p in [
-        64u32, 89, 44497, 86243, 216_091, 756_839, 2_976_221, 6_000_001, 175, 1279, 4423, 159_743,
-        1_212_415, 4_718_591, 9_437_183,
+        64u32, 89, 331, 521, 2203, 9689, 19_937, 21_701, 44497, 86243, 216_091, 756_839, 2_976_221,
+        6_000_001, 175, 1279, 4423, 159_743, 1_212_415, 4_718_591, 9_437_183,
     ] {
         let t = Ibdwt::new(p).unwrap();
         let n = t.modulus();

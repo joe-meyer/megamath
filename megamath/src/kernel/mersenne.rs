@@ -849,7 +849,13 @@ fn tail(middle: Middle, mode: Int64Mode) -> String {
                 let mut decls = format!(
                     "@group(0) @binding({b0}) var<storage, read_write> data{q}: array<{word}>;
 @group(0) @binding({b1}) var<storage, read> fwd{q}: array<{word}>;
-@group(0) @binding({b2}) var<storage, read> inv{q}: array<{word}>;",
+@group(0) @binding({b2}) var<storage, read> inv{q}: array<{word}>;
+
+// Entry i of the inverse table's compact tail part (`ftw{q}`).
+fn itw{q}(i: u32) -> C{q} {{
+    let t = (1u << (prm.lp - 1u)) + i;
+    return C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
+}}",
                     b1 = b0 + 1,
                     b2 = b0 + 2
                 );
@@ -915,19 +921,49 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
         }}
     }}
     workgroupBarrier();
-    // Decimation in time on each block, half-size 2^(s - 1) for s = 1 up to lb.
-    for (var s = 1u; s <= lb; s = s + 1u) {{
-        let h = 1u << (s - 1u);
+    // Decimation in time on each block, half-size 2^(s - 1) for s = 1 up to lb: stage 1 alone when
+    // lb is odd, then two stages s and s + 1 between barriers, as the forward stages pair them (`s`
+    // is theirs, reused).
+    s = 1u;
+    if ((lb & 1u) == 1u) {{
         for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
-            let kk = k & (b / 2u - 1u);
-            let j = kk & (h - 1u);
-            let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
-            let t = (1u << (prm.lp - 1u)) + (j << (lb - s));
-            let w = C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
-            let u = get{q}(i0);
-            let v = cmul{q}(get{q}(i0 + h), w);
-            put{q}(i0, cadd{q}(u, v));
-            put{q}(i0 + h, csub{q}(u, v));
+            let w = itw{q}(0u);
+            let u = get{q}(2u * k);
+            let v = cmul{q}(get{q}(2u * k + 1u), w);
+            put{q}(2u * k, cadd{q}(u, v));
+            put{q}(2u * k + 1u, csub{q}(u, v));
+        }}
+        workgroupBarrier();
+        s = 2u;
+    }}
+    for (; s < lb; s = s + 2u) {{
+        // Groups of 2^(s + 1) points: stage s (half-size hq) on each half, then stage s + 1 (half-size
+        // h) across them, the butterflies and twiddles of the two stages done one at a time.
+        let hq = 1u << (s - 1u);
+        let h = 2u * hq;
+        for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
+            let kk = k & (b / 4u - 1u);
+            let j = kk & (hq - 1u);
+            let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> (s - 1u)) << (s + 1u)) + j;
+            let w1 = itw{q}(j << (lb - s));
+            let wa = itw{q}(j << (lb - s - 1u));
+            let wb = itw{q}((j + hq) << (lb - s - 1u));
+            let x0 = get{q}(i0);
+            let x1 = get{q}(i0 + hq);
+            let x2 = get{q}(i0 + h);
+            let x3 = get{q}(i0 + h + hq);
+            let v1 = cmul{q}(x1, w1);
+            let y0 = cadd{q}(x0, v1);
+            let y1 = csub{q}(x0, v1);
+            let v3 = cmul{q}(x3, w1);
+            let y2 = cadd{q}(x2, v3);
+            let y3 = csub{q}(x2, v3);
+            let va = cmul{q}(y2, wa);
+            put{q}(i0, cadd{q}(y0, va));
+            put{q}(i0 + h, csub{q}(y0, va));
+            let vb = cmul{q}(y3, wb);
+            put{q}(i0 + hq, cadd{q}(y1, vb));
+            put{q}(i0 + h + hq, csub{q}(y1, vb));
         }}
         workgroupBarrier();
     }}"
@@ -938,6 +974,14 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
         fields.push_str(&format!(
             "
 {decls}
+
+// Entry i of the compact tail part of the forward table, after its 2^(lp - 1) powers (see
+// `tail_twiddles`): w^(i 2^(lp - lb)). Stage s's twiddle w^(j 2^(lp - s)) is entry j 2^(lb - s): a
+// few KiB read densely, where the powers' own entries lie 2^(lp - s) apart, a cache line each.
+fn ftw{q}(i: u32) -> C{q} {{
+    let t = (1u << (prm.lp - 1u)) + i;
+    return C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
+}}
 
 // w^j for any j < 2^lp, from the table of w^j, j < 2^(lp - 1): w^(j + 2^(lp - 1)) = -w^j.
 fn tw{q}(j: u32) -> C{q} {{
@@ -970,22 +1014,44 @@ fn tail{q}(g: u32, lid: u32) {{
         put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
     }}
     workgroupBarrier();
-    // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1. The twiddle
-    // w^(j 2^(lp - s)) is entry j 2^(lb - s) of the tail's compact table, after the 2^(lp - 1) powers
-    // (see `tail_twiddles`): a few KiB read densely, where the powers' own entries lie 2^(lp - s)
-    // apart, a cache line each.
-    for (var s = lb; s > 0u; s = s - 1u) {{
+    // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1, two stages
+    // between barriers (radix 4): each invocation takes the four points x0..x3 at i0, i0 + hq, i0 + h,
+    // i0 + h + hq of a group of 2^s, runs stage s's butterflies (x0, x2) and (x1, x3), then stage
+    // s - 1's (y0, y1) and (y2, y3), with the same operations and twiddles as one stage at a time, so
+    // the same values; half the barriers and tile round trips. Stage 1 alone when lb is odd.
+    var s = lb;
+    for (; s >= 2u; s = s - 2u) {{
         let h = 1u << (s - 1u);
+        let hq = h / 2u;
+        for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
+            let kk = k & (b / 4u - 1u);
+            let j = kk & (hq - 1u);
+            let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> (s - 2u)) << s) + j;
+            let wa = ftw{q}(j << (lb - s));
+            let wb = ftw{q}((j + hq) << (lb - s));
+            let wc = ftw{q}(j << (lb - s + 1u));
+            let x0 = get{q}(i0);
+            let x1 = get{q}(i0 + hq);
+            let x2 = get{q}(i0 + h);
+            let x3 = get{q}(i0 + h + hq);
+            let y0 = cadd{q}(x0, x2);
+            let y2 = cmul{q}(csub{q}(x0, x2), wa);
+            let y1 = cadd{q}(x1, x3);
+            let y3 = cmul{q}(csub{q}(x1, x3), wb);
+            put{q}(i0, cadd{q}(y0, y1));
+            put{q}(i0 + hq, cmul{q}(csub{q}(y0, y1), wc));
+            put{q}(i0 + h, cadd{q}(y2, y3));
+            put{q}(i0 + h + hq, cmul{q}(csub{q}(y2, y3), wc));
+        }}
+        workgroupBarrier();
+    }}
+    if (s == 1u) {{
         for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
-            let kk = k & (b / 2u - 1u);
-            let j = kk & (h - 1u);
-            let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
-            let t = (1u << (prm.lp - 1u)) + (j << (lb - s));
-            let w = C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
-            let u = get{q}(i0);
-            let v = get{q}(i0 + h);
-            put{q}(i0, cadd{q}(u, v));
-            put{q}(i0 + h, cmul{q}(csub{q}(u, v), w));
+            let w = ftw{q}(0u);
+            let u = get{q}(2u * k);
+            let v = get{q}(2u * k + 1u);
+            put{q}(2u * k, cadd{q}(u, v));
+            put{q}(2u * k + 1u, cmul{q}(csub{q}(u, v), w));
         }}
         workgroupBarrier();
     }}{inner}
