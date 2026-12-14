@@ -39,8 +39,10 @@ fn split_is_exact_and_balanced() {
 }
 
 /// What the GPU's parallel carry (`Stage::DitCarry24`) relies on: splitting `lo + c` equals splitting
-/// `lo` first, then `d0 + c`, with the carries added. Checked for carries in and out of a whole
-/// chunk's range, both word widths.
+/// `lo` first, then `d0 + c`, with the carries added. Checked with the CPU `split` at every word size
+/// from 8 to 44 bits, for small carries in and ones as large as a word's carry out. The WGSL `split`,
+/// `splitw` and their emulated-`i64` forms are checked by the engine tests in `mersenne_engine`,
+/// which compare the GPU's words with the CPU twin's.
 #[test]
 fn a_split_with_a_carry_in_equals_a_split_then_a_resplit_of_the_digit() {
     let mut rng = XorShift64::new(53);
