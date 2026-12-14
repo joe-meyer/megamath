@@ -41,6 +41,8 @@ All notable changes are documented here. Format based on
   - p 140,000,023: from 4.81 to 4.58 ms (−5%);
   - a whole checked M1257787: from 100–101 to 97 s (two runs each).
 
+  On a Radeon 780M (RADV, Mesa 26.2.4, two runs each): M216091 from 87 to 84 µs (−4%), M1257787 from 347 to 318 µs (−8%), p 4,500,007 from 786 to 548 µs (−30%), p 12,000,007 from 4.78 to 2.34 ms (−51%).
+
   Not measured on the RX 6700 XT or in a browser, where the tests pass. See `docs/results/2026-12-13-mersenne-two-field-pass.md`.
 - **Breaking (library API):** the Mersenne engine stores words wider than 31 bits as 64-bit integers, up to the proven bound `arith::mersenne::max_bits` (`(90 - log2 n) / 2`: 44 bits at 4 words, 36 at `2^17`, 34 at `2^22`, 33 at `2^24`). So an exponent whose words need 32 bits or more runs at half the length 31-bit words would need: 130.0 to 142.6 million at `2^22` words instead of `2^23`. The largest exponent goes from 520,093,696 to 553,648,128. Words of up to 31 bits keep the `i32` layout and, before the carry folding below, the same shaders, byte for byte. Both `Int64Mode` forms support wide words, and they match the full-length reference word for word up to `2^24` words. API changes:
   - the CPU twin's words and the engine's `set_words`, `set_check`, `words_async` and `check_words_async` use `i64`;

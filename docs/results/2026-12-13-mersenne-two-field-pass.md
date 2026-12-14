@@ -41,8 +41,8 @@ A squaring is now 3 dispatches up to `2^17` words and 5 up to `2^24` (was 4 and 
   CPU twin.
 - The large-length test matches the full-length reference at all eight sizes up to `2^24` words.
 
-Tested: the engine tests on an RTX 4070 Laptop (driver 620.73.04, Vulkan, Linux) and an RX 6700 XT
-(Vulkan, Windows); the large-length test and the whole workspace suite on the RTX 4070 Laptop;
+Tested: the engine tests on an RTX 4070 Laptop (driver 620.73.04, Vulkan, Linux), a Radeon 780M
+(RADV, Mesa 26.2.4, Linux) and an RX 6700 XT (Vulkan, Windows); the large-length test and the whole workspace suite on the RTX 4070 Laptop;
 `engines.html?big=1` and `rust.html` in Chrome 156 on Windows (WebGPU, the RX 6700 XT, emulated
 form, `DitCarry24`). Not tested: Intel, Apple, software rasterisers, and a browser or adapter with
 only 16 KiB (the fallback ran only on a native device opened with the default limits).
@@ -68,8 +68,48 @@ A whole checked M1257787 (`mersenne_prp 1257787 --engine`, alternating, two runs
 100 s before, 97 and 97 s after.
 
 The gain is smaller than the traffic removed. `dispatch_probe`'s memory stand-in, which now models
-the folded pass, drops by 11% at p 140,000,023 (4500 to 4017–4054 µs), the real engine by 5%. A
-likely reason, not measured separately: carry pass 1 at the end of the pass runs on 128 of the 512
-invocations, each through a chain of 16 words of CRT and split, while the others wait.
+the folded pass, drops by 11% at p 140,000,023 (4500 to 4017–4054 µs), the real engine by 5%. The
+cause is not known yet. It is not the final carry pass running on 128 of the 512 invocations, nor
+occupancy (both tried, below); timing each dispatch would show which pass is furthest above its
+memory floor.
+
+### Radeon 780M
+
+The same probe on the laptop's Radeon 780M (RDNA3 integrated GPU, RADV, Mesa 26.2.4, Linux), which
+shares the laptop's system memory. `PROBE_SQUARINGS=500` for the first three, `100` for
+p 12,000,007; #79 and this change alternating, two rounds:
+
+| Exponent | Words | #79 | This change | Change |
+|---|---|---|---|---|
+| M216091 | 2^13 | 87.1, 87.4 µs | 83.9, 83.8 µs | −4% |
+| p 1,257,787 | 2^16 | 347.4, 346.5 µs | 318.0, 318.0 µs | −8% |
+| p 4,500,007 (64-bit words) | 2^17 | 785.9, 786.7 µs | 548.2, 547.8 µs | −30% |
+| p 12,000,007 | 2^19 | 4783, 4784 µs | 2342, 2340 µs | −51% |
+
+The gain is far larger than on the RTX 4070, and at p 12,000,007 larger than the bytes removed alone
+would explain. A likely reason, not measured separately: the 780M has much less memory bandwidth, and
+the separate `Carry1` it replaces reads both fields one invocation a 16-word chunk, a strided access
+that suits it badly.
+
+### Occupancy
+
+Register and workgroup-memory use per pass, as the drivers report them
+(VK_KHR_pipeline_executable_properties), give the RTX 4070 Laptop's theoretical occupancy (65,536
+registers, 48 warps and up to 100 KiB of shared memory a multiprocessor):
+
+| Pass | Registers | Workgroup memory | Workgroups a multiprocessor | Occupancy |
+|---|---|---|---|---|
+| `Dif`, `Tail`, `Dit` (256 invocations) | 38–40 | 16 KiB | 5 | 83% |
+| `DitCarry24` (512 invocations) | 40 | 24 KiB | 3 | 100% |
+| `DitCarry` (256 invocations) | 58 | 16 KiB | 4 | 67% |
+
+So `DitCarry24` is not short of occupancy. A copy padded to 40 KiB of workgroup memory (which also
+went to 64 registers), held at 67%, was 1–2% slower at `2^19` and `2^22` words: occupancy matters a
+little here, and does not explain the gap between the traffic removed and the time saved.
+
+A variant that spread the final carry pass over all 512 invocations (four a chunk, the carry passed
+along in four rounds, the same words) took 55–56 registers, which lowers `DitCarry24` to 67%, and
+was within noise of this change on the RTX 4070 and 0.5–1% slower on the Radeon 780M, so it is not
+included.
 
 Not measured on the RX 6700 XT, Intel or Apple GPUs, or in a browser.
