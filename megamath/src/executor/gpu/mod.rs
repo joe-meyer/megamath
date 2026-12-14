@@ -310,8 +310,9 @@ fn describe(info: &wgpu::AdapterInfo) -> String {
 
 impl Gpu {
     /// Opens the adapter chosen by `selector` (see [`AdapterSelector`]); the high-performance
-    /// default when the selector is empty. Requests `Features::SUBGROUP` when the adapter has it.
-    /// Blocks; not available in a browser (use [`Gpu::open_async`]). Opens are serialised.
+    /// default when the selector is empty. Requests `Features::SUBGROUP` and `SHADER_INT64` when the
+    /// adapter has them, and the adapter's compute workgroup limits (memory, invocations, width)
+    /// where they exceed WebGPU's defaults. Blocks; not available in a browser (use [`Gpu::open_async`]). Opens are serialised.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(selector: &AdapterSelector) -> Result<Gpu, String> {
         let _init = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -335,9 +336,27 @@ impl Gpu {
         if adapter.features().contains(wgpu::Features::SHADER_INT64) {
             features |= wgpu::Features::SHADER_INT64;
         }
+        // The compute workgroup limits the adapter allows, which may exceed WebGPU's defaults: the
+        // Mersenne engine's two-field pass ([`crate::kernel::mersenne::Stage::DitCarry24`]) uses 24
+        // KiB and 512 invocations where the device has them. Every other limit stays the default.
+        let adapter_limits = adapter.limits();
+        let defaults = wgpu::Limits::default();
+        let required_limits = wgpu::Limits {
+            max_compute_workgroup_storage_size: adapter_limits
+                .max_compute_workgroup_storage_size
+                .max(defaults.max_compute_workgroup_storage_size),
+            max_compute_invocations_per_workgroup: adapter_limits
+                .max_compute_invocations_per_workgroup
+                .max(defaults.max_compute_invocations_per_workgroup),
+            max_compute_workgroup_size_x: adapter_limits
+                .max_compute_workgroup_size_x
+                .max(defaults.max_compute_workgroup_size_x),
+            ..defaults
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 required_features: features,
+                required_limits,
                 ..Default::default()
             })
             .await

@@ -11,8 +11,8 @@
 //!
 //! Storage layout: words are `array<i32>` (`n`) when every word has at most 31 bits
 //! ([`WordWidth::Narrow`]), otherwise `array<i64>` (`array<vec2<u32>>` in the emulated form,
-//! [`WordWidth::Wide`]): only [`Stage::Load`], [`Stage::DifLoad`], [`Stage::Carry1`] and
-//! [`Stage::Carry2`] touch them. A GF(M31^2) vector is `array<u32>` of `2 m = n`
+//! [`WordWidth::Wide`]): only [`Stage::Load`], [`Stage::DifLoad`], [`Stage::DitCarry`],
+//! [`Stage::DitCarry24`], [`Stage::Carry1`] and [`Stage::Carry2`] touch them. A GF(M31^2) vector is `array<u32>` of `2 m = n`
 //! (real and imaginary parts interleaved, so element `j` is weighted word `j` before the transform and
 //! after the inverse), a GF(M61^2) vector `array<u64>` of `n` (`array<vec2<u32>>`, the same bytes, in
 //! the emulated form); twiddle tables are the same layouts with `m / 2` elements; the carries are
@@ -22,11 +22,12 @@ use super::{ENABLE_INT64, Int64Mode, wide_wgsl};
 use crate::arith::mersenne::{CARRY_CHUNK, WordWidth};
 use crate::scheme::Caps;
 
-/// Invocations per workgroup in every stage.
+/// Invocations per workgroup in every stage but [`Stage::DitCarry24`] ([`TWO_FIELD_WORKGROUP`]).
 pub const WORKGROUP: u32 = 256;
 
 /// The workgroup tile holds `2^TAIL_LOG2B` points: 1,024 GF(M61^2) points are 16 KiB, the default
-/// `max_compute_workgroup_storage_size`, so every adapter can run it. The tails pair blocks, so a
+/// `max_compute_workgroup_storage_size`, so every adapter can run a stage with one tile
+/// ([`Stage::DitCarry24`] has two, [`TWO_FIELD_TILE_BYTES`]). The tails pair blocks, so a
 /// tail block is half that ([`tail_log2b`]).
 pub const TAIL_LOG2B: u32 = 10;
 
@@ -385,6 +386,20 @@ pub enum Stage {
     /// Unweight, CRT and carry pass 1, per chunk. `count = chunks`. Bindings: `f31` (read), `f61`
     /// (read), `words`, `carries`.
     Carry1,
+    /// The last [`Stage::Dit`] pass of a squaring (the pass at the top of the transform) with
+    /// [`Stage::Carry1`] folded in, both fields in one workgroup: the GF(M31^2) pass runs in the tile
+    /// and each invocation below `2^TAIL_LOG2B / 8` keeps the 8 points of one carry chunk in
+    /// registers, then the GF(M61^2) pass runs in the tile, then those invocations run carry pass 1 of
+    /// their chunk from both. Neither field is written back. `count` tiles, one workgroup each (half
+    /// `Dit`'s grid); parameters as `Dit`. Needs a multiple of [`CARRY_CHUNK`] words. Bindings:
+    /// `Dit`'s, then `words`, `carries`. The engine runs it where the device does not allow
+    /// [`Stage::DitCarry24`] and the transform has enough tiles to fill the GPU.
+    DitCarry,
+    /// [`Stage::DitCarry`] with both tiles in workgroup memory at once
+    /// ([`TWO_FIELD_TILE_BYTES`], 24 KiB) and [`TWO_FIELD_WORKGROUP`] (512) invocations, half in each
+    /// field, so the two fields' passes run in parallel. Needs those device limits, above WebGPU's
+    /// defaults. Grid, parameters and bindings as `DitCarry`.
+    DitCarry24,
     /// Carry pass 2, per chunk; sets `flag[0]` when a carry runs past its chunk, and zeroes the carry
     /// it took, so the words are settled and the carries all zero after it. `count = chunks`.
     /// Bindings: `words`, `carries`, `flag`.
@@ -394,12 +409,14 @@ pub enum Stage {
 impl Stage {
     /// Every stage: those one squaring uses, in the order it first uses them, then the two only a
     /// multiply uses.
-    pub const ALL: [Stage; 9] = [
+    pub const ALL: [Stage; 11] = [
         Stage::Load,
         Stage::DifLoad,
         Stage::Dif,
         Stage::Tail,
         Stage::Dit,
+        Stage::DitCarry,
+        Stage::DitCarry24,
         Stage::Carry1,
         Stage::Carry2,
         Stage::TailFwd,
@@ -414,6 +431,8 @@ impl Stage {
             Stage::DifLoad => "mersenne dif load",
             Stage::Tail => "mersenne tail",
             Stage::Dit => "mersenne dit",
+            Stage::DitCarry => "mersenne dit carry",
+            Stage::DitCarry24 => "mersenne dit carry 24k",
             Stage::Carry1 => "mersenne carry1",
             Stage::Carry2 => "mersenne carry2",
             Stage::TailFwd => "mersenne tail forward",
@@ -431,6 +450,8 @@ impl Stage {
             Stage::Dif
                 | Stage::DifLoad
                 | Stage::Dit
+                | Stage::DitCarry
+                | Stage::DitCarry24
                 | Stage::Tail
                 | Stage::TailFwd
                 | Stage::TailMul
@@ -450,6 +471,9 @@ impl Stage {
             Stage::TailMul => &[
                 "data31", "fwd31", "inv31", "data61", "fwd61", "inv61", "other31", "other61",
             ],
+            Stage::DitCarry | Stage::DitCarry24 => {
+                &["data31", "tab31", "data61", "tab61", "words", "carries"]
+            }
             Stage::Carry1 => &["f31", "f61", "words", "carries"],
             Stage::Carry2 => &["words", "carries", "flag"],
         }
@@ -457,7 +481,7 @@ impl Stage {
 
     /// The complete shader source in `mode`, for words stored as `words`. In [`Int64Mode::Native`] it
     /// starts with `enable wgpu_int64;`; in [`Int64Mode::Emulated`] it uses no optional feature. Only
-    /// [`Stage::Load`], [`Stage::DifLoad`], [`Stage::Carry1`] and [`Stage::Carry2`] depend on `words`.
+    /// the stages that touch the words (see the module docs) depend on `words`.
     pub fn source(self, mode: Int64Mode, words: WordWidth) -> String {
         let emulated = mode == Int64Mode::Emulated;
         let w61 = word61(mode);
@@ -483,6 +507,8 @@ impl Stage {
             Stage::Dif => return head(Head::Dif, &forms),
             Stage::DifLoad => return head(Head::DifLoad, &forms),
             Stage::Dit => return head(Head::Dit, &forms),
+            Stage::DitCarry => return head(Head::DitCarry, &forms),
+            Stage::DitCarry24 => return dit_carry24(&forms),
             Stage::Tail => return tail(Middle::Square, mode),
             Stage::TailFwd => return tail(Middle::None, mode),
             Stage::TailMul => return tail(Middle::Product, mode),
@@ -966,39 +992,53 @@ fn tail{q}(g: u32, lid: u32) {{
 /// a GF(M61^2) point 4, re low and high, im low and high). `4 2^TAIL_LOG2B` words =
 /// `2^TAIL_LOG2B` GF(M61^2) points = 16 KiB.
 fn tile_wgsl(mode: Int64Mode) -> String {
-    let words = 4u32 << TAIL_LOG2B;
-    if mode == Int64Mode::Emulated {
-        return format!(
-            "
-var<workgroup> tile: array<u32, {words}>;
-fn get31(e: u32) -> C31 {{ return C31(tile[2u * e], tile[2u * e + 1u]); }}
-fn put31(e: u32, c: C31) {{ tile[2u * e] = c.re; tile[2u * e + 1u] = c.im; }}
-fn get61(e: u32) -> C61 {{
-    return C61(W(tile[4u * e], tile[4u * e + 1u]), W(tile[4u * e + 2u], tile[4u * e + 3u]));
-}}
-fn put61(e: u32, c: C61) {{
-    tile[4u * e] = c.re.x;
-    tile[4u * e + 1u] = c.re.y;
-    tile[4u * e + 2u] = c.im.x;
-    tile[4u * e + 3u] = c.im.y;
-}}
-"
-        );
-    }
     format!(
         "
-var<workgroup> tile: array<u32, {words}>;
-fn get31(e: u32) -> C31 {{ return C31(tile[2u * e], tile[2u * e + 1u]); }}
-fn put31(e: u32, c: C31) {{ tile[2u * e] = c.re; tile[2u * e + 1u] = c.im; }}
+var<workgroup> tile: array<u32, {words}>;{access}",
+        words = 4u32 << TAIL_LOG2B,
+        access = tile_access(mode, "tile", "tile"),
+    )
+}
+
+/// The tile accessors `get31`/`put31` on the `u32` array `t31` and `get61`/`put61` on `t61`, which
+/// may be the same array: GF(M31^2) point `e` is elements `2e, 2e + 1`, GF(M61^2) point `e` the four
+/// from `4e`, low half first.
+fn tile_access(mode: Int64Mode, t31: &str, t61: &str) -> String {
+    let (get61, put61) = if mode == Int64Mode::Emulated {
+        (
+            format!(
+                "C61(W({t61}[4u * e], {t61}[4u * e + 1u]), W({t61}[4u * e + 2u], {t61}[4u * e + 3u]))"
+            ),
+            format!(
+                "{t61}[4u * e] = c.re.x;
+    {t61}[4u * e + 1u] = c.re.y;
+    {t61}[4u * e + 2u] = c.im.x;
+    {t61}[4u * e + 3u] = c.im.y;"
+            ),
+        )
+    } else {
+        (
+            format!(
+                "C61(u64({t61}[4u * e]) | (u64({t61}[4u * e + 1u]) << 32u),
+               u64({t61}[4u * e + 2u]) | (u64({t61}[4u * e + 3u]) << 32u))"
+            ),
+            format!(
+                "{t61}[4u * e] = u32(c.re);
+    {t61}[4u * e + 1u] = u32(c.re >> 32u);
+    {t61}[4u * e + 2u] = u32(c.im);
+    {t61}[4u * e + 3u] = u32(c.im >> 32u);"
+            ),
+        )
+    };
+    format!(
+        "
+fn get31(e: u32) -> C31 {{ return C31({t31}[2u * e], {t31}[2u * e + 1u]); }}
+fn put31(e: u32, c: C31) {{ {t31}[2u * e] = c.re; {t31}[2u * e + 1u] = c.im; }}
 fn get61(e: u32) -> C61 {{
-    return C61(u64(tile[4u * e]) | (u64(tile[4u * e + 1u]) << 32u),
-               u64(tile[4u * e + 2u]) | (u64(tile[4u * e + 3u]) << 32u));
+    return {get61};
 }}
 fn put61(e: u32, c: C61) {{
-    tile[4u * e] = u32(c.re);
-    tile[4u * e + 1u] = u32(c.re >> 32u);
-    tile[4u * e + 2u] = u32(c.im);
-    tile[4u * e + 3u] = u32(c.im >> 32u);
+    {put61}
 }}
 "
     )
@@ -1034,6 +1074,8 @@ enum Head {
     DifLoad,
     /// [`Stage::Dit`].
     Dit,
+    /// [`Stage::DitCarry`]: [`Stage::Dit`] in both fields in one workgroup, then carry pass 1.
+    DitCarry,
 }
 
 /// Points of one carry chunk: [`CARRY_CHUNK`] words, two a point.
@@ -1051,9 +1093,24 @@ const _: () = assert!(
 /// of strided rows.
 fn head(kind: Head, w: &Words) -> String {
     let mode = w.mode;
-    let dit = kind == Head::Dit;
+    let fused = kind == Head::DitCarry;
+    let dit = kind == Head::Dit || fused;
     let load = kind == Head::DifLoad;
     let mut fields = String::new();
+    if fused {
+        fields.push_str(&format!(
+            "
+@group(0) @binding(5) var<storage, read_write> words: array<{word}>;
+@group(0) @binding(6) var<storage, read_write> carries: array<{carry}>;
+{split}
+// The GF(M31^2) results of the chunk this invocation carries (invocations below {tile_chunks}).
+var<private> keep: array<C31, {CHUNK_POINTS}>;",
+            word = w.word,
+            carry = w.carry,
+            split = w.split(),
+            tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
+        ));
+    }
     if load {
         fields.push_str(&format!(
             "
@@ -1144,6 +1201,34 @@ fn head(kind: Head, w: &Words) -> String {
                 points = 1u32 << TAIL_LOG2B,
             )
         };
+        let store = if !fused {
+            format!(
+                "
+    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        let c = get{q}(e);
+        data{q}[2u * i] = c.re;
+        data{q}[2u * i + 1u] = c.im;
+    }}",
+                points = 1u32 << TAIL_LOG2B,
+            )
+        } else if q == "31" {
+            let mut s = format!(
+                "
+    // Keep the chunk this invocation carries: the tile holds GF(M61^2) next.
+    if (lid < {tile_chunks}u) {{
+        {chunk}",
+                tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
+                chunk = chunk_of("lid"),
+            );
+            for e in 0..CHUNK_POINTS {
+                s.push_str(&format!("\n        keep[{e}] = get31(e0 + {e}u);"));
+            }
+            s.push_str("\n    }");
+            s
+        } else {
+            String::new()
+        };
         fields.push_str(&format!(
             "
 @group(0) @binding({b0}) var<storage, read_write> data{q}: array<{word}>;
@@ -1176,25 +1261,213 @@ fn head{q}(g: u32, lid: u32) {{
             {step}
         }}
         workgroupBarrier();
-    }}
-    for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
-        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
-        let c = get{q}(e);
-        data{q}[2u * i] = c.re;
-        data{q}[2u * i + 1u] = c.im;
-    }}
+    }}{store}
 }}
 ",
             b1 = b0 + 1,
-            points = 1u32 << TAIL_LOG2B,
             half = 1u32 << (TAIL_LOG2B - 1),
         ));
+    }
+    if fused {
+        fields.push_str(&dit_carry(w));
+        return format!(
+            "{prefix}{tile}{fields}",
+            prefix = prefix(mode),
+            tile = tile_wgsl(mode),
+        );
     }
     format!(
         "{prefix}{tile}{fields}{main}",
         prefix = prefix(mode),
         tile = tile_wgsl(mode),
         main = by_workgroup("head"),
+    )
+}
+
+/// The chunk of a head tile that invocation `c` handles in [`Stage::DifLoad`] and
+/// [`Stage::DitCarry`]: its first tile element `e0` and first word `j0`. Needs `lw`, `lo`, `c0` and
+/// `hi` in scope.
+fn chunk_of(c: &str) -> String {
+    let lcp = CHUNK_POINTS.trailing_zeros();
+    format!(
+        "let lc = lw - {lcp}u;
+        let x0 = ({c} & ((1u << lc) - 1u)) << {lcp}u;
+        let e0 = (({c} >> lc) << lw) + x0;
+        let j0 = 2u * (hi + (({c} >> lc) << lo) + c0 + x0);"
+    )
+}
+
+/// The rest of [`Stage::DitCarry`] after `head31` and `head61`: carry pass 1 of each chunk of the
+/// tile, as [`Stage::Carry1`] runs it, from the GF(M31^2) results kept in registers and the
+/// GF(M61^2) results still in the tile; and the entry point, which runs both fields' passes in one
+/// workgroup, one after the other in the tile.
+fn dit_carry(w: &Words) -> String {
+    let steps = carry_steps(w, |e| format!("keep[{e}]"));
+    format!(
+        "
+// Carry pass 1 of the chunks of tile g, one invocation each, as Stage::Carry1 runs it.
+fn carry1(g: u32, lid: u32) {{
+    let m = prm.m;
+    let lo = prm.log2h;
+    let lw = {TAIL_LOG2B}u - m;
+    let cols = lo - lw;
+    let c0 = (g & ((1u << cols) - 1u)) << lw;
+    let hi = (g >> cols) << (lo + m);
+    if (lid < {tile_chunks}u) {{
+        {chunk}
+        var carry = {zero};{steps}
+        carries[j0 / {CARRY_CHUNK}u] = carry;
+    }}
+}}
+
+@compute @workgroup_size({WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= prm.count) {{ return; }}
+    head31(g, lid);
+    workgroupBarrier();
+    head61(g, lid);
+    workgroupBarrier();
+    carry1(g, lid);
+}}
+",
+        tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
+        chunk = chunk_of("lid"),
+        zero = w.zero,
+    )
+}
+
+/// Carry pass 1 of one chunk, unrolled: word `j0 + k` from the GF(M31^2) point `r31(k / 2)` (a WGSL
+/// expression) and the GF(M61^2) point `e0 + k / 2` of the tile, as [`Stage::Carry1`] does it.
+/// Needs `j0`, `e0` and `var carry` in scope.
+fn carry_steps(w: &Words, r31: impl Fn(u32) -> String) -> String {
+    let add = if w.emulated() {
+        "wadd(v.lo, carry)"
+    } else {
+        "v.lo + carry"
+    };
+    let split = match w.width {
+        WordWidth::Narrow => "split",
+        WordWidth::Wide => "splitw",
+    };
+    let mut steps = String::new();
+    for k in 0..CARRY_CHUNK as u32 {
+        let (e, part) = (k / 2, if k % 2 == 0 { "re" } else { "im" });
+        steps.push_str(&format!(
+            "
+        {{
+            let j = j0 + {k}u;
+            let r31 = shl31({p31}.{part}, unshift(j, 31u, prm.e31));
+            let r61 = shl61(get61(e0 + {e}u).{part}, unshift(j, 61u, prm.e61));
+            let v = crt(r31, r61);
+            let sp = {split}(v.hi, {add}, bits(j));
+            words[j] = sp.d;
+            carry = sp.carry;
+        }}",
+            p31 = r31(e),
+        ));
+    }
+    steps
+}
+
+/// Invocations of [`Stage::DitCarry24`]: [`WORKGROUP`] in each field.
+pub const TWO_FIELD_WORKGROUP: u32 = 2 * WORKGROUP;
+
+/// Workgroup memory of [`Stage::DitCarry24`]: a tile of `2^TAIL_LOG2B` points in each field, 8
+/// bytes a GF(M31^2) point and 16 a GF(M61^2) point.
+pub const TWO_FIELD_TILE_BYTES: u32 = 24 << TAIL_LOG2B;
+
+/// [`Stage::DitCarry24`]: [`Stage::DitCarry`] with both fields' tiles in workgroup memory at once,
+/// so both passes run in parallel, half the invocations in each field.
+fn dit_carry24(w: &Words) -> String {
+    let mode = w.mode;
+    let w61 = word61(mode);
+    // One tile per field: 2 u32 a GF(M31^2) point, 4 a GF(M61^2) point.
+    let tiles = format!(
+        "
+var<workgroup> t31: array<u32, {w31}>;
+var<workgroup> t61: array<u32, {w61}>;{access}",
+        w31 = 2u32 << TAIL_LOG2B,
+        w61 = 4u32 << TAIL_LOG2B,
+        access = tile_access(mode, "t31", "t61"),
+    );
+    let steps = carry_steps(w, |e| format!("get31(e0 + {e}u)"));
+    format!(
+        "{prefix}{tiles}
+@group(0) @binding(1) var<storage, read> data31: array<u32>;
+@group(0) @binding(2) var<storage, read> tab31: array<u32>;
+@group(0) @binding(3) var<storage, read> data61: array<{w61}>;
+@group(0) @binding(4) var<storage, read> tab61: array<{w61}>;
+@group(0) @binding(5) var<storage, read_write> words: array<{word}>;
+@group(0) @binding(6) var<storage, read_write> carries: array<{carry}>;
+{split}
+// Tile g as in Stage::Dit, in both fields at once: invocations below {WORKGROUP} in GF(M31^2), the
+// rest in GF(M61^2). Then carry pass 1 of each chunk, one invocation each, from both tiles.
+@compute @workgroup_size({TWO_FIELD_WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= prm.count) {{ return; }}
+    let in61 = lid >= {WORKGROUP}u;
+    let l = lid % {WORKGROUP}u;
+    let m = prm.m;
+    let lo = prm.log2h;
+    let lw = {TAIL_LOG2B}u - m;
+    let cols = lo - lw;
+    let c0 = (g & ((1u << cols) - 1u)) << lw;
+    let hi = (g >> cols) << (lo + m);
+    for (var e = l; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        if (in61) {{
+            put61(e, C61(data61[2u * i], data61[2u * i + 1u]));
+        }} else {{
+            put31(e, C31(data31[2u * i], data31[2u * i + 1u]));
+        }}
+    }}
+    workgroupBarrier();
+    for (var s = 1u; s <= m; s = s + 1u) {{
+        let hr = 1u << (s - 1u);
+        for (var k = l; k < {half}u; k = k + {WORKGROUP}u) {{
+            let x = k & ((1u << lw) - 1u);
+            let rk = k >> lw;
+            let jr = rk & (hr - 1u);
+            let r0 = ((rk >> (s - 1u)) << s) + jr;
+            let e0 = (r0 << lw) + x;
+            let e1 = e0 + (hr << lw);
+            let t = ((jr << lo) + c0 + x) << (prm.lp - lo - s);
+            if (in61) {{
+                let w = C61(tab61[2u * t], tab61[2u * t + 1u]);
+                let u = get61(e0);
+                let v = cmul61(get61(e1), w);
+                put61(e0, cadd61(u, v));
+                put61(e1, csub61(u, v));
+            }} else {{
+                let w = C31(tab31[2u * t], tab31[2u * t + 1u]);
+                let u = get31(e0);
+                let v = cmul31(get31(e1), w);
+                put31(e0, cadd31(u, v));
+                put31(e1, csub31(u, v));
+            }}
+        }}
+        workgroupBarrier();
+    }}
+    if (lid < {tile_chunks}u) {{
+        {chunk}
+        var carry = {zero};{steps}
+        carries[j0 / {CARRY_CHUNK}u] = carry;
+    }}
+}}
+",
+        prefix = prefix(mode),
+        word = w.word,
+        carry = w.carry,
+        split = w.split(),
+        points = 1u32 << TAIL_LOG2B,
+        half = 1u32 << (TAIL_LOG2B - 1),
+        tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
+        chunk = chunk_of("lid"),
+        zero = w.zero,
     )
 }
 
@@ -1224,7 +1497,12 @@ mod tests {
             .into_iter()
             .flat_map(|s| {
                 match s {
-                    Stage::Load | Stage::DifLoad | Stage::Carry1 | Stage::Carry2 => WIDTHS.to_vec(),
+                    Stage::Load
+                    | Stage::DifLoad
+                    | Stage::DitCarry
+                    | Stage::DitCarry24
+                    | Stage::Carry1
+                    | Stage::Carry2 => WIDTHS.to_vec(),
                     _ => vec![NARROW],
                 }
                 .into_iter()
@@ -1349,6 +1627,25 @@ mod tests {
     }
 
     #[test]
+    fn the_two_field_pass_declares_exactly_its_workgroup_memory() {
+        assert_eq!(TWO_FIELD_TILE_BYTES, 24 * 1024);
+        for mode in [Int64Mode::Native, Int64Mode::Emulated] {
+            let src = Stage::DitCarry24.source(mode, NARROW);
+            let declared: u32 = src
+                .lines()
+                .filter(|l| l.starts_with("var<workgroup>"))
+                .map(|l| {
+                    let n = l.rsplit(", ").next().unwrap().trim_end_matches(">;");
+                    assert!(l.contains("array<u32, "), "{l}");
+                    4 * n.parse::<u32>().unwrap()
+                })
+                .sum();
+            assert_eq!(declared, TWO_FIELD_TILE_BYTES, "{mode:?}");
+            assert!(src.contains(&format!("@workgroup_size({TWO_FIELD_WORKGROUP})")));
+        }
+    }
+
+    #[test]
     fn the_tail_fits_the_default_workgroup_memory() {
         let words = 4u64 << TAIL_LOG2B;
         assert!(4 * words <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
@@ -1371,7 +1668,12 @@ mod tests {
             );
             let word_stage = matches!(
                 stage,
-                Stage::Load | Stage::DifLoad | Stage::Carry1 | Stage::Carry2
+                Stage::Load
+                    | Stage::DifLoad
+                    | Stage::DitCarry
+                    | Stage::DitCarry24
+                    | Stage::Carry1
+                    | Stage::Carry2
             );
             assert_eq!(
                 narrow != wide,
@@ -1382,7 +1684,14 @@ mod tests {
             );
             assert!(narrow.contains("words: array<i32>") == word_stage);
             assert!(!narrow.contains("splitw"));
-            if matches!(stage, Stage::DifLoad | Stage::Carry1 | Stage::Carry2) {
+            if matches!(
+                stage,
+                Stage::DifLoad
+                    | Stage::DitCarry
+                    | Stage::DitCarry24
+                    | Stage::Carry1
+                    | Stage::Carry2
+            ) {
                 assert!(wide.contains("splitw"));
             }
         }

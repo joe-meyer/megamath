@@ -39,7 +39,8 @@ use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
-    PARAM_BYTES, Stage, TAIL_LOG2B, WORKGROUP, head_passes, requires, tail_log2b,
+    PARAM_BYTES, Stage, TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP,
+    head_passes, requires, tail_log2b,
 };
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
@@ -60,6 +61,28 @@ fn grid(threads: u64) -> (u32, u32) {
     let groups = threads.div_ceil(u64::from(WORKGROUP)).max(1);
     let x = groups.min(65_535);
     (x as u32, groups.div_ceil(x) as u32)
+}
+
+/// Fewest tiles per field for [`Stage::DitCarry`]: with fewer (up to 2^17 words) its one workgroup
+/// a tile leaves the GPU short of work, and the separate [`Stage::Dit`] and [`Stage::Carry1`] were
+/// faster on an RTX 4070.
+const DIT_CARRY_MIN_TILES: u64 = 128;
+
+/// The pass that ends a squaring's inverse transform with carry pass 1 folded in, for a device with
+/// `limits` and a transform of `tiles` head tiles per field: [`Stage::DitCarry24`] where the device
+/// allows its workgroup, [`Stage::DitCarry`] from [`DIT_CARRY_MIN_TILES`] tiles, else none (the
+/// last [`Stage::Dit`] then [`Stage::Carry1`]).
+fn two_field_pass(limits: &wgpu::Limits, tiles: u64) -> Option<Stage> {
+    if limits.max_compute_workgroup_storage_size >= TWO_FIELD_TILE_BYTES
+        && limits.max_compute_invocations_per_workgroup >= TWO_FIELD_WORKGROUP
+        && limits.max_compute_workgroup_size_x >= TWO_FIELD_WORKGROUP
+    {
+        Some(Stage::DitCarry24)
+    } else if tiles >= DIT_CARRY_MIN_TILES {
+        Some(Stage::DitCarry)
+    } else {
+        None
+    }
 }
 
 /// Bytes of the largest buffer the engine binds: the GF(M61^2) vector, 16 bytes a point (8 a word).
@@ -145,8 +168,11 @@ pub struct MersenneEngine {
 
 /// The compiled stages, parameter slots and grids, kept to record more dispatch sequences later.
 struct Plan {
-    /// Every stage, except the head stages when there are no head passes.
+    /// Every stage, except the head stages when there are no head passes, and of the two-field
+    /// passes only `dit_carry`.
     programs: Vec<(Stage, Program)>,
+    /// The last inverse pass with carry pass 1 folded in ([`two_field_pass`]), if any.
+    dit_carry: Option<Stage>,
     full_slot: (u64, u64),
     pass_slots: Vec<(u64, u64)>,
     tail_slot: (u64, u64),
@@ -158,6 +184,8 @@ struct Plan {
 struct Grids {
     full: (u32, u32),
     tiles: (u32, u32),
+    /// One workgroup per tile, both fields in it ([`Stage::DitCarry`], [`Stage::DitCarry24`]).
+    tiles_once: (u32, u32),
     blocks: (u32, u32),
     per_chunk: (u32, u32),
 }
@@ -227,9 +255,33 @@ impl Plan {
     }
 
     /// The inverse passes after the tail (on `f31`, `f61`), then the unweighting and carry pass 1
-    /// into `words` and `carries`.
+    /// into `words` and `carries`: in the last pass when the plan has a two-field pass, else in
+    /// [`Stage::Carry1`].
     fn inverse(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
         let inv = [&b.f31, &b.tables[1], &b.f61, &b.tables[3]];
+        if let (Some(fold), Some((&last, rest))) = (self.dit_carry, self.pass_slots.split_first()) {
+            let mut steps: Vec<Recorded> = rest
+                .iter()
+                .rev()
+                .map(|&slot| self.rec(device, &b.params, Stage::Dit, &inv, slot, self.grids.tiles))
+                .collect();
+            steps.push(self.rec(
+                device,
+                &b.params,
+                fold,
+                &[
+                    &b.f31,
+                    &b.tables[1],
+                    &b.f61,
+                    &b.tables[3],
+                    words,
+                    &b.carries,
+                ],
+                last,
+                self.grids.tiles_once,
+            ));
+            return steps;
+        }
         let mut steps: Vec<Recorded> = self
             .pass_slots
             .iter()
@@ -456,11 +508,22 @@ impl MersenneEngine {
         }
         let mut programs = Vec::new();
         // Without head passes (up to 2^11 words) the head stages never run: don't compile them.
-        let head_stage = |s: Stage| matches!(s, Stage::Dif | Stage::DifLoad | Stage::Dit);
-        for stage in Stage::ALL
-            .into_iter()
-            .filter(|&s| !passes.is_empty() || !head_stage(s))
-        {
+        let head_stage = |s: Stage| {
+            matches!(
+                s,
+                Stage::Dif | Stage::DifLoad | Stage::Dit | Stage::DitCarry | Stage::DitCarry24
+            )
+        };
+        let dit_carry = if passes.is_empty() {
+            None
+        } else {
+            two_field_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B)
+        };
+        let unused = |s: Stage| {
+            (passes.is_empty() && head_stage(s))
+                || (matches!(s, Stage::DitCarry | Stage::DitCarry24) && Some(s) != dit_carry)
+        };
+        for stage in Stage::ALL.into_iter().filter(|&s| !unused(s)) {
             programs.push((
                 stage,
                 Program::compile_with_async(
@@ -600,6 +663,7 @@ impl MersenneEngine {
         // inside the tail.
         let plan = Plan {
             programs,
+            dit_carry,
             full_slot,
             pass_slots,
             tail_slot,
@@ -607,6 +671,7 @@ impl MersenneEngine {
             grids: Grids {
                 full: grid(n64),
                 tiles: grid(((2 * points64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
+                tiles_once: grid((points64 >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 blocks: grid(2 * tail_groups as u64 * u64::from(WORKGROUP)),
                 per_chunk: grid(chunks as u64),
             },
@@ -1207,6 +1272,37 @@ pub async fn prp3_checked_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_two_field_pass_follows_the_device_limits_and_the_size() {
+        let defaults = wgpu::Limits::default();
+        let roomy = wgpu::Limits {
+            max_compute_workgroup_storage_size: TWO_FIELD_TILE_BYTES,
+            max_compute_invocations_per_workgroup: TWO_FIELD_WORKGROUP,
+            max_compute_workgroup_size_x: TWO_FIELD_WORKGROUP,
+            ..defaults.clone()
+        };
+        assert_eq!(two_field_pass(&roomy, 2), Some(Stage::DitCarry24));
+        assert_eq!(two_field_pass(&roomy, 2048), Some(Stage::DitCarry24));
+        assert_eq!(two_field_pass(&defaults, 64), None);
+        assert_eq!(two_field_pass(&defaults, 128), Some(Stage::DitCarry));
+        for short in [
+            wgpu::Limits {
+                max_compute_workgroup_storage_size: TWO_FIELD_TILE_BYTES - 4,
+                ..roomy.clone()
+            },
+            wgpu::Limits {
+                max_compute_invocations_per_workgroup: WORKGROUP,
+                ..roomy.clone()
+            },
+            wgpu::Limits {
+                max_compute_workgroup_size_x: WORKGROUP,
+                ..roomy.clone()
+            },
+        ] {
+            assert_eq!(two_field_pass(&short, 2048), Some(Stage::DitCarry));
+        }
+    }
 
     #[test]
     fn the_largest_transform_fits_the_default_limits_and_a_smaller_limit_is_an_error() {
