@@ -8,6 +8,7 @@ use megamath::executor::gpu::mersenne::{
     CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
 };
 use megamath::kernel::Int64Mode;
+use megamath::kernel::mersenne::Stage;
 use megamath::kernel::mersenne::{TWO_FIELD_TILE_BYTES, requires};
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
@@ -158,6 +159,12 @@ fn deferred_carries_match_across_runs_and_batches() {
 /// A second device on `gpu`'s adapter with WebGPU's default limits (16 KiB of workgroup memory,
 /// 256 invocations), so the engine takes its fallback passes there.
 fn open_with_default_limits(gpu: &Gpu) -> Gpu {
+    reopen(gpu, wgpu::Features::empty(), wgpu::Limits::default()).expect("the default limits")
+}
+
+/// A second device on `gpu`'s adapter with its features plus `extra`, and `limits`; `None` when the
+/// adapter lacks one of `extra`.
+fn reopen(gpu: &Gpu, extra: wgpu::Features, limits: wgpu::Limits) -> Option<Gpu> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: common::instance_backends_from_env().unwrap_or(wgpu::Backends::all()),
@@ -169,15 +176,97 @@ fn open_with_default_limits(gpu: &Gpu) -> Gpu {
             .into_iter()
             .find(|a| a.get_info() == gpu.info)
             .expect("the open adapter enumerates again");
+        if !adapter.features().contains(extra) {
+            return None;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_features: gpu.device.features(),
+                required_features: gpu.device.features() | extra,
+                required_limits: limits,
                 ..Default::default()
             })
             .await
-            .expect("a device with the default limits");
-        Gpu::from_parts(gpu.info.clone(), gpu.has_subgroups, device, queue)
+            .expect("a second device");
+        Some(Gpu::from_parts(
+            gpu.info.clone(),
+            gpu.has_subgroups,
+            device,
+            queue,
+        ))
     })
+}
+
+/// `stage_times_async` squares the state as `square_async` does: word for word against the CPU
+/// twin, across batches, in both forms, with and without head passes. It reports the dispatches of
+/// a squaring in the engine's order, the settle apart, all with a time; and on a device without
+/// timestamp queries ([`Gpu::open`] does not ask for them) it refuses and the engine stays usable.
+#[test]
+fn stage_timing_squares_as_square_async_does() {
+    let Some(gpu) = open("stage timing") else {
+        return;
+    };
+    if !gpu
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        let p = 4423;
+        let t = Ibdwt::new(p).unwrap();
+        let mut e = pollster::block_on(MersenneEngine::new_async(&gpu, p)).unwrap();
+        e.set_words(&gpu, &t.to_words(&BigUint::from(3u32)))
+            .unwrap();
+        let err = pollster::block_on(e.stage_times_async(&gpu, 1)).unwrap_err();
+        assert!(err.contains("TIMESTAMP_QUERY"), "{err}");
+        pollster::block_on(e.square_async(&gpu, 1)).expect("still usable");
+    }
+    let Some(timed) = reopen(&gpu, wgpu::Features::TIMESTAMP_QUERY, gpu.device.limits()) else {
+        common::skip("mersenne engine stage timing: the adapter has no TIMESTAMP_QUERY".into());
+        return;
+    };
+    let mut rng = XorShift64::new(127);
+    // No head pass; 2^13 words over more than one batch (511 squarings a batch there); 2^17 wide.
+    for (p, times) in [(4423u32, 20u64), (216_091, 1100), (4_500_007, 3)] {
+        let t = Ibdwt::new(p).unwrap();
+        let x = t.to_words(&random_below(&mut rng, &t.modulus()));
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let mut cpu = x.clone();
+        for _ in 0..times {
+            t.square(&mut cpu, &t31, &t61).unwrap();
+        }
+        for mode in Int64Mode::ALL {
+            let mut e = pollster::block_on(MersenneEngine::new_in_async(&timed, p, mode)).unwrap();
+            let err = pollster::block_on(e.stage_times_async(&timed, 0)).unwrap_err();
+            assert!(err.contains("at least one"), "{err}");
+            e.set_words(&timed, &x).unwrap();
+            let st = pollster::block_on(e.stage_times_async(&timed, times))
+                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
+            let got = pollster::block_on(e.words_async(&timed)).unwrap();
+            assert!(
+                got == cpu,
+                "M{p} {}: differs from the CPU twin",
+                mode.name()
+            );
+            let stages: Vec<Stage> = st.squaring.iter().map(|s| s.stage).collect();
+            let settle: Vec<Stage> = st.settle.iter().map(|s| s.stage).collect();
+            if t.log2n() <= 11 {
+                assert_eq!(stages.first(), Some(&Stage::Load), "M{p}");
+                assert_eq!(stages.last(), Some(&Stage::Carry2), "M{p}");
+                assert!(settle.is_empty(), "M{p}");
+            } else {
+                assert_eq!(stages.first(), Some(&Stage::DifLoad), "M{p}");
+                assert_eq!(settle, [Stage::Carry2], "M{p}");
+            }
+            assert_eq!(
+                stages.iter().filter(|&&s| s == Stage::Tail).count(),
+                1,
+                "M{p}: {stages:?}"
+            );
+            for s in st.squaring.iter().chain(&st.settle) {
+                assert!(s.workgroups > 0 && s.micros > 0.0, "M{p}: {s:?}");
+            }
+        }
+        eprintln!("M{p}: {times} timed squarings match");
+    }
 }
 
 /// The fallbacks for devices without the 24 KiB two-field pass: `Stage::DitCarry` from 2^18 words,

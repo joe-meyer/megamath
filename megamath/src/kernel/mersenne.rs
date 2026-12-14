@@ -41,6 +41,22 @@ pub fn tail_log2b(log2m: u32) -> u32 {
     }
 }
 
+/// The twiddle tables every stage binds, for a transform of `2^log2m` points: the powers `w^t`,
+/// `t < 2^(log2m - 1)` (`powers`, the table [`crate::arith::mersenne::twiddles_of`] makes), then the
+/// tails' compact table, `w^(i 2^(log2m - b))` for `i < 2^(b - 1)`, `b = tail_log2b(log2m)`: every
+/// twiddle a tail's butterfly stages use, in the order they use them.
+pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32) -> Vec<T> {
+    let b = tail_log2b(log2m);
+    assert_eq!(
+        powers.len(),
+        1 << (log2m - 1),
+        "the powers of a 2^{log2m}-point transform"
+    );
+    let mut out = powers.to_vec();
+    out.extend((0..1usize << (b - 1)).map(|i| powers[i << (log2m - b)]));
+    out
+}
+
 /// The most butterfly stages one [`Stage::Dif`] or [`Stage::Dit`] pass runs. A pass's tile is
 /// `2^m` rows of `2^(TAIL_LOG2B - m)` consecutive points, so `m <= 7` keeps every row at least 8
 /// points: 128 bytes of GF(M61^2), 64 of GF(M31^2), whole memory transactions.
@@ -906,7 +922,7 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
             let kk = k & (b / 2u - 1u);
             let j = kk & (h - 1u);
             let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
-            let t = j << (prm.lp - s);
+            let t = (1u << (prm.lp - 1u)) + (j << (lb - s));
             let w = C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
             let u = get{q}(i0);
             let v = cmul{q}(get{q}(i0 + h), w);
@@ -954,14 +970,17 @@ fn tail{q}(g: u32, lid: u32) {{
         put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
     }}
     workgroupBarrier();
-    // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1.
+    // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1. The twiddle
+    // w^(j 2^(lp - s)) is entry j 2^(lb - s) of the tail's compact table, after the 2^(lp - 1) powers
+    // (see `tail_twiddles`): a few KiB read densely, where the powers' own entries lie 2^(lp - s)
+    // apart, a cache line each.
     for (var s = lb; s > 0u; s = s - 1u) {{
         let h = 1u << (s - 1u);
         for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
             let kk = k & (b / 2u - 1u);
             let j = kk & (h - 1u);
             let i0 = ((k >> (lb - 1u)) << lb) + ((kk >> (s - 1u)) << s) + j;
-            let t = j << (prm.lp - s);
+            let t = (1u << (prm.lp - 1u)) + (j << (lb - s));
             let w = C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
             let u = get{q}(i0);
             let v = get{q}(i0 + h);
@@ -990,8 +1009,8 @@ fn tail{q}(g: u32, lid: u32) {{
 
 /// The tile both workgroup-memory stages work in, as `u32` words: one array for both fields, since
 /// the workgroup memory limit counts every declared array (a GF(M31^2) point is 2 words, re and im;
-/// a GF(M61^2) point 4, re low and high, im low and high). `4 2^TAIL_LOG2B` words =
-/// `2^TAIL_LOG2B` GF(M61^2) points = 16 KiB.
+/// a GF(M61^2) point 4, re low and high, im low and high; see [`tile_access`] for where they go).
+/// `4 2^TAIL_LOG2B` words = `2^TAIL_LOG2B` GF(M61^2) points = 16 KiB.
 fn tile_wgsl(mode: Int64Mode) -> String {
     format!(
         "
@@ -1002,39 +1021,42 @@ var<workgroup> tile: array<u32, {words}>;{access}",
 }
 
 /// The tile accessors `get31`/`put31` on the `u32` array `t31` and `get61`/`put61` on `t61`, which
-/// may be the same array: GF(M31^2) point `e` is elements `2e, 2e + 1`, GF(M61^2) point `e` the four
-/// from `4e`, low half first.
+/// may be the same array. Planar, `P = 2^TAIL_LOG2B` words a plane: GF(M31^2) point `e` is re at
+/// `e` and im at `P + e`; GF(M61^2) point `e` is re low, re high, im low, im high at `e`, `P + e`,
+/// `2P + e` and `3P + e`. So invocations reading consecutive points read consecutive words, one
+/// bank each, where interleaved points (`2e`, `4e`) would share banks
+/// (`docs/results/2026-12-13-mersenne-stage-times.md` has the measurements).
 fn tile_access(mode: Int64Mode, t31: &str, t61: &str) -> String {
+    let p = 1u32 << TAIL_LOG2B;
+    let (p2, p3) = (2 * p, 3 * p);
     let (get61, put61) = if mode == Int64Mode::Emulated {
         (
+            format!("C61(W({t61}[e], {t61}[e + {p}u]), W({t61}[e + {p2}u], {t61}[e + {p3}u]))"),
             format!(
-                "C61(W({t61}[4u * e], {t61}[4u * e + 1u]), W({t61}[4u * e + 2u], {t61}[4u * e + 3u]))"
-            ),
-            format!(
-                "{t61}[4u * e] = c.re.x;
-    {t61}[4u * e + 1u] = c.re.y;
-    {t61}[4u * e + 2u] = c.im.x;
-    {t61}[4u * e + 3u] = c.im.y;"
+                "{t61}[e] = c.re.x;
+    {t61}[e + {p}u] = c.re.y;
+    {t61}[e + {p2}u] = c.im.x;
+    {t61}[e + {p3}u] = c.im.y;"
             ),
         )
     } else {
         (
             format!(
-                "C61(u64({t61}[4u * e]) | (u64({t61}[4u * e + 1u]) << 32u),
-               u64({t61}[4u * e + 2u]) | (u64({t61}[4u * e + 3u]) << 32u))"
+                "C61(u64({t61}[e]) | (u64({t61}[e + {p}u]) << 32u),
+               u64({t61}[e + {p2}u]) | (u64({t61}[e + {p3}u]) << 32u))"
             ),
             format!(
-                "{t61}[4u * e] = u32(c.re);
-    {t61}[4u * e + 1u] = u32(c.re >> 32u);
-    {t61}[4u * e + 2u] = u32(c.im);
-    {t61}[4u * e + 3u] = u32(c.im >> 32u);"
+                "{t61}[e] = u32(c.re);
+    {t61}[e + {p}u] = u32(c.re >> 32u);
+    {t61}[e + {p2}u] = u32(c.im);
+    {t61}[e + {p3}u] = u32(c.im >> 32u);"
             ),
         )
     };
     format!(
         "
-fn get31(e: u32) -> C31 {{ return C31({t31}[2u * e], {t31}[2u * e + 1u]); }}
-fn put31(e: u32, c: C31) {{ {t31}[2u * e] = c.re; {t31}[2u * e + 1u] = c.im; }}
+fn get31(e: u32) -> C31 {{ return C31({t31}[e], {t31}[e + {p}u]); }}
+fn put31(e: u32, c: C31) {{ {t31}[e] = c.re; {t31}[e + {p}u] = c.im; }}
 fn get61(e: u32) -> C61 {{
     return {get61};
 }}
@@ -1737,6 +1759,26 @@ mod tests {
                 && mul.contains("= pairmul61(get61(pa), get61(pb), other_at61(pa")
         );
         assert!(!mul.contains("= pairsq31("));
+    }
+
+    /// The tails' twiddle `w^(j 2^(lp - s))` of stage `s` (`j < 2^(s - 1)`) is at
+    /// `2^(lp - 1) + j 2^(b - s)` in the tables [`tail_twiddles`] makes, at every length, with the
+    /// powers before it unchanged.
+    #[test]
+    fn the_tail_twiddles_are_the_powers_each_tail_stage_uses() {
+        for lp in 1..=23u32 {
+            let powers: Vec<u32> = (0..1u32 << (lp - 1)).collect();
+            let table = tail_twiddles(&powers, lp);
+            let b = tail_log2b(lp);
+            assert_eq!(table.len(), powers.len() + (1 << (b - 1)), "lp {lp}");
+            assert_eq!(table[..powers.len()], powers[..], "lp {lp}");
+            for s in 1..=b {
+                for j in 0..1u32 << (s - 1) {
+                    let t = (1usize << (lp - 1)) + ((j as usize) << (b - s));
+                    assert_eq!(table[t], j << (lp - s), "lp {lp} s {s} j {j}");
+                }
+            }
+        }
     }
 
     #[test]
