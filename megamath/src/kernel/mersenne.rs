@@ -397,8 +397,9 @@ pub enum Stage {
     DitCarry,
     /// [`Stage::DitCarry`] with both tiles in workgroup memory at once
     /// ([`TWO_FIELD_TILE_BYTES`], 24 KiB) and [`TWO_FIELD_WORKGROUP`] (512) invocations, half in each
-    /// field, so the two fields' passes run in parallel. Needs those device limits, above WebGPU's
-    /// defaults. Grid, parameters and bindings as `DitCarry`.
+    /// field, so the two fields' passes run in parallel, then carry pass 1 on all of them, four a
+    /// chunk. Needs those device limits, above WebGPU's defaults. Grid, parameters and bindings as
+    /// `DitCarry`.
     DitCarry24,
     /// Carry pass 2, per chunk; sets `flag[0]` when a carry runs past its chunk, and zeroes the carry
     /// it took, so the words are settled and the carries all zero after it. `count = chunks`.
@@ -1392,7 +1393,7 @@ var<workgroup> t61: array<u32, {w61}>;{access}",
         w61 = 4u32 << TAIL_LOG2B,
         access = tile_access(mode, "t31", "t61"),
     );
-    let steps = carry_steps(w, |e| format!("get31(e0 + {e}u)"));
+    let carry1 = parallel_carry(w);
     format!(
         "{prefix}{tiles}
 @group(0) @binding(1) var<storage, read> data31: array<u32>;
@@ -1403,7 +1404,7 @@ var<workgroup> t61: array<u32, {w61}>;{access}",
 @group(0) @binding(6) var<storage, read_write> carries: array<{carry}>;
 {split}
 // Tile g as in Stage::Dit, in both fields at once: invocations below {WORKGROUP} in GF(M31^2), the
-// rest in GF(M61^2). Then carry pass 1 of each chunk, one invocation each, from both tiles.
+// rest in GF(M61^2). Then carry pass 1 of each chunk from both tiles, four invocations a chunk.
 @compute @workgroup_size({TWO_FIELD_WORKGROUP})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {{
@@ -1451,12 +1452,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             }}
         }}
         workgroupBarrier();
-    }}
-    if (lid < {tile_chunks}u) {{
-        {chunk}
-        var carry = {zero};{steps}
-        carries[j0 / {CARRY_CHUNK}u] = carry;
-    }}
+    }}{carry1}
 }}
 ",
         prefix = prefix(mode),
@@ -1465,11 +1461,128 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         split = w.split(),
         points = 1u32 << TAIL_LOG2B,
         half = 1u32 << (TAIL_LOG2B - 1),
-        tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
-        chunk = chunk_of("lid"),
+    )
+}
+
+/// Invocations of [`Stage::DitCarry24`] that share one carry chunk: each takes
+/// `CARRY_CHUNK / CARRY_LANES` consecutive words of it.
+const CARRY_LANES: u32 = 4;
+
+/// The end of [`Stage::DitCarry24`]: carry pass 1 of the tile's chunks, [`CARRY_LANES`] invocations
+/// a chunk, each on [`CARRY_CHUNK`]` / CARRY_LANES` consecutive words, with the same words and carries
+/// as [`Stage::Carry1`]'s one invocation a chunk.
+///
+/// Carry pass 1 is `(d_j, c_j) = split(hi_j, lo_j + c_(j-1), b_j)` from `c = 0` at the chunk's start.
+/// As `lo_j - d0_j` is a multiple of `2^b_j` for `(d0_j, k_j) = split(hi_j, lo_j, b_j)`, the digit
+/// `d_j` is that of `split(0, d0_j + c_(j-1), b_j)` and `c_j` is `k_j` plus its carry (every term
+/// fits an `i64`: `|lo| < 2^62`, and `|d0|`, `|c|` are far smaller). So every invocation first splits
+/// its words from a zero carry, the costly part (unweighting, CRT, split), all in parallel; then, in
+/// `CARRY_LANES` rounds, the invocations of each chunk in turn take the carry left by the one before
+/// (in `t31`, free once the tiles are read), re-split only `d0 + c`, and pass the carry on; the last
+/// stores it in `carries`. The words are written at the end, all invocations at once.
+fn parallel_carry(w: &Words) -> String {
+    let per = CARRY_CHUNK as u32 / CARRY_LANES;
+    let emulated = w.emulated();
+    let (split, digit) = match w.width {
+        WordWidth::Narrow => ("split", "i32"),
+        WordWidth::Wide => ("splitw", w.word),
+    };
+    // `d0 + c` in the carry's type, and `k + carry`.
+    let widen = match (emulated, w.width) {
+        (false, WordWidth::Narrow) => "i64(d[I])",
+        (true, WordWidth::Narrow) => "wfromi(d[I])",
+        (_, WordWidth::Wide) => "d[I]",
+    };
+    let (add, plus) = if emulated {
+        (format!("wadd({widen}, carry)"), "wadd(k[I], s.carry)")
+    } else {
+        (format!("{widen} + carry"), "k[I] + s.carry")
+    };
+    // The carry between rounds, as two u32 in `t31`.
+    let (stash, unstash) = if emulated {
+        (
+            "t31[2u * ci] = carry.x; t31[2u * ci + 1u] = carry.y;",
+            "carry = W(t31[2u * ci], t31[2u * ci + 1u]);",
+        )
+    } else {
+        (
+            "t31[2u * ci] = u32(u64(carry)); t31[2u * ci + 1u] = u32(u64(carry) >> 32u);",
+            "carry = i64(u64(t31[2u * ci]) | (u64(t31[2u * ci + 1u]) << 32u));",
+        )
+    };
+    let mut first = String::new();
+    let mut fix = String::new();
+    for i in 0..per {
+        let (pt, part) = (i / 2, if i % 2 == 0 { "re" } else { "im" });
+        first.push_str(&format!(
+            "
+    {{
+        let j = j1 + {i}u;
+        let r31 = shl31(get31(e1 + {pt}u).{part}, unshift(j, 31u, prm.e31));
+        let r61 = shl61(get61(e1 + {pt}u).{part}, unshift(j, 61u, prm.e61));
+        let v = crt(r31, r61);
+        let s = {split}(v.hi, v.lo, bits(j));
+        d[{i}] = s.d;
+        k[{i}] = s.carry;
+    }}"
+        ));
+        fix.push_str(&format!(
+            "
+            {{
+                let s = {split}({zero}, {add}, bits(j1 + {i}u));
+                d[{i}] = s.d;
+                carry = {plus};
+            }}",
+            zero = w.zero,
+            add = add.replace('I', &i.to_string()),
+            plus = plus.replace('I', &i.to_string()),
+        ));
+    }
+    let store: String = (0..per)
+        .map(|i| {
+            format!(
+                "
+    words[j1 + {i}u] = d[{i}];"
+            )
+        })
+        .collect();
+    format!(
+        "
+    // Carry pass 1: chunk ci of the tile, words {per} r .. {per} r + {last} of it (see parallel_carry).
+    let ci = lid / {CARRY_LANES}u;
+    let r = lid % {CARRY_LANES}u;
+    {chunk}
+    let e1 = e0 + {pts_per}u * r;
+    let j1 = j0 + {per}u * r;
+    var d: array<{digit}, {per}>;
+    var k: array<{carry_t}, {per}>;{first}
+    workgroupBarrier();
+    for (var round = 0u; round < {CARRY_LANES}u; round = round + 1u) {{
+        if (r == round) {{
+            var carry = {zero};
+            if (r > 0u) {{ {unstash} }}{fix}
+            if (r == {lanes_last}u) {{
+                carries[j0 / {CARRY_CHUNK}u] = carry;
+            }} else {{
+                {stash}
+            }}
+        }}
+        workgroupBarrier();
+    }}{store}",
+        last = per - 1,
+        pts_per = per / 2,
+        lanes_last = CARRY_LANES - 1,
+        chunk = chunk_of("ci"),
+        carry_t = w.carry,
         zero = w.zero,
     )
 }
+
+const _: () = assert!(
+    (CARRY_CHUNK as u32).is_multiple_of(2 * CARRY_LANES)
+        && CARRY_LANES * (1u32 << TAIL_LOG2B) / CHUNK_POINTS == TWO_FIELD_WORKGROUP,
+    "the two-field pass has one invocation per CARRY_LANES-th of a chunk, whole points each"
+);
 
 #[cfg(test)]
 mod tests {

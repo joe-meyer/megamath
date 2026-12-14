@@ -355,9 +355,10 @@ fn head{q}(g: u32, lid: u32) {{
 }
 
 /// Stand-in for `Stage::DitCarry24`: one workgroup of 512 per tile, half in each field, each half
-/// loading its tile, running the pass's stages in its own tile and storing nothing; then one
-/// invocation per chunk reading the chunk's points from both tiles and writing its 16 words and its
-/// carry. The arithmetic is replaced by XORs with zero.
+/// loading its tile, running the pass's stages in its own tile and storing nothing; then four
+/// invocations per chunk, each reading its two points from both tiles and writing its four words, the
+/// last one the chunk's carry (the real pass's four carry rounds cost barriers and a few operations,
+/// not memory). The arithmetic is replaced by XORs with zero.
 fn head_carry_source(mode: Mode, width: WordWidth) -> String {
     let wt = match width {
         WordWidth::Narrow => "i32",
@@ -445,22 +446,25 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         }}
         workgroupBarrier();
     }}
-    if (lid < {tile_chunks}u) {{
+    {{
+        let ci = lid / 4u;
+        let r = lid % 4u;
         let lc = lw - {lp}u;
-        let x0 = (lid & ((1u << lc) - 1u)) << {lp}u;
-        let e0 = ((lid >> lc) << lw) + x0;
-        let j0 = 2u * (hi + ((lid >> lc) << lo) + c0 + x0);
+        let x0 = (ci & ((1u << lc) - 1u)) << {lp}u;
+        let e0 = ((ci >> lc) << lw) + x0 + 2u * r;
+        let j0 = 2u * (hi + ((ci >> lc) << lo) + c0 + x0);
+        let j1 = j0 + 4u * r;
         var carry = i64(0);
-        for (var k = 0u; k < {pts}u; k = k + 1u) {{
+        for (var k = 0u; k < 2u; k = k + 1u) {{
             let a = get31(e0 + k);
             let b = get61(e0 + k);
             let re = i64(a.re) ^ i64(b.re);
             let im = i64(a.im) ^ i64(b.im);
-            words[j0 + 2u * k] = {wt}(re);
-            words[j0 + 2u * k + 1u] = {wt}(im);
+            words[j1 + 2u * k] = {wt}(re);
+            words[j1 + 2u * k + 1u] = {wt}(im);
             carry = carry ^ ((re ^ im) & i64(prm.zero));
         }}
-        carries[j0 / {CARRY_CHUNK}u] = carry;
+        if (r == 3u) {{ carries[j0 / {CARRY_CHUNK}u] = carry; }}
     }}
 }}
 ",
@@ -469,7 +473,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         two = 2 * WORKGROUP,
         points = 1u32 << TAIL_LOG2B,
         half = 1u32 << (TAIL_LOG2B - 1),
-        tile_chunks = (1u32 << TAIL_LOG2B) / pts,
         lp = pts.trailing_zeros(),
     )
 }

@@ -123,6 +123,6 @@ little here, and does not explain the gap between the traffic removed and the ti
 A variant that spread the final carry pass over all 512 invocations (four a chunk, the carry passed
 along in four rounds, the same words) took 55–56 registers, which lowers `DitCarry24` to 67%, and
 was within noise of this change on the RTX 4070, 0.5–1% slower on the Radeon 780M and 2–3.5% faster
-on the RX 6700 XT up to `2^17` words. It is a separate change.
+on the RX 6700 XT up to `2^17` words. It was added next: `2026-12-13-mersenne-parallel-carry.md`.
 
 Not measured on Intel or Apple GPUs, or in a browser.

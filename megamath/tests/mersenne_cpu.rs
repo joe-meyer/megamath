@@ -38,6 +38,32 @@ fn split_is_exact_and_balanced() {
     }
 }
 
+/// What the GPU's parallel carry (`Stage::DitCarry24`) relies on: splitting `lo + c` equals splitting
+/// `lo` first, then `d0 + c`, with the carries added. Checked for carries in and out of a whole
+/// chunk's range, both word widths.
+#[test]
+fn a_split_with_a_carry_in_equals_a_split_then_a_resplit_of_the_digit() {
+    let mut rng = XorShift64::new(53);
+    for _ in 0..200_000 {
+        let bits = 8 + (rng.next_u64() % 37) as u32;
+        let hi = (rng.next_u64() % (1 << bits)) as i64 - (1 << (bits - 1));
+        let lo = (rng.next_u64() >> 2) as i64 - (1 << 61);
+        // A carry in as large as one out of a word, with small values too.
+        let c = match rng.next_u64() % 3 {
+            0 => (rng.next_u64() % 64) as i64 - 32,
+            _ => (rng.next_u64() >> 7) as i64 - (1 << 56),
+        };
+        let (d, carry) = split(hi, lo + c, bits);
+        let (d0, k) = split(hi, lo, bits);
+        let (d1, k1) = split(0, d0 + c, bits);
+        assert_eq!(
+            (d1, k + k1),
+            (d, carry),
+            "bits {bits} hi {hi} lo {lo} c {c}"
+        );
+    }
+}
+
 #[test]
 fn words_round_trip() {
     let mut rng = XorShift64::new(53);
