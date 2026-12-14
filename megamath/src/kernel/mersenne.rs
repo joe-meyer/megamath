@@ -209,7 +209,7 @@ fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
 // The inverse weight times 1/(2n): the inverse transform of n/2 points and the pairing's 4.
 fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - (prm.log2n + 1u) % q) % q; }
 
-// c = r31 (mod M31), c = r61 (mod M61), |c| < M31 M61 / 4, as hi 2^61 + lo. Inputs: r31 < M31 and
+// c = r31 (mod M31), c = r61 (mod M61), -(2^30 - 1) M61 <= c < 2^30 M61, as hi 2^61 + lo. Inputs: r31 < M31 and
 // r61 < M61 < 2^62. Then (r61 & M31) + (r61 >> 31) <= 2 M31 (fits a u32), and
 // equals 2 M31 only for r61 = M31 (2^31 + 1) > M61, so the fold is below 2 M31 - 1 + 1 and one
 // conditional subtraction gives r61 mod M31 exactly, in 0..M31.
@@ -593,8 +593,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 const SPLIT_WIDE_WGSL: &str = "
 struct SplitW { d: i64, carry: i64 }
 // The balanced low `b` bits of hi 2^61 + lo and the carry. Wide words have 31 <= b <= 44 (max_bits),
-// and |hi 2^61 + lo| < 2^90 (the CRT range plus an incoming carry), so |d| <= 2^(b - 1) and the carry
-// is below 2^(90 - b) <= 2^59: both fit an i64.
+// and |hi 2^61 + lo| < 2^91 (a coefficient, at most 2^90 by max_exponent, plus an incoming carry), so
+// |d| <= 2^(b - 1) and the carry is below 2^(91 - b) <= 2^60: both fit an i64.
 fn splitw(hi: i64, lo: i64, b: u32) -> SplitW {
     let one = i64(1);
     let low = lo & ((one << b) - one);
@@ -607,7 +607,7 @@ fn splitw(hi: i64, lo: i64, b: u32) -> SplitW {
 /// [`SPLIT_WIDE_WGSL`] for [`Int64Mode::Emulated`]: the digit and the carry are signed `W`.
 const SPLIT_WIDE_WGSL_EMULATED: &str = "
 struct SplitW { d: W, carry: W }
-// As SPLIT_WIDE_WGSL's splitw, in signed W: 31 <= b <= 44, |d| <= 2^(b - 1), |carry| < 2^59.
+// As SPLIT_WIDE_WGSL's splitw, in signed W: 31 <= b <= 44, |d| <= 2^(b - 1), |carry| < 2^60.
 fn splitw(hi: W, lo: W, b: u32) -> SplitW {
     let one = W(1u, 0u);
     let low = lo & wsub(wshl(one, b), one);

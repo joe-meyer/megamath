@@ -30,20 +30,46 @@ pub const MAX_LOG2N: u32 = 24;
 /// carry pass (at 1 and 2 bits it does not; at 8 it settles in about 4 words).
 pub const MIN_BITS: u32 = 8;
 
-/// The most bits a word may have at length `2^log2n`: `(90 - log2n) / 2`, from 44 at 4 words down to
-/// 33 at 2^24.
+/// The most bits any word may have: the GPU's wide-word arithmetic assumes a balanced word fits
+/// `|d| <= 2^43`.
+pub const MAX_WORD_BITS: u32 = 44;
+
+/// The largest exponent `p` a transform of `2^log2n` words takes: `(91 - log2n) 2^(log2n - 1)`, so
+/// `2p / n <= 91 - log2n` (35.5 bits a word on average at 2^20, 33.5 at 2^24), and at most
+/// [`MAX_WORD_BITS`] bits a word (which binds only at 2^2 and 2^3 words).
 ///
-/// The bound is proven, not measured. A word of `b <= B` bits is balanced, `|x_j| <= 2^(B - 1)`. After
-/// unweighting, coefficient `k` of the weighted cyclic convolution is `sum x_i x_l 2^(e_il)` over `i + l
-/// = k (mod n)`, with `e_il` 0 or 1 (the weights' product over the weight of `k` is a whole power of
-/// two, and below 4). So `|c_k| <= n 2^(2B - 2) 2 = 2^(log2n + 2B - 1) <= 2^89`. The CRT ([`crt`])
-/// resolves every `|c| < M31 M61 / 4`, about 2^90. Packing two words a point changes none of this: the
-/// coefficients are those of the same length-`n` convolution.
+/// The bound is proven, not measured. Word `j` starts at bit `s_j = ceil(j p / n)` and has
+/// `b_j = s_(j+1) - s_j` bits; a balanced word has `|x_j| <= 2^(b_j - 1)`. After unweighting,
+/// coefficient `k` of the weighted cyclic convolution is `sum x_i x_l 2^(e_il)` over `i + l = k (mod
+/// n)`, with `e_il = s_i + s_l - s_k` (less `p` when `i + l = k + n`), which is 0 or 1. So a term is at
+/// most `2^E` with `E = s_(i+1) + s_(l+1) - s_k - 2` (less `p` on a wrap), and since
+/// `x <= ceil(x) < x + 1`, `E < (i + 1 + l + 1 - k) p / n - p [wrap] = 2p / n`. `E` is a whole
+/// number, so `E <= ceil(2p / n) - 1`, and `|c_k| <= n 2^(ceil(2p/n) - 1) <= 2^90`. The CRT ([`crt`])
+/// resolves every `c` with
+/// `-(2^30 - 1) M61 <= c < 2^30 M61`, which holds every `|c| <= 2^90`. The earlier rule bounded every
+/// word by the largest (`|c_k| <= 2^(log2n + 2B - 1)`, `B = ceil(p / n)`) and took the CRT range as
+/// `M31 M61 / 4`; bounding each term by its own pair's sizes gains half a bit a word at even `log2n`,
+/// and the CRT's full range a whole bit at odd `log2n`. Packing two words a point changes none of
+/// this: the coefficients are those of the same length-`n` convolution.
+///
+/// # Panics
+///
+/// If `log2n` is outside [`MIN_LOG2N`]`..=`[`MAX_LOG2N`].
+pub fn max_exponent(log2n: u32) -> u64 {
+    assert!(
+        (MIN_LOG2N..=MAX_LOG2N).contains(&log2n),
+        "length 2^{log2n} is outside 2^{MIN_LOG2N}..=2^{MAX_LOG2N}"
+    );
+    ((91 - u64::from(log2n)) << (log2n - 1)).min(u64::from(MAX_WORD_BITS) << log2n)
+}
+
+/// The most bits a word has at length `2^log2n` ([`max_exponent`]'s words): from 44 at 4 words down
+/// to 34 at 2^24. Panics as [`max_exponent`] does.
 ///
 /// Words of more than 31 bits are stored as 64-bit integers on the GPU ([`WordWidth::Wide`]); the CPU
 /// twin always uses `i64`.
 pub fn max_bits(log2n: u32) -> u32 {
-    (90 - log2n) / 2
+    max_exponent(log2n).div_ceil(1 << log2n) as u32
 }
 
 /// How the GPU stores the words of a transform.
@@ -105,14 +131,15 @@ impl Ibdwt {
             .find_map(|log2n| Ibdwt::with_log2n(p, log2n).ok())
             .ok_or_else(|| {
                 format!(
-                    "2^{p} - 1 needs more than {} words of {} bits",
+                    "2^{p} - 1 needs more than {} words (they take p up to {})",
                     1u64 << MAX_LOG2N,
-                    max_bits(MAX_LOG2N)
+                    max_exponent(MAX_LOG2N)
                 )
             })
     }
 
-    /// A transform of exactly `2^log2n` points, if its words have `MIN_BITS..=max_bits(log2n)` bits.
+    /// A transform of exactly `2^log2n` words, if each has at least [`MIN_BITS`] bits and `p <=`
+    /// [`max_exponent`]`(log2n)`.
     pub fn with_log2n(p: u32, log2n: u32) -> Result<Ibdwt, String> {
         if !(MIN_LOG2N..=MAX_LOG2N).contains(&log2n) {
             return Err(format!(
@@ -121,10 +148,11 @@ impl Ibdwt {
         }
         let n = 1u64 << log2n;
         let (low, high) = (u64::from(p) / n, u64::from(p).div_ceil(n));
-        if low < u64::from(MIN_BITS) || high > u64::from(max_bits(log2n)) {
+        if low < u64::from(MIN_BITS) || u64::from(p) > max_exponent(log2n) {
             return Err(format!(
-                "2^{p} - 1 in 2^{log2n} words has {low} to {high} bits a word, outside {MIN_BITS}..={}",
-                max_bits(log2n)
+                "2^{p} - 1 in 2^{log2n} words has {low} to {high} bits a word: it needs at least \
+                 {MIN_BITS}, and 2^{log2n} words take p up to {}",
+                max_exponent(log2n)
             ));
         }
         Ok(Ibdwt {
@@ -612,7 +640,8 @@ pub fn crt_inverse() -> u64 {
     M31.inv(M31.reduce(M61.m()))
 }
 
-/// The `c` with `c = r31 (mod M31)`, `c = r61 (mod M61)` and `|c| < M31 M61 / 4`, as `(hi, lo)` with
+/// The `c` with `c = r31 (mod M31)`, `c = r61 (mod M61)` and `-(2^30 - 1) M61 <= c < 2^30 M61`
+/// (about `|c| < 2^91`; [`max_exponent`] keeps every coefficient within `2^90`), as `(hi, lo)` with
 /// `c = hi 2^61 + lo`. Garner: `c = r61 + M61 k = k 2^61 + (r61 - k)`; `k >= 2^30` means `c` is the
 /// negative representative, `c - M31 M61 = (k - M31) 2^61 + (r61 - k + M31)`.
 pub fn crt(r31: u64, r61: u64) -> (i64, i64) {

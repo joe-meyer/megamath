@@ -461,14 +461,14 @@ fn the_packed_head_passes_match_the_unpacked_transform_word_for_word() {
 
 /// As [`the_packed_tail_matches_the_unpacked_transform_word_for_word`], with wide words (more than 31
 /// bits, stored as 64-bit integers) in the same shapes: 2^5 words of 40 bits (M1279) and 2^7 of 35
-/// (M4423), and at the most bits a word their length allows, 2^2 words of 44 bits (p 175), 2^12 of
-/// 39, 2^15 of 37, 2^17 of 36 and 2^18 of 36.
+/// (M4423), and at the largest exponent their length takes (`max_exponent`), 2^2 words of 44 bits
+/// (p 176), and 2^12, 2^15, 2^17 and 2^18 words of 39.5, 38, 37 and 36.5 bits on average.
 #[test]
 fn the_packed_engine_with_wide_words_matches_the_unpacked_transform_word_for_word() {
     packed_matches_unpacked(
         "packed wide words against unpacked",
         67,
-        &[175, 1279, 4423, 159_743, 1_212_415, 4_718_591, 9_437_183],
+        &[176, 1279, 4423, 161_792, 1_245_184, 4_849_664, 9_568_256],
     );
 }
 
@@ -774,7 +774,9 @@ fn a_lost_device_errs_and_then_refuses() {
 }
 
 /// The advertised range, at 2^18, 2^20, 2^23 and 2^24 words (2^17 to 2^23 points) with 31-bit words,
-/// and at 2^18, 2^22, 2^23 and 2^24 with wide words at the most bits a word (36, 34, 33 and 33): two
+/// and at 2^18, 2^20, 2^21, 2^22, 2^23 and 2^24 with wide words at each length's largest exponent
+/// (`max_exponent`: 36.5, 35.5, 35, 34.5, 34 and 33.5 bits a word on average), and p 37,156,667 in
+/// 2^20 words (the earlier, looser bound needed 2^21): two
 /// squarings on the GPU against two of the full-length CPU reference ([`Ibdwt::square_unpacked`]),
 /// word for word, and at 2^18 also against `num-bigint`. The engine runs in the device's default
 /// [`Int64Mode`], and wide words also in [`Int64Mode::Emulated`] (the browser form) on the same input.
@@ -790,10 +792,13 @@ fn large_lengths_match_the_cpu_twin() {
         (20_000_001, 20),
         (259_999_999, 23),
         (519_999_999, 24),
-        (9_437_183, 18),
-        (142_606_335, 22),
-        (276_824_063, 23),
-        (553_648_127, 24),
+        (9_568_256, 18),
+        (37_224_448, 20),
+        (37_156_667, 20),
+        (73_400_320, 21),
+        (144_703_488, 22),
+        (285_212_672, 23),
+        (562_036_736, 24),
     ] {
         let t = Ibdwt::new(p).unwrap();
         assert_eq!(t.log2n(), log2n, "p {p}");
