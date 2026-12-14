@@ -22,7 +22,9 @@ mod gpu_env;
 use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::MersenneEngine;
-use megamath::kernel::mersenne::{TAIL_LOG2B, WORKGROUP, head_passes, tail_log2b};
+use megamath::kernel::mersenne::{
+    TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP, head_passes, tail_log2b,
+};
 use num_bigint::BigUint;
 use std::time::Instant;
 
@@ -52,6 +54,8 @@ enum Kind {
     Head,
     HeadLoad,
     Tail,
+    /// `Stage::DitCarry24`: the last inverse pass with carry pass 1 folded in.
+    HeadCarry,
     Carry1,
     Carry2,
 }
@@ -85,6 +89,7 @@ fn source(kind: Kind, mode: Mode, width: WordWidth) -> String {
         Kind::Head => return head_source(mode, None),
         Kind::HeadLoad => return head_source(mode, Some(width)),
         Kind::Tail => return tail_source(mode),
+        Kind::HeadCarry => return head_carry_source(mode, width),
         Kind::Carry1 => (
             format!(
                 "@group(0) @binding(1) var<storage, read> f31: array<u32>;
@@ -349,6 +354,126 @@ fn head{q}(g: u32, lid: u32) {{
     workgroup_shader(&fields, "head", mode)
 }
 
+/// Stand-in for `Stage::DitCarry24`: one workgroup of 512 per tile, half in each field, each half
+/// loading its tile, running the pass's stages in its own tile and storing nothing; then one
+/// invocation per chunk reading the chunk's points from both tiles and writing its 16 words and its
+/// carry. The arithmetic is replaced by XORs with zero.
+fn head_carry_source(mode: Mode, width: WordWidth) -> String {
+    let wt = match width {
+        WordWidth::Narrow => "i32",
+        WordWidth::Wide => "i64",
+    };
+    let skip = match mode {
+        Mode::Memory => "",
+        Mode::Empty | Mode::Tiny => "    if (prm.zero == 0u) { return; }\n",
+    };
+    let pts = CARRY_CHUNK as u32 / 2;
+    format!(
+        "enable wgpu_int64;
+struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32, m: u32, pad3: u32, pad4: u32, pad5: u32 }}
+@group(0) @binding(0) var<uniform> prm: P;
+struct C31 {{ re: u32, im: u32 }}
+struct C61 {{ re: u64, im: u64 }}
+var<workgroup> t31: array<u32, {w31}>;
+var<workgroup> t61: array<u32, {w61}>;
+fn get31(e: u32) -> C31 {{ return C31(t31[2u * e], t31[2u * e + 1u]); }}
+fn put31(e: u32, c: C31) {{ t31[2u * e] = c.re; t31[2u * e + 1u] = c.im; }}
+fn get61(e: u32) -> C61 {{
+    return C61(u64(t61[4u * e]) | (u64(t61[4u * e + 1u]) << 32u),
+               u64(t61[4u * e + 2u]) | (u64(t61[4u * e + 3u]) << 32u));
+}}
+fn put61(e: u32, c: C61) {{
+    t61[4u * e] = u32(c.re);
+    t61[4u * e + 1u] = u32(c.re >> 32u);
+    t61[4u * e + 2u] = u32(c.im);
+    t61[4u * e + 3u] = u32(c.im >> 32u);
+}}
+@group(0) @binding(1) var<storage, read> data31: array<u32>;
+@group(0) @binding(2) var<storage, read> tab31: array<u32>;
+@group(0) @binding(3) var<storage, read> data61: array<u64>;
+@group(0) @binding(4) var<storage, read> tab61: array<u64>;
+@group(0) @binding(5) var<storage, read_write> words: array<{wt}>;
+@group(0) @binding(6) var<storage, read_write> carries: array<i64>;
+
+@compute @workgroup_size({two})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+{skip}    let g = wid.y * nwg.x + wid.x;
+    if (g >= prm.count) {{ return; }}
+    let in61 = lid >= {WORKGROUP}u;
+    let l = lid % {WORKGROUP}u;
+    let z31 = prm.zero;
+    let z61 = u64(prm.zero);
+    let m = prm.m;
+    let lo = prm.log2h;
+    let lw = {TAIL_LOG2B}u - m;
+    let cols = lo - lw;
+    let c0 = (g & ((1u << cols) - 1u)) << lw;
+    let hi = (g >> cols) << (lo + m);
+    for (var e = l; e < {points}u; e = e + {WORKGROUP}u) {{
+        let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
+        if (in61) {{
+            put61(e, C61(data61[2u * i], data61[2u * i + 1u]));
+        }} else {{
+            put31(e, C31(data31[2u * i], data31[2u * i + 1u]));
+        }}
+    }}
+    workgroupBarrier();
+    for (var s = m; s > 0u; s = s - 1u) {{
+        let hr = 1u << (s - 1u);
+        for (var k = l; k < {half}u; k = k + {WORKGROUP}u) {{
+            let x = k & ((1u << lw) - 1u);
+            let rk = k >> lw;
+            let jr = rk & (hr - 1u);
+            let r0 = ((rk >> (s - 1u)) << s) + jr;
+            let e0 = (r0 << lw) + x;
+            let e1 = e0 + (hr << lw);
+            let t = ((jr << lo) + c0 + x) << (prm.log2n - lo - s);
+            if (in61) {{
+                let w = C61(tab61[2u * t] & z61, tab61[2u * t + 1u] & z61);
+                let u = get61(e0);
+                let v = get61(e1);
+                put61(e0, C61(u.re ^ w.re, u.im ^ w.im));
+                put61(e1, C61(v.re ^ w.re, v.im ^ w.im));
+            }} else {{
+                let w = C31(tab31[2u * t] & z31, tab31[2u * t + 1u] & z31);
+                let u = get31(e0);
+                let v = get31(e1);
+                put31(e0, C31(u.re ^ w.re, u.im ^ w.im));
+                put31(e1, C31(v.re ^ w.re, v.im ^ w.im));
+            }}
+        }}
+        workgroupBarrier();
+    }}
+    if (lid < {tile_chunks}u) {{
+        let lc = lw - {lp}u;
+        let x0 = (lid & ((1u << lc) - 1u)) << {lp}u;
+        let e0 = ((lid >> lc) << lw) + x0;
+        let j0 = 2u * (hi + ((lid >> lc) << lo) + c0 + x0);
+        var carry = i64(0);
+        for (var k = 0u; k < {pts}u; k = k + 1u) {{
+            let a = get31(e0 + k);
+            let b = get61(e0 + k);
+            let re = i64(a.re) ^ i64(b.re);
+            let im = i64(a.im) ^ i64(b.im);
+            words[j0 + 2u * k] = {wt}(re);
+            words[j0 + 2u * k + 1u] = {wt}(im);
+            carry = carry ^ ((re ^ im) & i64(prm.zero));
+        }}
+        carries[j0 / {CARRY_CHUNK}u] = carry;
+    }}
+}}
+",
+        w31 = 2u32 << TAIL_LOG2B,
+        w61 = 4u32 << TAIL_LOG2B,
+        two = 2 * WORKGROUP,
+        points = 1u32 << TAIL_LOG2B,
+        half = 1u32 << (TAIL_LOG2B - 1),
+        tile_chunks = (1u32 << TAIL_LOG2B) / pts,
+        lp = pts.trailing_zeros(),
+    )
+}
+
 /// A workgroup-memory stand-in: the parameters, the tile and an entry point that sends workgroup
 /// `g < count` to `{f}31`, the next `count` to `{f}61`, as the real stages do. `empty` and `tiny`
 /// return first (a uniform condition, so the barriers stay valid).
@@ -468,7 +593,7 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
             compilation_options: wgpu::PipelineCompilationOptions {
                 zero_initialize_workgroup_memory: !matches!(
                     kind,
-                    Kind::Head | Kind::HeadLoad | Kind::Tail
+                    Kind::Head | Kind::HeadLoad | Kind::HeadCarry | Kind::Tail
                 ),
                 ..Default::default()
             },
@@ -520,15 +645,34 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
     let tail_bufs = [&f31, &tabs[0], &tabs[1], &f61, &tabs[2], &tabs[3]];
     let tail_threads = 2 * tail_groups * u64::from(WORKGROUP);
     steps.push(step(Kind::Tail, &tail, &tail_bufs, tail_threads));
-    for prm in passes.iter().rev() {
-        steps.push(step(Kind::Head, prm, &inv, tile_threads));
+    // The engine folds carry pass 1 into the last inverse pass where the device allows the
+    // two-field workgroup (`Stage::DitCarry24`); this models that and, elsewhere, the separate last
+    // `Dit` and `Carry1` (the 16 KiB `Stage::DitCarry` is not modelled).
+    let limits = device.limits();
+    let fold = !passes.is_empty()
+        && limits.max_compute_workgroup_storage_size >= TWO_FIELD_TILE_BYTES
+        && limits.max_compute_invocations_per_workgroup >= TWO_FIELD_WORKGROUP
+        && limits.max_compute_workgroup_size_x >= TWO_FIELD_WORKGROUP;
+    match passes.split_first() {
+        Some((last, rest)) if fold => {
+            for prm in rest.iter().rev() {
+                steps.push(step(Kind::Head, prm, &inv, tile_threads));
+            }
+            let bufs = [&f31, &tabs[1], &f61, &tabs[3], &words, &carries];
+            steps.push(step(Kind::HeadCarry, last, &bufs, tile_threads / 2));
+        }
+        _ => {
+            for prm in passes.iter().rev() {
+                steps.push(step(Kind::Head, prm, &inv, tile_threads));
+            }
+            steps.push(step(
+                Kind::Carry1,
+                &per_chunk,
+                &[&f31, &f61, &words, &carries],
+                chunks,
+            ));
+        }
     }
-    steps.push(step(
-        Kind::Carry1,
-        &per_chunk,
-        &[&f31, &f61, &words, &carries],
-        chunks,
-    ));
     let carry2 = step(Kind::Carry2, &per_chunk, &[&words, &carries, &flag], chunks);
     if passes.is_empty() {
         steps.push(carry2);

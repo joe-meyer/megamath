@@ -8,7 +8,7 @@ use megamath::executor::gpu::mersenne::{
     CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
 };
 use megamath::kernel::Int64Mode;
-use megamath::kernel::mersenne::requires;
+use megamath::kernel::mersenne::{TWO_FIELD_TILE_BYTES, requires};
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
 
@@ -152,6 +152,74 @@ fn deferred_carries_match_across_runs_and_batches() {
             t.log2n(),
             t.word_width()
         );
+    }
+}
+
+/// A second device on `gpu`'s adapter with WebGPU's default limits (16 KiB of workgroup memory,
+/// 256 invocations), so the engine takes its fallback passes there.
+fn open_with_default_limits(gpu: &Gpu) -> Gpu {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: common::instance_backends_from_env().unwrap_or(wgpu::Backends::all()),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .await
+            .into_iter()
+            .find(|a| a.get_info() == gpu.info)
+            .expect("the open adapter enumerates again");
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: gpu.device.features(),
+                ..Default::default()
+            })
+            .await
+            .expect("a device with the default limits");
+        Gpu::from_parts(gpu.info.clone(), gpu.has_subgroups, device, queue)
+    })
+}
+
+/// The fallbacks for devices without the 24 KiB two-field pass: `Stage::DitCarry` from 2^18 words,
+/// the separate last `Dit` and `Carry1` below. Both word widths, both forms, against the CPU twin.
+#[test]
+fn the_default_limit_passes_match_the_cpu_twin() {
+    let Some(gpu) = open("default limits") else {
+        return;
+    };
+    let small = open_with_default_limits(&gpu);
+    assert!(
+        small.device.limits().max_compute_workgroup_storage_size < TWO_FIELD_TILE_BYTES,
+        "the second device must lack the two-field pass's memory"
+    );
+    let mut rng = XorShift64::new(113);
+    for (p, log2n, width, times) in [
+        (216_091u32, 13, WordWidth::Narrow, 300u64),
+        (159_743, 12, WordWidth::Wide, 300),
+        (6_000_001, 18, WordWidth::Narrow, 4),
+        (9_000_001, 18, WordWidth::Wide, 4),
+    ] {
+        let t = Ibdwt::new(p).unwrap();
+        assert_eq!((t.log2n(), t.word_width()), (log2n, width), "M{p}");
+        let x = t.to_words(&random_below(&mut rng, &t.modulus()));
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let mut cpu = x.clone();
+        for _ in 0..times {
+            t.square(&mut cpu, &t31, &t61).unwrap();
+        }
+        for mode in Int64Mode::ALL {
+            let mut e = pollster::block_on(MersenneEngine::new_in_async(&small, p, mode))
+                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
+            e.set_words(&small, &x).unwrap();
+            pollster::block_on(e.square_async(&small, times)).unwrap();
+            let got = pollster::block_on(e.words_async(&small)).unwrap();
+            assert!(
+                got == cpu,
+                "M{p} {}: differs from the CPU twin",
+                mode.name()
+            );
+        }
+        eprintln!("M{p}: 2^{log2n} {width:?} words at the default limits match");
     }
 }
 

@@ -59,6 +59,7 @@ The gain is 3% to 7%, smaller than the two passes removed would suggest. A likel
 measured separately: `Load` and `Carry2` each moved fewer bytes than a transform pass, and the
 folded fill adds work to the head pass. Folding `Carry1` into the last `Dit` pass would remove another pass, but it needs both
 fields in one workgroup, and the two fields' tiles (24 KiB) do not fit in the 16 KiB of workgroup
-memory these tiles use.
+memory these tiles use. That fold was done next, with 24 KiB where the device allows it:
+`2026-12-13-mersenne-two-field-pass.md`.
 
 Not measured on the RX 6700 XT, Intel or Apple GPUs.
