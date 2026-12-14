@@ -30,8 +30,9 @@ fn main() {
     let int64 = mode == Int64Mode::Native;
 
     // SAFETY: raw Vulkan through `ash`. Every handle is created here, used only while its parent
-    // (instance, device) is alive, and destroyed child first; the statistic and name pointers the
-    // driver returns are read before the pipeline that owns them is destroyed.
+    // (instance, device) is alive, and destroyed child first, on every path that continues; the
+    // statistic and name pointers the driver returns are read before the pipeline that owns them
+    // is destroyed. A failed check panics, ending the process, which the driver cleans up after.
     unsafe {
         let entry = ash::Entry::load().expect("no Vulkan loader");
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -54,6 +55,45 @@ fn main() {
             })
             .expect("no matching Vulkan device");
         let props = instance.get_physical_device_properties(pdev);
+        // Check everything the device is created with, so a missing one is named.
+        assert!(
+            props.api_version >= vk::API_VERSION_1_3,
+            "the device supports Vulkan {}.{}, this needs 1.3",
+            vk::api_version_major(props.api_version),
+            vk::api_version_minor(props.api_version)
+        );
+        let has_extension = instance
+            .enumerate_device_extension_properties(pdev)
+            .unwrap()
+            .iter()
+            .any(|e| {
+                e.extension_name_as_c_str() == Ok(ash::khr::pipeline_executable_properties::NAME)
+            });
+        assert!(
+            has_extension,
+            "the device lacks VK_KHR_pipeline_executable_properties"
+        );
+        let mut have_exec = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+        let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut have = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut have_exec)
+            .push_next(&mut have13);
+        instance.get_physical_device_features2(pdev, &mut have);
+        let have_int64 = have.features.shader_int64 != 0;
+        for (ok, name) in [
+            (
+                have_exec.pipeline_executable_info != 0,
+                "pipelineExecutableInfo",
+            ),
+            (have13.subgroup_size_control != 0, "subgroupSizeControl"),
+            (
+                have13.shader_zero_initialize_workgroup_memory != 0,
+                "shaderZeroInitializeWorkgroupMemory",
+            ),
+            (!int64 || have_int64, "shaderInt64 (try `emulated`)"),
+        ] {
+            assert!(ok, "the device lacks the {name} feature");
+        }
         println!(
             "device: {}, driver {:#x}, {mode:?}, {width:?} words",
             CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy(),
@@ -86,7 +126,7 @@ fn main() {
                     .push_next(&mut vk13),
                 None,
             )
-            .expect("device with VK_KHR_pipeline_executable_properties");
+            .expect("create the device");
         let pep = ash::khr::pipeline_executable_properties::Device::new(&instance, &device);
 
         for stage in Stage::ALL {
@@ -206,6 +246,9 @@ fn main() {
                     Ok(p) => p[0],
                     Err((_, e)) => {
                         println!("{}: pipeline creation failed: {e:?}", stage.name());
+                        device.destroy_shader_module(shader, None);
+                        device.destroy_pipeline_layout(layout, None);
+                        device.destroy_descriptor_set_layout(set_layout, None);
                         continue;
                     }
                 };

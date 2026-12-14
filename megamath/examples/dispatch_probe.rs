@@ -355,10 +355,10 @@ fn head{q}(g: u32, lid: u32) {{
 }
 
 /// Stand-in for `Stage::DitCarry24`: one workgroup of 512 per tile, half in each field, each half
-/// loading its tile, running the pass's stages in its own tile and storing nothing; then four
-/// invocations per chunk, each reading its two points from both tiles and writing its four words, the
-/// last one the chunk's carry (the real pass's four carry rounds cost barriers and a few operations,
-/// not memory). The arithmetic is replaced by XORs with zero.
+/// loading its tile, running the pass's stages in its own tile and storing nothing; then the whole
+/// workgroup over the tile's chunks, as many invocations a chunk as that takes (four), each reading
+/// its share of the chunk's points from both tiles and writing their words, the last one the chunk's
+/// carry (the real pass's carry rounds cost barriers and a few operations, not memory). The arithmetic is replaced by XORs with zero.
 fn head_carry_source(mode: Mode, width: WordWidth) -> String {
     let wt = match width {
         WordWidth::Narrow => "i32",
@@ -369,6 +369,13 @@ fn head_carry_source(mode: Mode, width: WordWidth) -> String {
         Mode::Empty | Mode::Tiny => "    if (prm.zero == 0u) { return; }\n",
     };
     let pts = CARRY_CHUNK as u32 / 2;
+    // Invocations a chunk, and points each, as `kernel::mersenne`'s `CARRY_LANES`.
+    let lanes = TWO_FIELD_WORKGROUP * pts / (1u32 << TAIL_LOG2B);
+    let share = pts / lanes;
+    assert!(
+        lanes.is_power_of_two() && share >= 1 && share * lanes == pts,
+        "the two-field workgroup covers the tile's chunks in whole points"
+    );
     format!(
         "enable wgpu_int64;
 struct P {{ count: u32, n: u32, log2n: u32, log2h: u32, zero: u32, pad0: u32, pad1: u32, pad2: u32, m: u32, pad3: u32, pad4: u32, pad5: u32 }}
@@ -447,15 +454,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         workgroupBarrier();
     }}
     {{
-        let ci = lid / 4u;
-        let r = lid % 4u;
+        let ci = lid / {lanes}u;
+        let r = lid % {lanes}u;
         let lc = lw - {lp}u;
         let x0 = (ci & ((1u << lc) - 1u)) << {lp}u;
-        let e0 = ((ci >> lc) << lw) + x0 + 2u * r;
+        let e0 = ((ci >> lc) << lw) + x0 + {share}u * r;
         let j0 = 2u * (hi + ((ci >> lc) << lo) + c0 + x0);
-        let j1 = j0 + 4u * r;
+        let j1 = j0 + 2u * {share}u * r;
         var carry = i64(0);
-        for (var k = 0u; k < 2u; k = k + 1u) {{
+        for (var k = 0u; k < {share}u; k = k + 1u) {{
             let a = get31(e0 + k);
             let b = get61(e0 + k);
             let re = i64(a.re) ^ i64(b.re);
@@ -464,7 +471,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             words[j1 + 2u * k + 1u] = {wt}(im);
             carry = carry ^ ((re ^ im) & i64(prm.zero));
         }}
-        if (r == 3u) {{ carries[j0 / {CARRY_CHUNK}u] = carry; }}
+        if (r == {last}u) {{ carries[j0 / {CARRY_CHUNK}u] = carry; }}
     }}
 }}
 ",
@@ -474,6 +481,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         points = 1u32 << TAIL_LOG2B,
         half = 1u32 << (TAIL_LOG2B - 1),
         lp = pts.trailing_zeros(),
+        last = lanes - 1,
     )
 }
 

@@ -1557,8 +1557,8 @@ fn parallel_carry(w: &Words) -> String {
     var d: array<{digit}, {per}>;
     var k: array<{carry_t}, {per}>;{first}
     workgroupBarrier();
-    for (var round = 0u; round < {CARRY_LANES}u; round = round + 1u) {{
-        if (r == round) {{
+    for (var turn = 0u; turn < {CARRY_LANES}u; turn = turn + 1u) {{
+        if (r == turn) {{
             var carry = {zero};
             if (r > 0u) {{ {unstash} }}{fix}
             if (r == {lanes_last}u) {{

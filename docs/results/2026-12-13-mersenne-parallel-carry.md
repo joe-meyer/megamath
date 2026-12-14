@@ -76,10 +76,12 @@ device for a few percent is not worth its upkeep.
 ## Registers
 
 The drivers' own counts (VK_KHR_pipeline_executable_properties, through the new `mersenne_stats`
-example) show the cost. On the RTX 4070 Laptop `DitCarry24` goes from 40 to 55 registers (56 with
-64-bit words), which lowers its theoretical occupancy from 3 to 2 workgroups of 512 a multiprocessor
+example) show the cost. On the RTX 4070 Laptop the native-`i64` `DitCarry24` goes from 40 to 55
+registers (56 with 64-bit words), which lowers its theoretical occupancy from 3 to 2 workgroups of 512 a multiprocessor
 (100% to 67%). A copy of the old pass held at 67% by padding was 1–2% slower at large sizes, so
-the occupancy lost may cancel what the parallel carry gains there (not measured separately). RADV reports 64 VGPRs and 16 waves a SIMD for the 780M both
+the occupancy lost may cancel what the parallel carry gains there (not measured separately). The
+emulated-`i64` form (the browser's) takes 48 registers with either word width, also 2 workgroups a
+multiprocessor. RADV reports 64 VGPRs and 16 waves a SIMD for the 780M both
 before and after.
 
 Not measured on Intel or Apple GPUs, or in a browser.
