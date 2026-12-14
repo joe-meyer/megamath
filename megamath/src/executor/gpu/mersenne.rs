@@ -15,11 +15,12 @@
 //! 2^11, with no head pass: load, tail, two carry passes). All are recorded once. Many squarings go
 //! into one submission; the host reads the words back only when asked.
 //!
-//! Limits: `p` from 64 to 553,648,128 (at most 2^24 words of 33 bits in 2^23 points, so one
-//! GF(M61^2) vector fits one 128 MiB storage binding; checked up to 2^24 words, see
-//! `tests/mersenne_engine.rs`). Words of up to 31 bits are stored as `i32`, wider ones (up to
-//! [`crate::arith::mersenne::max_bits`], 33 to 44 bits) as 64-bit integers ([`WordWidth`]), so an
-//! exponent that needs them runs at half the length 31-bit words would need: from 130.0 to 142.6
+//! Limits: `p` from 64 to 562,036,736 (at most 2^24 words of 33.5 bits on average in 2^23 points,
+//! so one GF(M61^2) vector fits one 128 MiB storage binding; checked up to 2^24 words, see
+//! `tests/mersenne_engine.rs`). A length takes `p` up to [`crate::arith::mersenne::max_exponent`].
+//! Words of up to 31 bits are stored as `i32`, wider ones (up to
+//! [`crate::arith::mersenne::max_bits`], 34 to 44 bits) as 64-bit integers ([`WordWidth`]), so an
+//! exponent that needs them runs at half the length 31-bit words would need: from 130.0 to 144.7
 //! million, for example, at 2^22 words instead of 2^23.
 //!
 //! Device memory is about 32.5 bytes a word in all (words 4, the two field vectors 4 and 8, the four

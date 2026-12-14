@@ -162,19 +162,13 @@ fn products_match_num_bigint_at_every_allowed_length() {
 #[test]
 fn a_product_of_extreme_words_is_exact_at_the_most_bits_a_word() {
     // Every word at the bottom of its balanced range, in both operands: the largest convolution
-    // coefficients the word sizes allow, at transforms with the most bits a word.
-    // Narrow (31 bits at most) and then wide words at the most bits a word: 44 at 2^2, 41 at 2^8, 39
-    // at 2^12, 37 at 2^15 and 36 at 2^17.
-    for (p, log2n) in [
-        (4423u32, 8u32),
-        (86243, 12),
-        (1_000_003, 15),
-        (175, 2),
-        (10_495, 8),
-        (159_743, 12),
-        (1_212_415, 15),
-        (4_718_591, 17),
-    ] {
+    // coefficients the word sizes allow, at transforms with the most bits a word. Narrow words (31
+    // bits at most), then wide words at each length's largest exponent (`max_exponent`), at even and
+    // odd lengths: 44 bits at 2^2 and 2^3, then 41.5, 41, 39.5, 38 and 37 on average at 2^8, 2^9,
+    // 2^12, 2^15 and 2^17.
+    let narrow = [(4423u32, 8u32), (86243, 12), (1_000_003, 15)];
+    let wide = [2u32, 3, 8, 9, 12, 15, 17].map(|l| (mersenne::max_exponent(l) as u32, l));
+    for (p, log2n) in narrow.into_iter().chain(wide) {
         let t = Ibdwt::with_log2n(p, log2n).unwrap();
         if t.word_width() == WordWidth::Wide {
             let most = (0..t.n()).map(|j| t.bits(j)).max();
@@ -257,8 +251,8 @@ fn lengths_follow_the_rules() {
     assert_eq!(t.log2n(), 15, "23.1 bits a word");
     assert_eq!(t.points(), 1 << 14, "two words a point");
     assert_eq!(t.word_width(), WordWidth::Narrow);
-    // 31 bits a word at 2^22 is p = 130,023,424; the bound allows 34 there, so up to 142,606,336 fits
-    // 2^22 words, in 64-bit words.
+    // 31 bits a word at 2^22 is p = 130,023,424; the bound allows 34.5 on average there, so up to
+    // 144,703,488 fits 2^22 words, in 64-bit words.
     let t = Ibdwt::new(130_023_423).unwrap();
     assert_eq!((t.log2n(), t.word_width()), (22, WordWidth::Narrow));
     let t = Ibdwt::new(140_000_023).unwrap();
@@ -273,31 +267,70 @@ fn lengths_follow_the_rules() {
         (22, WordWidth::Wide),
         "34 bits a word"
     );
-    assert_eq!(Ibdwt::new(142_606_337).unwrap().log2n(), 23);
+    let t = Ibdwt::new(144_703_488).unwrap();
+    assert_eq!(
+        (t.log2n(), t.word_width()),
+        (22, WordWidth::Wide),
+        "34.5 bits a word"
+    );
+    assert_eq!(Ibdwt::new(144_703_489).unwrap().log2n(), 23);
+    // 35.4 bits a word fits 2^20 words; the earlier rule needed 2^21.
+    assert_eq!(Ibdwt::new(37_156_667).unwrap().log2n(), 20);
     assert_eq!(Ibdwt::new(300_000_000).unwrap().log2n(), 24);
     assert_eq!(
-        Ibdwt::new(553_648_128).unwrap().log2n(),
+        Ibdwt::new(562_036_736).unwrap().log2n(),
         24,
-        "33 bits a word"
+        "33.5 bits a word"
     );
     assert!(
-        Ibdwt::new(553_648_129).is_err(),
-        "over 33 bits at 2^24 words"
+        Ibdwt::new(562_036_737).is_err(),
+        "over 33.5 bits at 2^24 words"
     );
     assert!(Ibdwt::new(600_000_000).is_err(), "over 2^24 words");
     assert!(
         Ibdwt::with_log2n(521, 7).is_err(),
         "4 bits a word is under MIN_BITS"
     );
-    // The proven bound: a coefficient of at most 2^(log2n + 2 bits - 1) <= 2^89.
+    // The proven bound (see `max_exponent`): a coefficient of at most 2^(log2n + ceil(2p/n) - 1) <=
+    // 2^90, and at most MAX_WORD_BITS a word; the largest exponent meets both, one more fails one.
+    let fits = |p: u64, log2n: u32| {
+        let n = 1u64 << log2n;
+        u64::from(log2n) + (2 * p).div_ceil(n) - 1 <= 90
+            && p.div_ceil(n) <= u64::from(mersenne::MAX_WORD_BITS)
+    };
     for log2n in 2..=24 {
-        let b = mersenne::max_bits(log2n);
-        assert!(
-            log2n + 2 * b - 1 <= 89 && log2n + 2 * (b + 1) - 1 > 89,
+        let p = mersenne::max_exponent(log2n);
+        assert!(fits(p, log2n) && !fits(p + 1, log2n), "log2n {log2n}");
+        assert_eq!(
+            mersenne::max_bits(log2n),
+            p.div_ceil(1 << log2n) as u32,
             "log2n {log2n}"
         );
     }
-    assert_eq!((mersenne::max_bits(2), mersenne::max_bits(24)), (44, 33));
+    assert_eq!((mersenne::max_bits(2), mersenne::max_bits(24)), (44, 34));
+}
+
+/// The CRT resolves every coefficient `max_exponent` allows, `|c| <= 2^90`, and its whole range
+/// `-(2^30 - 1) M61 <= c < 2^30 M61`: the ends and the points around `+-2^90`.
+#[test]
+fn the_crt_resolves_every_coefficient_the_bound_allows() {
+    let (m31, m61) = ((1i128 << 31) - 1, (1i128 << 61) - 1);
+    let top = (1i128 << 30) * m61;
+    let bottom = -((1i128 << 30) - 1) * m61;
+    for c in [
+        0,
+        1,
+        -1,
+        1i128 << 90,
+        (1i128 << 90) - 1,
+        -(1i128 << 90),
+        -(1i128 << 90) + 1,
+        top - 1,
+        bottom,
+    ] {
+        let (hi, lo) = mersenne::crt(c.rem_euclid(m31) as u64, c.rem_euclid(m61) as u64);
+        assert_eq!(i128::from(hi) * (1i128 << 61) + i128::from(lo), c, "c {c}");
+    }
 }
 
 #[test]
