@@ -91,6 +91,19 @@ would explain. A likely reason, not measured separately: the 780M has much less 
 the separate `Carry1` it replaces reads both fields one invocation a 16-word chunk, a strided access
 that suits it badly.
 
+### RX 6700 XT
+
+The same probe on an RX 6700 XT (driver 32.0.21045.16010, Vulkan, Windows 11), default
+`PROBE_SQUARINGS` for the first three, `300` for p 12,000,007; #79 and this change alternating, two
+rounds:
+
+| Exponent | Words | #79 | This change | Change |
+|---|---|---|---|---|
+| M216091 | 2^13 | 67.3, 67.9 µs | 60.9, 62.6 µs | −9% |
+| p 1,257,787 | 2^16 | 96.4, 95.2 µs | 89.2, 89.5 µs | −7% |
+| p 4,500,007 (64-bit words) | 2^17 | 199.4, 197.4 µs | 197.5, 198.3 µs | none |
+| p 12,000,007 | 2^19 | 939.3, 936.4 µs | 834.0, 832.7 µs | −11% |
+
 ### Occupancy
 
 Register and workgroup-memory use per pass, as the drivers report them
@@ -109,7 +122,7 @@ little here, and does not explain the gap between the traffic removed and the ti
 
 A variant that spread the final carry pass over all 512 invocations (four a chunk, the carry passed
 along in four rounds, the same words) took 55–56 registers, which lowers `DitCarry24` to 67%, and
-was within noise of this change on the RTX 4070 and 0.5–1% slower on the Radeon 780M, so it is not
-included.
+was within noise of this change on the RTX 4070, 0.5–1% slower on the Radeon 780M and 2–3.5% faster
+on the RX 6700 XT up to `2^17` words. It is a separate change.
 
-Not measured on the RX 6700 XT, Intel or Apple GPUs, or in a browser.
+Not measured on Intel or Apple GPUs, or in a browser.
