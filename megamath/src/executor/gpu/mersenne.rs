@@ -24,7 +24,8 @@
 //! million, for example, at 2^22 words instead of 2^23.
 //!
 //! Device memory is about 32.5 bytes a word in all (words 4, the two field vectors 4 and 8, the four
-//! twiddle tables 2 + 2 + 4 + 4 = 12, staging 4, the carries 0.5), 40.5 with wide words; the
+//! twiddle tables 2 + 2 + 4 + 4 = 12, staging 4, the carries 0.5; the second head pass's tables, where
+//! there is one, add at most 1.5), 40.5 with wide words; the
 //! Gerbicz-Li state of [`MersenneEngine::enable_check_async`] adds about 24 bytes a word (three word
 //! vectors and a second pair of field vectors), 36 with wide words. [`prp3_checked_async`] runs the
 //! probable-prime test under that check.
@@ -41,7 +42,7 @@ use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
     PARAM_BYTES, Stage, TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP,
-    head_passes, requires, tail_log2b, tail_twiddles,
+    head_passes, head_twiddles, requires, tail_log2b, tail_twiddles,
 };
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
@@ -150,7 +151,12 @@ struct Buffers {
     words: wgpu::Buffer,
     f31: wgpu::Buffer,
     f61: wgpu::Buffer,
+    /// The tails' twiddle tables ([`tail_twiddles`]): GF(M31^2) forward and inverse, then GF(M61^2).
     tables: [wgpu::Buffer; 4],
+    /// Each head pass's twiddle tables, in `Plan::pass_slots` order, laid out as `tables`: the first
+    /// pass reads the powers at the start of `tables` itself (these are its handles), the others
+    /// their own [`head_twiddles`].
+    heads: Vec<[wgpu::Buffer; 4]>,
     carries: wgpu::Buffer,
     flag: wgpu::Buffer,
     staging_words: wgpu::Buffer,
@@ -277,10 +283,13 @@ impl Plan {
         v31: &wgpu::Buffer,
         v61: &wgpu::Buffer,
     ) -> Vec<Recorded> {
-        let fwd = [v31, &b.tables[0], v61, &b.tables[2]];
         self.pass_slots
             .iter()
-            .map(|&slot| self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles))
+            .zip(&b.heads)
+            .map(|(&slot, h)| {
+                let fwd = [v31, &h[0], v61, &h[2]];
+                self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles)
+            })
             .collect()
     }
 
@@ -288,22 +297,21 @@ impl Plan {
     /// into `words` and `carries`: in the last pass when the plan has a two-field pass, else in
     /// [`Stage::Carry1`].
     fn inverse(&self, device: &wgpu::Device, b: &Buffers, words: &wgpu::Buffer) -> Vec<Recorded> {
-        let inv = [&b.f31, &b.tables[1], &b.f61, &b.tables[3]];
+        let dit = |(&slot, h): (&(u64, u64), &[wgpu::Buffer; 4])| {
+            let inv = [&b.f31, &h[1], &b.f61, &h[3]];
+            self.rec(device, &b.params, Stage::Dit, &inv, slot, self.grids.tiles)
+        };
         if let (Some(fold), Some((&last, rest))) = (self.dit_carry, self.pass_slots.split_first()) {
-            let mut steps: Vec<Recorded> = rest
-                .iter()
-                .rev()
-                .map(|&slot| self.rec(device, &b.params, Stage::Dit, &inv, slot, self.grids.tiles))
-                .collect();
+            let mut steps: Vec<Recorded> = rest.iter().zip(&b.heads[1..]).rev().map(dit).collect();
             steps.push(self.rec(
                 device,
                 &b.params,
                 fold,
                 &[
                     &b.f31,
-                    &b.tables[1],
+                    &b.heads[0][1],
                     &b.f61,
-                    &b.tables[3],
+                    &b.heads[0][3],
                     words,
                     &b.carries,
                 ],
@@ -315,8 +323,9 @@ impl Plan {
         let mut steps: Vec<Recorded> = self
             .pass_slots
             .iter()
+            .zip(&b.heads)
             .rev()
-            .map(|&slot| self.rec(device, &b.params, Stage::Dit, &inv, slot, self.grids.tiles))
+            .map(dit)
             .collect();
         steps.push(self.rec(
             device,
@@ -373,15 +382,15 @@ impl Plan {
                     &b.carries,
                     &b.flag,
                     &b.f31,
-                    &b.tables[0],
+                    &b.heads[0][0],
                     &b.f61,
-                    &b.tables[2],
+                    &b.heads[0][2],
                 ],
                 first,
                 self.grids.tiles,
             ));
-            let fwd = [&b.f31, &b.tables[0], &b.f61, &b.tables[2]];
-            steps.extend(rest.iter().map(|&slot| {
+            steps.extend(rest.iter().zip(&b.heads[1..]).map(|(&slot, h)| {
+                let fwd = [&b.f31, &h[0], &b.f61, &h[2]];
                 self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles)
             }));
         } else {
@@ -628,6 +637,47 @@ impl MersenneEngine {
                 queue.write_buffer(&buffer, 0, data);
                 buffer
             };
+            let tables = [
+                upload(
+                    "tw31 forward",
+                    bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.forward, log2m))),
+                    storage,
+                ),
+                upload(
+                    "tw31 inverse",
+                    bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.inverse, log2m))),
+                    storage,
+                ),
+                upload(
+                    "tw61 forward",
+                    bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.forward, log2m))),
+                    storage,
+                ),
+                upload(
+                    "tw61 inverse",
+                    bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.inverse, log2m))),
+                    storage,
+                ),
+            ];
+            let heads = passes
+                .iter()
+                .enumerate()
+                .map(|(i, &(lo, m))| {
+                    if i == 0 {
+                        return tables.clone();
+                    }
+                    let f31 = flatten32(&head_twiddles(&t31.forward, log2m, lo, m));
+                    let i31 = flatten32(&head_twiddles(&t31.inverse, log2m, lo, m));
+                    let f61 = flatten64(&head_twiddles(&t61.forward, log2m, lo, m));
+                    let i61 = flatten64(&head_twiddles(&t61.inverse, log2m, lo, m));
+                    [
+                        upload("head tw31 forward", bytemuck::cast_slice(&f31), storage),
+                        upload("head tw31 inverse", bytemuck::cast_slice(&i31), storage),
+                        upload("head tw61 forward", bytemuck::cast_slice(&f61), storage),
+                        upload("head tw61 inverse", bytemuck::cast_slice(&i61), storage),
+                    ]
+                })
+                .collect();
             Buffers {
                 params: upload(
                     "mersenne params",
@@ -641,28 +691,8 @@ impl MersenneEngine {
                 ),
                 f31: make("mersenne f31", 8 * points64, storage),
                 f61: make("mersenne f61", 16 * points64, storage),
-                tables: [
-                    upload(
-                        "tw31 forward",
-                        bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.forward, log2m))),
-                        storage,
-                    ),
-                    upload(
-                        "tw31 inverse",
-                        bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.inverse, log2m))),
-                        storage,
-                    ),
-                    upload(
-                        "tw61 forward",
-                        bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.forward, log2m))),
-                        storage,
-                    ),
-                    upload(
-                        "tw61 inverse",
-                        bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.inverse, log2m))),
-                        storage,
-                    ),
-                ],
+                tables,
+                heads,
                 carries: make(
                     "mersenne carries",
                     8 * chunks as u64,
