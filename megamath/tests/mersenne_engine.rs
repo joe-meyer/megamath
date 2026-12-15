@@ -4,12 +4,13 @@ mod common;
 use megamath::arith::gfq::{M31, M61};
 use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth};
 use megamath::executor::gpu::Gpu;
+use megamath::executor::gpu::compute::Program;
 use megamath::executor::gpu::mersenne::{
     CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
 };
 use megamath::kernel::Int64Mode;
 use megamath::kernel::mersenne::Stage;
-use megamath::kernel::mersenne::{TWO_FIELD_TILE_BYTES, requires};
+use megamath::kernel::mersenne::{TWO_FIELD_TILE_BYTES, field_wgsl, requires};
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
 
@@ -427,6 +428,181 @@ fn the_emulated_engine_matches_native_word_for_word() {
                 words[1] == (sq, prod),
                 "M{p} case {k}: emulated words differ from the CPU twin"
             );
+        }
+    }
+}
+
+/// The field helpers' complex products against `arith::gfq`, in both int64 forms: `cmul` (three
+/// products in GF(M61^2)), and the products by `i` and `-i` the tails use for their trivial twiddles,
+/// with and without the flag. Every pair of complex values whose parts are edge values (0, 1, 2,
+/// 2^31 - 1, 2^32 - 1, 2^32, M - 2, M - 1: the largest sums `a.re + a.im` that `mul61` must take),
+/// then random pairs.
+#[test]
+fn the_field_products_match_the_cpu_at_the_edges() {
+    let Some(gpu) = open("field products") else {
+        return;
+    };
+    let mut rng = XorShift64::new(68);
+    let edges = |m: u64| {
+        let mut e: Vec<u64> = [
+            0,
+            1,
+            2,
+            (1u64 << 31) - 1,
+            (1u64 << 32) - 1,
+            1u64 << 32,
+            m - 2,
+            m - 1,
+        ]
+        .into_iter()
+        .map(|v| v % m)
+        .collect();
+        e.sort_unstable();
+        e.dedup();
+        e
+    };
+    let complexes = |m: u64, rng: &mut XorShift64| {
+        let e = edges(m);
+        let mut v: Vec<(u64, u64)> = e
+            .iter()
+            .flat_map(|&re| e.iter().map(move |&im| (re, im)))
+            .collect();
+        v.extend((0..64).map(|_| (rng.next_u64() % m, rng.next_u64() % m)));
+        v
+    };
+    let (c61, c31) = (complexes(M61.m(), &mut rng), complexes(M31.m(), &mut rng));
+    // Every pair (a, b) of each list, the shorter list cycled so both fields have one pair a slot.
+    type Pair = ((u64, u64), (u64, u64));
+    let pairs = |c: &[(u64, u64)]| -> Vec<Pair> {
+        c.iter()
+            .flat_map(|&a| c.iter().map(move |&b| (a, b)))
+            .collect()
+    };
+    let (p61, p31) = (pairs(&c61), pairs(&c31));
+    let count = p61.len().max(p31.len());
+    let words = |p: &[Pair], wide: bool, first: bool| -> Vec<u32> {
+        (0..count)
+            .flat_map(|i| {
+                let (a, b) = p[i % p.len()];
+                let (re, im) = if first { a } else { b };
+                if wide {
+                    vec![re as u32, (re >> 32) as u32, im as u32, (im >> 32) as u32]
+                } else {
+                    vec![re as u32, im as u32]
+                }
+            })
+            .collect()
+    };
+    let inputs = [
+        words(&p61, true, true),
+        words(&p61, true, false),
+        words(&p31, false, true),
+        words(&p31, false, false),
+    ];
+    for mode in Int64Mode::ALL {
+        let (make, lo, hi) = match mode {
+            Int64Mode::Native => ("u64(lo) | (u64(hi) << 32u)", "u32(x)", "u32(x >> 32u)"),
+            Int64Mode::Emulated => ("W(lo, hi)", "x.x", "x.y"),
+        };
+        let word = if mode == Int64Mode::Native {
+            "u64"
+        } else {
+            "W"
+        };
+        let source = format!(
+            "{field}
+fn mk61(lo: u32, hi: u32) -> {word} {{ return {make}; }}
+fn lo61(x: {word}) -> u32 {{ return {lo}; }}
+fn hi61(x: {word}) -> u32 {{ return {hi}; }}
+struct P {{ count: u32, pad0: u32, pad1: u32, pad2: u32 }}
+@group(0) @binding(0) var<uniform> prm: P;
+@group(0) @binding(1) var<storage, read> a61: array<u32>;
+@group(0) @binding(2) var<storage, read> b61: array<u32>;
+@group(0) @binding(3) var<storage, read> a31: array<u32>;
+@group(0) @binding(4) var<storage, read> b31: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out: array<u32>;
+fn put61(i: u32, k: u32, c: C61) {{
+    let o = 30u * i + 4u * k;
+    out[o] = lo61(c.re);
+    out[o + 1u] = hi61(c.re);
+    out[o + 2u] = lo61(c.im);
+    out[o + 3u] = hi61(c.im);
+}}
+fn put31(i: u32, k: u32, c: C31) {{
+    let o = 30u * i + 20u + 2u * k;
+    out[o] = c.re;
+    out[o + 1u] = c.im;
+}}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let i = gid.x;
+    if (i >= prm.count) {{ return; }}
+    let f = (i & 1u) == 1u;
+    let a = C61(mk61(a61[4u * i], a61[4u * i + 1u]), mk61(a61[4u * i + 2u], a61[4u * i + 3u]));
+    let b = C61(mk61(b61[4u * i], b61[4u * i + 1u]), mk61(b61[4u * i + 2u], b61[4u * i + 3u]));
+    put61(i, 0u, cmul61(a, b));
+    put61(i, 1u, cmuli61(a));
+    put61(i, 2u, cmulni61(a));
+    put61(i, 3u, cmulif61(a, f));
+    put61(i, 4u, cmulnif61(a, f));
+    let c = C31(a31[2u * i], a31[2u * i + 1u]);
+    let d = C31(b31[2u * i], b31[2u * i + 1u]);
+    put31(i, 0u, cmul31(c, d));
+    put31(i, 1u, cmuli31(c));
+    put31(i, 2u, cmulni31(c));
+    put31(i, 3u, cmulif31(c, f));
+    put31(i, 4u, cmulnif31(c, f));
+}}
+",
+            field = field_wgsl(mode),
+        );
+        let out = pollster::block_on(async {
+            let program = Program::compile_async(&gpu, "field products", source).await?;
+            let refs: Vec<&[u32]> = inputs.iter().map(|v| v.as_slice()).collect();
+            program
+                .run_async(
+                    &gpu,
+                    &[count as u32],
+                    &refs,
+                    30 * count,
+                    count.div_ceil(64) as u32,
+                )
+                .await
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", mode.name()));
+        for i in 0..count {
+            let odd = i % 2 == 1;
+            for (f, (a, b), base, wide) in [
+                (M61, p61[i % p61.len()], 0, true),
+                (M31, p31[i % p31.len()], 20, false),
+            ] {
+                let (one, minus_one) = ((0, 1), (0, f.m() - 1));
+                let want = [
+                    f.cmul(a, b),
+                    f.cmul(a, one),
+                    f.cmul(a, minus_one),
+                    if odd { f.cmul(a, one) } else { a },
+                    if odd { f.cmul(a, minus_one) } else { a },
+                ];
+                for (k, w) in want.iter().enumerate() {
+                    let got = if wide {
+                        let o = 30 * i + base + 4 * k;
+                        let v =
+                            |j: usize| u64::from(out[o + j]) | (u64::from(out[o + j + 1]) << 32);
+                        (v(0), v(2))
+                    } else {
+                        let o = 30 * i + base + 2 * k;
+                        (u64::from(out[o]), u64::from(out[o + 1]))
+                    };
+                    assert_eq!(
+                        got,
+                        *w,
+                        "M{} {} op {k}: a {a:?} b {b:?}",
+                        f.q(),
+                        mode.name()
+                    );
+                }
+            }
         }
     }
 }
