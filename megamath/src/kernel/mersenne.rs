@@ -57,6 +57,34 @@ pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32) -> Vec<T> {
     out
 }
 
+/// The twiddle table of the head pass `(lo, m)` (one of [`head_passes`]) of a transform of
+/// `2^log2m` points, from its `powers` (`w^t`, `t < 2^(log2m - 1)`): for each stage `s` from 1 to
+/// `m`, the twiddles `w^(j 2^(log2m - lo - s))` of `j = jr 2^lo + c` for `jr < 2^(s - 1)` and every
+/// column `c < 2^lo`, so stage `s`'s twiddle `j` is entry `(2^(s - 1) - 1) 2^lo + j`. Neighbouring
+/// invocations, at neighbouring columns, read neighbouring entries; in `powers` they lie
+/// `2^(log2m - lo - s)` apart, a cache line each. `(2^m - 1) 2^lo` entries, fewer than `2^(lo + m)`.
+///
+/// The engine builds them for every pass but the first. The first (`lo + m = log2m`) reads `powers`
+/// itself, the start of the tails' table: its stage `s` reads entries only `2^(m - s)` apart, and
+/// its own table would be twice the bytes (on an RTX 4070 Laptop it made `Stage::DifLoad` slower
+/// from `2^19` points up).
+pub fn head_twiddles<T: Copy>(powers: &[T], log2m: u32, lo: u32, m: u32) -> Vec<T> {
+    assert_eq!(
+        powers.len(),
+        1 << (log2m - 1),
+        "the powers of a 2^{log2m}-point transform"
+    );
+    assert!(
+        m >= 1 && lo + m <= log2m,
+        "pass ({lo}, {m}) of 2^{log2m} points"
+    );
+    let mut out = Vec::with_capacity(((1usize << m) - 1) << lo);
+    for s in 1..=m {
+        out.extend((0..1usize << (lo + s - 1)).map(|j| powers[j << (log2m - lo - s)]));
+    }
+    out
+}
+
 /// The most butterfly stages one [`Stage::Dif`] or [`Stage::Dit`] pass runs. A pass's tile is
 /// `2^m` rows of `2^(TAIL_LOG2B - m)` consecutive points, so `m <= 7` keeps every row at least 8
 /// points: 128 bytes of GF(M61^2), 64 of GF(M31^2), whole memory transactions.
@@ -1185,6 +1213,14 @@ fn head(kind: Head, w: &Words) -> String {
     let fused = kind == Head::DitCarry;
     let dit = kind == Head::Dit || fused;
     let load = kind == Head::DifLoad;
+    // DifLoad and DitCarry only ever run the first pass, which reads the powers; Dif and Dit run
+    // any pass, and choose by the uniform `lo + m == lp`.
+    let index = if load || fused {
+        "let t = ((jr << lo) + c0 + x) << (m - s);"
+    } else {
+        "var t = ((hr - 1u + jr) << lo) + c0 + x;
+            if (lo + m == prm.lp) { t = ((jr << lo) + c0 + x) << (m - s); }"
+    };
     let mut fields = String::new();
     if fused {
         fields.push_str(&format!(
@@ -1327,7 +1363,9 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
 // tile element e = r 2^lw + x is point hi + r 2^lo + c0 + x. A row is lw >= 3 bits wide and starts
 // at a multiple of 2^lw, and lo >= TAIL_LOG2B - 1 >= lw (m >= 1), so c0 + x < 2^lo. The {order}
 // stages only pair rows r0 and r0 + 2^(s - 1) of one column, with the twiddle of the separate stage:
-// j = (point index) mod 2^(lo + s - 1) = jr 2^lo + c0 + x, w^(j 2^lp / 2^(lo + s)).
+// j = (point index) mod 2^(lo + s - 1) = jr 2^lo + c0 + x, w^(j 2^lp / 2^(lo + s)), entry
+// (2^(s - 1) - 1) 2^lo + j = (hr - 1 + jr) 2^lo + c0 + x of the pass's table (`head_twiddles`), or
+// in the first pass (lo + m = lp: entries 2^(m - s) apart) entry j 2^(lp - lo - s) of the powers.
 fn head{q}(g: u32, lid: u32) {{
     let m = prm.m;
     let lo = prm.log2h;
@@ -1345,7 +1383,7 @@ fn head{q}(g: u32, lid: u32) {{
             let r0 = ((rk >> (s - 1u)) << s) + jr;
             let e0 = (r0 << lw) + x;
             let e1 = e0 + (hr << lw);
-            let t = ((jr << lo) + c0 + x) << (prm.lp - lo - s);
+            {index}
             let w = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
             {step}
         }}
@@ -1524,7 +1562,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             let r0 = ((rk >> (s - 1u)) << s) + jr;
             let e0 = (r0 << lw) + x;
             let e1 = e0 + (hr << lw);
-            let t = ((jr << lo) + c0 + x) << (prm.lp - lo - s);
+            // Only ever the first pass: the powers, as in Stage::Dit.
+            let t = ((jr << lo) + c0 + x) << (m - s);
             if (in61) {{
                 let w = C61(tab61[2u * t], tab61[2u * t + 1u]);
                 let u = get61(e0);
@@ -1843,6 +1882,39 @@ mod tests {
                     let t = (1usize << (lp - 1)) + ((j as usize) << (b - s));
                     assert_eq!(table[t], j << (lp - s), "lp {lp} s {s} j {j}");
                 }
+            }
+        }
+    }
+
+    /// Every head pass's twiddle `w^(j 2^(lp - lo - s))` of stage `s` is entry
+    /// `(2^(s - 1) - 1) 2^lo + j` of its [`head_twiddles`] table, at every length, and the passes'
+    /// tables hold `2^lp - 2^b` entries in all.
+    #[test]
+    fn the_head_twiddles_are_the_powers_each_head_stage_uses() {
+        for lp in 1..=23u32 {
+            let powers: Vec<u32> = (0..1u32 << (lp - 1)).collect();
+            let mut total = 0;
+            for (lo, m) in head_passes(lp) {
+                let table = head_twiddles(&powers, lp, lo, m);
+                assert_eq!(
+                    table.len(),
+                    ((1 << m) - 1) << lo,
+                    "lp {lp} pass ({lo}, {m})"
+                );
+                total += table.len();
+                for s in 1..=m {
+                    for j in 0..1u32 << (lo + s - 1) {
+                        let t = (((1usize << (s - 1)) - 1) << lo) + j as usize;
+                        assert_eq!(
+                            table[t],
+                            j << (lp - lo - s),
+                            "lp {lp} ({lo}, {m}) s {s} j {j}"
+                        );
+                    }
+                }
+            }
+            if lp > TAIL_LOG2B {
+                assert_eq!(total, (1 << lp) - (1 << tail_log2b(lp)), "lp {lp}");
             }
         }
     }

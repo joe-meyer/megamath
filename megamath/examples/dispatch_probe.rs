@@ -380,7 +380,7 @@ fn head{q}(g: u32, lid: u32) {{
             let r0 = ((rk >> (s - 1u)) << s) + jr;
             let e0 = (r0 << lw) + x;
             let e1 = e0 + (hr << lw);
-            let t = ((jr << lo) + c0 + x) << (prm.log2n - lo - s);
+            {index}
             let w = C{q}(tab{q}[2u * t] & z, tab{q}[2u * t + 1u] & z);
             let u = get{q}(e0);
             let v = get{q}(e1);
@@ -400,6 +400,13 @@ fn head{q}(g: u32, lid: u32) {{
             b1 = b0 + 1,
             points = 1u32 << TAIL_LOG2B,
             half = 1u32 << (TAIL_LOG2B - 1),
+            // As the engine: the load pass is always the first, which reads the powers.
+            index = if words.is_some() {
+                "let t = ((jr << lo) + c0 + x) << (m - s);"
+            } else {
+                "var t = ((hr - 1u + jr) << lo) + c0 + x;
+            if (lo + m == prm.log2n) { t = ((jr << lo) + c0 + x) << (m - s); }"
+            },
         ));
     }
     workgroup_shader(&fields, "head", mode)
@@ -487,7 +494,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             let r0 = ((rk >> (s - 1u)) << s) + jr;
             let e0 = (r0 << lw) + x;
             let e1 = e0 + (hr << lw);
-            let t = ((jr << lo) + c0 + x) << (prm.log2n - lo - s);
+            // Only ever the first pass: the powers, as the engine.
+            let t = ((jr << lo) + c0 + x) << (m - s);
             if (in61) {{
                 let w = C61(tab61[2u * t] & z61, tab61[2u * t + 1u] & z61);
                 let u = get61(e0);
@@ -615,6 +623,24 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
         buf("tw61f", 16 * entries),
         buf("tw61i", 16 * entries),
     ];
+    // Each head pass's table, laid out as `tabs`: the first pass reads the powers in `tabs`, the
+    // others their own (`kernel::mersenne::head_twiddles`).
+    let heads: Vec<[wgpu::Buffer; 4]> = head_passes(log2m)
+        .iter()
+        .enumerate()
+        .map(|(i, &(lo, m))| {
+            if i == 0 {
+                return tabs.clone();
+            }
+            let entries = ((1u64 << m) - 1) << lo;
+            [
+                buf("head tw31f", 8 * entries),
+                buf("head tw31i", 8 * entries),
+                buf("head tw61f", 16 * entries),
+                buf("head tw61i", 16 * entries),
+            ]
+        })
+        .collect();
     let carries = buf("carries", 8 * chunks);
     let flag = buf("flag", 4);
     let params = |count: u64, log2h: u32, m: u32| {
@@ -692,16 +718,20 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
         }
     };
 
-    let fwd = [&f31, &tabs[0], &f61, &tabs[2]];
-    let inv = [&f31, &tabs[1], &f61, &tabs[3]];
     let tile_threads = ((2 * points) >> TAIL_LOG2B) * u64::from(WORKGROUP);
     let mut steps = Vec::new();
     match passes.split_first() {
         Some((first, rest)) => {
-            let bufs = [&words, &carries, &flag, &f31, &tabs[0], &f61, &tabs[2]];
+            let h = &heads[0];
+            let bufs = [&words, &carries, &flag, &f31, &h[0], &f61, &h[2]];
             steps.push(step(Kind::HeadLoad, first, &bufs, tile_threads));
-            for prm in rest {
-                steps.push(step(Kind::Head, prm, &fwd, tile_threads));
+            for (prm, h) in rest.iter().zip(&heads[1..]) {
+                steps.push(step(
+                    Kind::Head,
+                    prm,
+                    &[&f31, &h[0], &f61, &h[2]],
+                    tile_threads,
+                ));
             }
         }
         None => steps.push(step(Kind::Load, &full, &[&words, &f31, &f61], n)),
@@ -719,15 +749,26 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
         && limits.max_compute_workgroup_size_x >= TWO_FIELD_WORKGROUP;
     match passes.split_first() {
         Some((last, rest)) if fold => {
-            for prm in rest.iter().rev() {
-                steps.push(step(Kind::Head, prm, &inv, tile_threads));
+            for (prm, h) in rest.iter().zip(&heads[1..]).rev() {
+                steps.push(step(
+                    Kind::Head,
+                    prm,
+                    &[&f31, &h[1], &f61, &h[3]],
+                    tile_threads,
+                ));
             }
-            let bufs = [&f31, &tabs[1], &f61, &tabs[3], &words, &carries];
+            let h = &heads[0];
+            let bufs = [&f31, &h[1], &f61, &h[3], &words, &carries];
             steps.push(step(Kind::HeadCarry, last, &bufs, tile_threads / 2));
         }
         _ => {
-            for prm in passes.iter().rev() {
-                steps.push(step(Kind::Head, prm, &inv, tile_threads));
+            for (prm, h) in passes.iter().zip(&heads).rev() {
+                steps.push(step(
+                    Kind::Head,
+                    prm,
+                    &[&f31, &h[1], &f61, &h[3]],
+                    tile_threads,
+                ));
             }
             steps.push(step(
                 Kind::Carry1,
