@@ -159,7 +159,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 /// tile, the same twiddle reads, tile traffic and barriers (two stages between barriers, as the
 /// engine's tail runs them), and a pair step that reads a
 /// twiddle and two tile elements and writes both, the arithmetic replaced by XORs with zero.
-/// (`prm.log2n` holds log2 of the points here, as `lp` does in the engine.)
+/// (`prm.log2n` holds log2 of the points here, as `lp` does in the engine.) The engine skips the
+/// twiddle reads of stages 1 and 2, whose twiddles are 1 and +-i; the stand-in keeps those few
+/// cached reads.
 fn tail_source(mode: Mode) -> String {
     let mut fields = String::new();
     for (q, w, b0) in [("31", "u32", 1), ("61", "u64", 4)] {
