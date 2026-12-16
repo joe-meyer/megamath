@@ -181,16 +181,21 @@ fn cmul61(a: C61, b: C61) -> C61 {
     return C61(sub61(rr, ii), sub61(sub61(k, rr), ii));
 }
 fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
-// a i = -im + re i and a (-i) = im - re i: the values cmul gives for the twiddles (0, 1) and
-// (0, M - 1), with no products. The `f` forms multiply only when f, else return a.
+// Products by the twiddles the tails reach without a table, with no field products: a i = -im + re i
+// and a (-i) = im - re i (the fourth roots (0, 1) and (0, M - 1)); a r and a r^-1 for the eighth root
+// r = 2^k (1 + i), r^-1 = 2^k (1 - i), k = 15 in GF(M31^2) and 30 in GF(M61^2) (r^2 = 2^(2k + 1) i
+// = i, as 2^q = 1): a (1 + i) = (re - im) + (re + im) i, then a rotation by k. Each gives the value
+// cmul gives. csel(a, b, f) is b when f, else a.
 fn cmuli31(a: C31) -> C31 { return C31(sub31(0u, a.im), a.re); }
 fn cmulni31(a: C31) -> C31 { return C31(a.im, sub31(0u, a.re)); }
-fn cmulif31(a: C31, f: bool) -> C31 { return C31(select(a.re, sub31(0u, a.im), f), select(a.im, a.re, f)); }
-fn cmulnif31(a: C31, f: bool) -> C31 { return C31(select(a.re, a.im, f), select(a.im, sub31(0u, a.re), f)); }
+fn cmulr31(a: C31) -> C31 { return C31(shl31(sub31(a.re, a.im), 15u), shl31(add31(a.re, a.im), 15u)); }
+fn cmulnr31(a: C31) -> C31 { return C31(shl31(add31(a.re, a.im), 15u), shl31(sub31(a.im, a.re), 15u)); }
+fn csel31(a: C31, b: C31, f: bool) -> C31 { return C31(select(a.re, b.re, f), select(a.im, b.im, f)); }
 fn cmuli61(a: C61) -> C61 { return C61(sub61(u64(0u), a.im), a.re); }
 fn cmulni61(a: C61) -> C61 { return C61(a.im, sub61(u64(0u), a.re)); }
-fn cmulif61(a: C61, f: bool) -> C61 { return C61(select(a.re, sub61(u64(0u), a.im), f), select(a.im, a.re, f)); }
-fn cmulnif61(a: C61, f: bool) -> C61 { return C61(select(a.re, a.im, f), select(a.im, sub61(u64(0u), a.re), f)); }
+fn cmulr61(a: C61) -> C61 { return C61(shl61(sub61(a.re, a.im), 30u), shl61(add61(a.re, a.im), 30u)); }
+fn cmulnr61(a: C61) -> C61 { return C61(shl61(add61(a.re, a.im), 30u), shl61(sub61(a.im, a.re), 30u)); }
+fn csel61(a: C61, b: C61, f: bool) -> C61 { return C61(select(a.re, b.re, f), select(a.im, b.im, f)); }
 // conj(a) = re - im i (the Frobenius map), and -a.
 fn cconj31(a: C31) -> C31 { return C31(a.re, sub31(0u, a.im)); }
 fn cneg31(a: C31) -> C31 { return C31(sub31(0u, a.re), sub31(0u, a.im)); }
@@ -335,12 +340,14 @@ fn cmul61(a: C61, b: C61) -> C61 {
 fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
 fn cmuli31(a: C31) -> C31 { return C31(sub31(0u, a.im), a.re); }
 fn cmulni31(a: C31) -> C31 { return C31(a.im, sub31(0u, a.re)); }
-fn cmulif31(a: C31, f: bool) -> C31 { return C31(select(a.re, sub31(0u, a.im), f), select(a.im, a.re, f)); }
-fn cmulnif31(a: C31, f: bool) -> C31 { return C31(select(a.re, a.im, f), select(a.im, sub31(0u, a.re), f)); }
+fn cmulr31(a: C31) -> C31 { return C31(shl31(sub31(a.re, a.im), 15u), shl31(add31(a.re, a.im), 15u)); }
+fn cmulnr31(a: C31) -> C31 { return C31(shl31(add31(a.re, a.im), 15u), shl31(sub31(a.im, a.re), 15u)); }
+fn csel31(a: C31, b: C31, f: bool) -> C31 { return C31(select(a.re, b.re, f), select(a.im, b.im, f)); }
 fn cmuli61(a: C61) -> C61 { return C61(sub61(W(0u, 0u), a.im), a.re); }
 fn cmulni61(a: C61) -> C61 { return C61(a.im, sub61(W(0u, 0u), a.re)); }
-fn cmulif61(a: C61, f: bool) -> C61 { return C61(select(a.re, sub61(W(0u, 0u), a.im), f), select(a.im, a.re, f)); }
-fn cmulnif61(a: C61, f: bool) -> C61 { return C61(select(a.re, a.im, f), select(a.im, sub61(W(0u, 0u), a.re), f)); }
+fn cmulr61(a: C61) -> C61 { return C61(shl61(sub61(a.re, a.im), 30u), shl61(add61(a.re, a.im), 30u)); }
+fn cmulnr61(a: C61) -> C61 { return C61(shl61(add61(a.re, a.im), 30u), shl61(sub61(a.im, a.re), 30u)); }
+fn csel61(a: C61, b: C61, f: bool) -> C61 { return C61(select(a.re, b.re, f), select(a.im, b.im, f)); }
 fn cconj31(a: C31) -> C31 { return C31(a.re, sub31(0u, a.im)); }
 fn cneg31(a: C31) -> C31 { return C31(sub31(0u, a.re), sub31(0u, a.im)); }
 fn cconj61(a: C61) -> C61 { return C61(a.re, sub61(W(0u, 0u), a.im)); }
@@ -989,10 +996,14 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
     workgroupBarrier();
     // Decimation in time on each block, half-size 2^(s - 1) for s = 1 up to lb: stage 1 alone when
     // lb is odd, then two stages s and s + 1 between barriers, as the forward stages pair them (`s`
-    // is theirs, reused).
-    // Stage 1's twiddle is w^0 = 1 and stage 2's are 1 and w^-(2^(lp - 2)) = -i (`itw` entries 0 and
-    // 2^(lb - 2), see `the_tails_trivial_twiddles_are_one_and_i`): those butterflies skip the product
-    // (or swap and negate), which gives the same values.
+    // is theirs, reused). The pair is one radix-4 butterfly: with a = v^j (v the inverse root of
+    // stage s + 1, `itw` entry j 2^(lb - s - 1)), stage s's twiddle is a^2 and stage s + 1's are a and
+    // a (-i) (v^(2^(s - 1)) = -i), so with t = x1 a^2, p = x2 a and q = x3 a^3, the outputs are
+    // x0 + t +- (p + q) and x0 - t +- (-i)(p - q): three products where one stage at a time takes
+    // four, the same values. a^3 = v^(3j) may lie past the table's half turn, v^(t + b/2) = -v^t: then
+    // the entry gives -q, and p + q and p - q swap. Stage 1's twiddle is 1; stages 2 and 3's twiddles
+    // are 1 and -i, r^-1 and -i r^-1 (`cmulni`, `cmulnr`; see `the_tails_cheap_twiddles_are_one_i_and_r`),
+    // with no products at all.
     s = 1u;
     if ((lb & 1u) == 1u) {{
         for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
@@ -1027,36 +1038,54 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
                 put{q}(i0 + 1u, cadd{q}(y1, vb));
                 put{q}(i0 + 3u, csub{q}(y1, vb));
             }}
+        }} else if (s == 2u) {{
+            // Stages 2 and 3: a = (r^-1)^j, a^2 = (-i)^j, a^3 = (-i r^-1)^j for j in {{0, 1}}.
+            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
+                let kk = k & (b / 4u - 1u);
+                let j = kk & 1u;
+                let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> 1u) << 3u) + j;
+                let f = j == 1u;
+                let x0 = get{q}(i0);
+                let x1 = get{q}(i0 + 2u);
+                let x2 = get{q}(i0 + 4u);
+                let x3 = get{q}(i0 + 6u);
+                let t = csel{q}(x1, cmulni{q}(x1), f);
+                let p = csel{q}(x2, cmulnr{q}(x2), f);
+                let pq = csel{q}(x3, cmulni{q}(cmulnr{q}(x3)), f);
+                let y0 = cadd{q}(x0, t);
+                let y1 = csub{q}(x0, t);
+                let va = cadd{q}(p, pq);
+                let vb = cmulni{q}(csub{q}(p, pq));
+                put{q}(i0, cadd{q}(y0, va));
+                put{q}(i0 + 4u, csub{q}(y0, va));
+                put{q}(i0 + 2u, cadd{q}(y1, vb));
+                put{q}(i0 + 6u, csub{q}(y1, vb));
+            }}
         }} else {{
             for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
                 let kk = k & (b / 4u - 1u);
                 let j = kk & (hq - 1u);
                 let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> (s - 1u)) << (s + 1u)) + j;
-                let wa = itw{q}(j << (lb - s - 1u));
-                let wb = itw{q}((j + hq) << (lb - s - 1u));
+                let t3 = (3u * j) << (lb - s - 1u);
+                let neg = t3 >= b / 2u;
+                let a = itw{q}(j << (lb - s - 1u));
+                let a2 = itw{q}(j << (lb - s));
+                let a3 = itw{q}(t3 & (b / 2u - 1u));
                 let x0 = get{q}(i0);
                 let x1 = get{q}(i0 + hq);
                 let x2 = get{q}(i0 + h);
                 let x3 = get{q}(i0 + h + hq);
-                var v1 = x1;
-                var v3 = x3;
-                if (s == 2u) {{
-                    // Stage 2: twiddle 1 for j = 0, -i for j = 1.
-                    v1 = cmulnif{q}(x1, j == 1u);
-                    v3 = cmulnif{q}(x3, j == 1u);
-                }} else {{
-                    let w1 = itw{q}(j << (lb - s));
-                    v1 = cmul{q}(x1, w1);
-                    v3 = cmul{q}(x3, w1);
-                }}
-                let y0 = cadd{q}(x0, v1);
-                let y1 = csub{q}(x0, v1);
-                let y2 = cadd{q}(x2, v3);
-                let y3 = csub{q}(x2, v3);
-                let va = cmul{q}(y2, wa);
+                let t = cmul{q}(x1, a2);
+                let p = cmul{q}(x2, a);
+                let pq = cmul{q}(x3, a3);
+                let y0 = cadd{q}(x0, t);
+                let y1 = csub{q}(x0, t);
+                let u = cadd{q}(p, pq);
+                let v = csub{q}(p, pq);
+                let va = csel{q}(u, v, neg);
+                let vb = cmulni{q}(csel{q}(v, u, neg));
                 put{q}(i0, cadd{q}(y0, va));
                 put{q}(i0 + h, csub{q}(y0, va));
-                let vb = cmul{q}(y3, wb);
                 put{q}(i0 + hq, cadd{q}(y1, vb));
                 put{q}(i0 + h + hq, csub{q}(y1, vb));
             }}
@@ -1113,11 +1142,14 @@ fn tail{q}(g: u32, lid: u32) {{
     // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1, two stages
     // between barriers (radix 4): each invocation takes the four points x0..x3 at i0, i0 + hq, i0 + h,
     // i0 + h + hq of a group of 2^s, runs stage s's butterflies (x0, x2) and (x1, x3), then stage
-    // s - 1's (y0, y1) and (y2, y3), with the same operations and twiddles as one stage at a time, so
-    // the same values; half the barriers and tile round trips. Stage 1 alone when lb is odd.
-    // Stage 1's twiddle is w^0 = 1 and stage 2's are 1 and w^(2^(lp - 2)) = i (`ftw` entries 0 and
-    // 2^(lb - 2), see `the_tails_trivial_twiddles_are_one_and_i`): those butterflies skip the product
-    // (or swap and negate), which gives the same values.
+    // s - 1's (y0, y1) and (y2, y3); half the barriers and tile round trips. Stage 1 alone when lb is
+    // odd. The pair is one radix-4 butterfly: with a = w^j (w the root of stage s, `ftw` entry
+    // j 2^(lb - s)), stage s's twiddles are a and a i (w^(2^(s - 2)) = i) and stage s - 1's is a^2, so
+    // with d = x0 - x2 and e = i (x1 - x3) the outputs are y0 + y1, (y0 - y1) a^2, (d + e) a and
+    // (d - e) a^3: three products where one stage at a time takes four, the same values. a^3 = w^(3j)
+    // may lie past the table's half turn, w^(t + b/2) = -w^t: then the entry is -a^3, and d - e is
+    // taken as e - d. Stage 1's twiddle is 1; stages 2 and 3's twiddles are 1 and i, r and i r
+    // (`cmuli`, `cmulr`; see `the_tails_cheap_twiddles_are_one_i_and_r`), with no products at all.
     var s = lb;
     for (; s >= 2u; s = s - 2u) {{
         let h = 1u << (s - 1u);
@@ -1139,36 +1171,51 @@ fn tail{q}(g: u32, lid: u32) {{
                 put{q}(i0 + 2u, cadd{q}(y2, y3));
                 put{q}(i0 + 3u, csub{q}(y2, y3));
             }}
+        }} else if (s == 3u) {{
+            // Stages 3 and 2: a = r^j, a^2 = i^j, a^3 = (i r)^j for j in {{0, 1}}.
+            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
+                let kk = k & (b / 4u - 1u);
+                let j = kk & 1u;
+                let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> 1u) << 3u) + j;
+                let f = j == 1u;
+                let x0 = get{q}(i0);
+                let x1 = get{q}(i0 + 2u);
+                let x2 = get{q}(i0 + 4u);
+                let x3 = get{q}(i0 + 6u);
+                let y0 = cadd{q}(x0, x2);
+                let d = csub{q}(x0, x2);
+                let y1 = cadd{q}(x1, x3);
+                let e = cmuli{q}(csub{q}(x1, x3));
+                let z = csub{q}(y0, y1);
+                let u = cadd{q}(d, e);
+                let v = csub{q}(d, e);
+                put{q}(i0, cadd{q}(y0, y1));
+                put{q}(i0 + 2u, csel{q}(z, cmuli{q}(z), f));
+                put{q}(i0 + 4u, csel{q}(u, cmulr{q}(u), f));
+                put{q}(i0 + 6u, csel{q}(v, cmuli{q}(cmulr{q}(v)), f));
+            }}
         }} else {{
             for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
                 let kk = k & (b / 4u - 1u);
                 let j = kk & (hq - 1u);
                 let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> (s - 2u)) << s) + j;
-                let wa = ftw{q}(j << (lb - s));
-                let wb = ftw{q}((j + hq) << (lb - s));
+                let t3 = (3u * j) << (lb - s);
+                let neg = t3 >= b / 2u;
+                let a = ftw{q}(j << (lb - s));
+                let a2 = ftw{q}(j << (lb - s + 1u));
+                let a3 = ftw{q}(t3 & (b / 2u - 1u));
                 let x0 = get{q}(i0);
                 let x1 = get{q}(i0 + hq);
                 let x2 = get{q}(i0 + h);
                 let x3 = get{q}(i0 + h + hq);
                 let y0 = cadd{q}(x0, x2);
-                let y2 = cmul{q}(csub{q}(x0, x2), wa);
+                let d = csub{q}(x0, x2);
                 let y1 = cadd{q}(x1, x3);
-                let y3 = cmul{q}(csub{q}(x1, x3), wb);
-                var z0 = csub{q}(y0, y1);
-                var z1 = csub{q}(y2, y3);
-                if (s == 3u) {{
-                    // Stage 2: twiddle 1 for j = 0, i for j = 1.
-                    z0 = cmulif{q}(z0, j == 1u);
-                    z1 = cmulif{q}(z1, j == 1u);
-                }} else {{
-                    let wc = ftw{q}(j << (lb - s + 1u));
-                    z0 = cmul{q}(z0, wc);
-                    z1 = cmul{q}(z1, wc);
-                }}
+                let e = cmuli{q}(csub{q}(x1, x3));
                 put{q}(i0, cadd{q}(y0, y1));
-                put{q}(i0 + hq, z0);
-                put{q}(i0 + h, cadd{q}(y2, y3));
-                put{q}(i0 + h + hq, z1);
+                put{q}(i0 + hq, cmul{q}(csub{q}(y0, y1), a2));
+                put{q}(i0 + h, cmul{q}(cadd{q}(d, e), a));
+                put{q}(i0 + h + hq, cmul{q}(csub{q}(csel{q}(d, e, neg), csel{q}(e, d, neg)), a3));
             }}
         }}
         workgroupBarrier();
@@ -1985,13 +2032,14 @@ mod tests {
         }
     }
 
-    /// The tails skip the products by stage 1's and stage 2's twiddles: in the compact part of the
-    /// tables ([`tail_twiddles`]), entry 0 is 1 and entry `2^(b - 2)` is `i` in the forward table
-    /// and `-i` in the inverse one, in both fields. Checked from 4 to 2^14 points, at 2^18 and at
-    /// the largest, 2^23: the roots are one generator squared down, so `w^(2^(lp - 2))` is the same
-    /// fourth root at every `lp`.
+    /// The tails multiply by stages 1 to 3's twiddles without field products: in the compact part
+    /// of the tables ([`tail_twiddles`]), entry 0 is 1, entry `2^(b - 2)` is `i` in the forward table
+    /// and `-i` in the inverse one, and entry `2^(b - 3)` is `r = 2^k (1 + i)` and `r^-1 =
+    /// 2^k (1 - i)` (`k` = 15 in GF(M31^2), 30 in GF(M61^2)). Checked from 4 to 2^14 points, at 2^18
+    /// and at the largest, 2^23: the roots are one generator squared down, so `w^(2^(lp - 2))` and
+    /// `w^(2^(lp - 3))` are the same roots at every `lp`.
     #[test]
-    fn the_tails_trivial_twiddles_are_one_and_i() {
+    fn the_tails_cheap_twiddles_are_one_i_and_r() {
         use crate::arith::gfq::{M31, M61};
         use crate::arith::mersenne::twiddles_of;
         for f in [M31, M61] {
@@ -2005,6 +2053,13 @@ mod tests {
                     let q = 1usize << (b - 2);
                     assert_eq!(fwd[at(q)], (0, 1), "M{} lp {lp}: i", f.q());
                     assert_eq!(inv[at(q)], (0, f.m() - 1), "M{} lp {lp}: -i", f.q());
+                }
+                if b >= 3 {
+                    // r = 2^k (1 + i), k = 15 or 30: the rotation `cmulr` and `cmulnr` use.
+                    let e = 1usize << (b - 3);
+                    let k = 1u64 << (f.q() / 2);
+                    assert_eq!(fwd[at(e)], (k, k), "M{} lp {lp}: r", f.q());
+                    assert_eq!(inv[at(e)], (k, f.m() - k), "M{} lp {lp}: r^-1", f.q());
                 }
             }
         }

@@ -433,8 +433,8 @@ fn the_emulated_engine_matches_native_word_for_word() {
 }
 
 /// The field helpers' complex products against `arith::gfq`, in both int64 forms: `cmul` (three
-/// products in GF(M61^2)), and the products by `i` and `-i` the tails use for their trivial twiddles,
-/// with and without the flag. Every pair of complex values whose parts are edge values (0, 1, 2,
+/// products in GF(M61^2)), the products by `i`, `-i`, `r = 2^k (1 + i)` and `r^-1 = 2^k (1 - i)`
+/// the tails use for their cheap twiddles, and `csel` (`b` when the flag is set). Every pair of complex values whose parts are edge values (0, 1, 2,
 /// 2^31 - 1, 2^32 - 1, 2^32, M - 2, M - 1: the largest sums `a.re + a.im` that `mul61` must take),
 /// then random pairs.
 #[test]
@@ -522,14 +522,14 @@ struct P {{ count: u32, pad0: u32, pad1: u32, pad2: u32 }}
 @group(0) @binding(4) var<storage, read> b31: array<u32>;
 @group(0) @binding(5) var<storage, read_write> out: array<u32>;
 fn put61(i: u32, k: u32, c: C61) {{
-    let o = 30u * i + 4u * k;
+    let o = 36u * i + 4u * k;
     out[o] = lo61(c.re);
     out[o + 1u] = hi61(c.re);
     out[o + 2u] = lo61(c.im);
     out[o + 3u] = hi61(c.im);
 }}
 fn put31(i: u32, k: u32, c: C31) {{
-    let o = 30u * i + 20u + 2u * k;
+    let o = 36u * i + 24u + 2u * k;
     out[o] = c.re;
     out[o + 1u] = c.im;
 }}
@@ -543,15 +543,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     put61(i, 0u, cmul61(a, b));
     put61(i, 1u, cmuli61(a));
     put61(i, 2u, cmulni61(a));
-    put61(i, 3u, cmulif61(a, f));
-    put61(i, 4u, cmulnif61(a, f));
+    put61(i, 3u, cmulr61(a));
+    put61(i, 4u, cmulnr61(a));
+    put61(i, 5u, csel61(a, b, f));
     let c = C31(a31[2u * i], a31[2u * i + 1u]);
     let d = C31(b31[2u * i], b31[2u * i + 1u]);
     put31(i, 0u, cmul31(c, d));
     put31(i, 1u, cmuli31(c));
     put31(i, 2u, cmulni31(c));
-    put31(i, 3u, cmulif31(c, f));
-    put31(i, 4u, cmulnif31(c, f));
+    put31(i, 3u, cmulr31(c));
+    put31(i, 4u, cmulnr31(c));
+    put31(i, 5u, csel31(c, d, f));
 }}
 ",
             field = field_wgsl(mode),
@@ -564,7 +566,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                     &gpu,
                     &[count as u32],
                     &refs,
-                    30 * count,
+                    36 * count,
                     count.div_ceil(64) as u32,
                 )
                 .await
@@ -574,24 +576,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let odd = i % 2 == 1;
             for (f, (a, b), base, wide) in [
                 (M61, p61[i % p61.len()], 0, true),
-                (M31, p31[i % p31.len()], 20, false),
+                (M31, p31[i % p31.len()], 24, false),
             ] {
-                let (one, minus_one) = ((0, 1), (0, f.m() - 1));
+                let k = 1u64 << (f.q() / 2);
                 let want = [
                     f.cmul(a, b),
-                    f.cmul(a, one),
-                    f.cmul(a, minus_one),
-                    if odd { f.cmul(a, one) } else { a },
-                    if odd { f.cmul(a, minus_one) } else { a },
+                    f.cmul(a, (0, 1)),
+                    f.cmul(a, (0, f.m() - 1)),
+                    f.cmul(a, (k, k)),
+                    f.cmul(a, (k, f.m() - k)),
+                    if odd { b } else { a },
                 ];
                 for (k, w) in want.iter().enumerate() {
                     let got = if wide {
-                        let o = 30 * i + base + 4 * k;
+                        let o = 36 * i + base + 4 * k;
                         let v =
                             |j: usize| u64::from(out[o + j]) | (u64::from(out[o + j + 1]) << 32);
                         (v(0), v(2))
                     } else {
-                        let o = 30 * i + base + 2 * k;
+                        let o = 36 * i + base + 2 * k;
                         (u64::from(out[o]), u64::from(out[o + 1]))
                     };
                     assert_eq!(
