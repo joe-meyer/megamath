@@ -254,7 +254,10 @@ fn stage_timing_squares_as_square_async_does() {
                 assert_eq!(stages.last(), Some(&Stage::Carry2), "M{p}");
                 assert!(settle.is_empty(), "M{p}");
             } else {
-                assert_eq!(stages.first(), Some(&Stage::DifLoad), "M{p}");
+                assert!(
+                    matches!(stages.first(), Some(Stage::DifLoad | Stage::DifLoad24)),
+                    "M{p}: {stages:?}"
+                );
                 assert_eq!(settle, [Stage::Carry2], "M{p}");
             }
             assert_eq!(
@@ -270,8 +273,60 @@ fn stage_timing_squares_as_square_async_does() {
     }
 }
 
-/// The fallbacks for devices without the 24 KiB two-field pass: `Stage::DitCarry` from 2^18 words,
-/// the separate last `Dit` and `Carry1` below. Both word widths, both forms, against the CPU twin.
+/// From 2^21 words (1,024 tiles) the first pass is `Stage::DifLoad24` where the device allows its
+/// workgroup: the load, the carry pass 2 of the squaring before and the first forward stages of both
+/// fields in one workgroup. A few squarings from random words, in both forms and both word widths,
+/// against the CPU twin word for word, and the first stage the engine reports.
+#[test]
+fn the_two_field_first_pass_matches_the_cpu_twin() {
+    let Some(gpu) = open("two-field first pass") else {
+        return;
+    };
+    let two_field = gpu.device.limits().max_compute_workgroup_storage_size >= TWO_FIELD_TILE_BYTES;
+    let mut rng = XorShift64::new(211);
+    for (p, width) in [
+        (60_000_011u32, WordWidth::Narrow),
+        (72_000_007, WordWidth::Wide),
+    ] {
+        let t = Ibdwt::new(p).unwrap();
+        assert_eq!((t.log2n(), t.word_width()), (21, width), "M{p}");
+        let x = t.to_words(&random_below(&mut rng, &t.modulus()));
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let mut cpu = x.clone();
+        for _ in 0..3 {
+            t.square(&mut cpu, &t31, &t61).unwrap();
+        }
+        for mode in Int64Mode::ALL {
+            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
+            e.set_words(&gpu, &x).unwrap();
+            pollster::block_on(e.square_async(&gpu, 3)).unwrap();
+            let got = pollster::block_on(e.words_async(&gpu)).unwrap();
+            assert!(
+                got == cpu,
+                "M{p} {}: differs from the CPU twin",
+                mode.name()
+            );
+        }
+        // The stage the engine runs first, where the adapter can time stages.
+        if let Some(timed) = reopen(&gpu, wgpu::Features::TIMESTAMP_QUERY, gpu.device.limits()) {
+            let mut e = pollster::block_on(MersenneEngine::new_async(&timed, p)).unwrap();
+            e.set_words(&timed, &x).unwrap();
+            let st = pollster::block_on(e.stage_times_async(&timed, 1)).unwrap();
+            let want = if two_field {
+                Stage::DifLoad24
+            } else {
+                Stage::DifLoad
+            };
+            assert_eq!(st.squaring[0].stage, want, "M{p}");
+        }
+        eprintln!("M{p}: 2^21 {width:?} words match");
+    }
+}
+
+/// The fallbacks for devices without the 24 KiB two-field passes: `Stage::DifLoad` for `DifLoad24`,
+/// and `Stage::DitCarry` from 2^18 words, the separate last `Dit` and `Carry1` below, for
+/// `DitCarry24`. Both word widths, both forms, against the CPU twin.
 #[test]
 fn the_default_limit_passes_match_the_cpu_twin() {
     let Some(gpu) = open("default limits") else {
