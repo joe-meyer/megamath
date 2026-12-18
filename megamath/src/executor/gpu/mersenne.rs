@@ -9,7 +9,8 @@
 //! 9); the inverse transform's last `log2 m - b` stages in the same passes; then the unweighting,
 //! the reconstruction and two carry passes. Every dispatch works in both fields at once. With head
 //! passes (from 2^12 words), the load and the second carry pass fold into the first forward pass
-//! ([`Stage::DifLoad`]), which takes the previous squaring's pending carries as it reads the words;
+//! ([`Stage::DifLoad`], or [`Stage::DifLoad24`] from 2^21 words where the device has the room),
+//! which takes the previous squaring's pending carries as it reads the words;
 //! a separate second carry pass settles the words once at the end of each batch. So a squaring is
 //! `2 ceil((log2 m - b) / 7) + 2` dispatches: 4 up to n = 2^17 words, 6 up to 2^24 (and 4 up to
 //! 2^11, with no head pass: load, tail, two carry passes). All are recorded once. Many squarings go
@@ -75,15 +76,37 @@ fn grid(threads: u64) -> (u32, u32) {
 /// faster on an RTX 4070.
 const DIT_CARRY_MIN_TILES: u64 = 128;
 
+/// Fewest tiles per field for [`Stage::DifLoad24`]: it runs half as many workgroups as `DifLoad`, and
+/// on an RTX 4070 Laptop it was as fast as `DifLoad` at 512 tiles (2^20 words) and 2-3% slower at
+/// 256, so only the larger transforms, where it wins, use it.
+const DIF_LOAD24_MIN_TILES: u64 = 1024;
+
+/// Whether the device allows the two-field workgroup of [`Stage::DifLoad24`] and
+/// [`Stage::DitCarry24`]: [`TWO_FIELD_WORKGROUP`] invocations and [`TWO_FIELD_TILE_BYTES`] of
+/// workgroup memory, both above WebGPU's defaults.
+fn two_field_workgroup(limits: &wgpu::Limits) -> bool {
+    limits.max_compute_workgroup_storage_size >= TWO_FIELD_TILE_BYTES
+        && limits.max_compute_invocations_per_workgroup >= TWO_FIELD_WORKGROUP
+        && limits.max_compute_workgroup_size_x >= TWO_FIELD_WORKGROUP
+}
+
+/// The first forward pass, with the load and carry pass 2 folded in, for a device with `limits` and
+/// a transform of `tiles` head tiles per field: [`Stage::DifLoad24`] where the device allows its
+/// workgroup and from [`DIF_LOAD24_MIN_TILES`] tiles, else [`Stage::DifLoad`].
+fn dif_load_pass(limits: &wgpu::Limits, tiles: u64) -> Stage {
+    if two_field_workgroup(limits) && tiles >= DIF_LOAD24_MIN_TILES {
+        Stage::DifLoad24
+    } else {
+        Stage::DifLoad
+    }
+}
+
 /// The pass that ends a squaring's inverse transform with carry pass 1 folded in, for a device with
 /// `limits` and a transform of `tiles` head tiles per field: [`Stage::DitCarry24`] where the device
 /// allows its workgroup, [`Stage::DitCarry`] from [`DIT_CARRY_MIN_TILES`] tiles, else none (the
 /// last [`Stage::Dit`] then [`Stage::Carry1`]).
 fn two_field_pass(limits: &wgpu::Limits, tiles: u64) -> Option<Stage> {
-    if limits.max_compute_workgroup_storage_size >= TWO_FIELD_TILE_BYTES
-        && limits.max_compute_invocations_per_workgroup >= TWO_FIELD_WORKGROUP
-        && limits.max_compute_workgroup_size_x >= TWO_FIELD_WORKGROUP
-    {
+    if two_field_workgroup(limits) {
         Some(Stage::DitCarry24)
     } else if tiles >= DIT_CARRY_MIN_TILES {
         Some(Stage::DitCarry)
@@ -204,10 +227,12 @@ pub struct MersenneEngine {
 /// The compiled stages, parameter slots and grids, kept to record more dispatch sequences later.
 struct Plan {
     /// Every stage, except the head stages when there are no head passes, and of the two-field
-    /// passes only `dit_carry`.
+    /// passes only `dit_carry`, and of `DifLoad` and `DifLoad24` only `dif_load`.
     programs: Vec<(Stage, Program)>,
     /// The last inverse pass with carry pass 1 folded in ([`two_field_pass`]), if any.
     dit_carry: Option<Stage>,
+    /// The first forward pass with the load and carry pass 2 folded in ([`dif_load_pass`]).
+    dif_load: Stage,
     full_slot: (u64, u64),
     pass_slots: Vec<(u64, u64)>,
     tail_slot: (u64, u64),
@@ -359,8 +384,8 @@ impl Plan {
 
     /// `words <- words^2`, as the dispatches of one squaring and the `settle` that ends a run of them.
     ///
-    /// With head passes, a squaring is [`Stage::DifLoad`] (the load, and carry pass 2 of the squaring
-    /// before, folded into the first forward pass), the other forward passes, the tail and
+    /// With head passes, a squaring is [`Stage::DifLoad`] or [`Stage::DifLoad24`] (the load, and carry
+    /// pass 2 of the squaring before, folded into the first forward pass), the other forward passes, the tail and
     /// [`Plan::inverse`]: it leaves carry pass 2 pending, so `settle` is [`Plan::carry2`]. Squarings
     /// in a row are exact either way, since carry pass 2 is the same arithmetic in `DifLoad` and in
     /// `Carry2`. Without head passes (up to 2^11 words; the tail has no binding left for the words), a
@@ -373,10 +398,15 @@ impl Plan {
     ) -> (Vec<Recorded>, Vec<Recorded>) {
         let mut steps = Vec::new();
         if let Some((&first, rest)) = self.pass_slots.split_first() {
+            let grid = if self.dif_load == Stage::DifLoad24 {
+                self.grids.tiles_once
+            } else {
+                self.grids.tiles
+            };
             steps.push(self.rec(
                 device,
                 &b.params,
-                Stage::DifLoad,
+                self.dif_load,
                 &[
                     words,
                     &b.carries,
@@ -387,7 +417,7 @@ impl Plan {
                     &b.heads[0][2],
                 ],
                 first,
-                self.grids.tiles,
+                grid,
             ));
             steps.extend(rest.iter().zip(&b.heads[1..]).map(|(&slot, h)| {
                 let fwd = [&b.f31, &h[0], &b.f61, &h[2]];
@@ -550,7 +580,12 @@ impl MersenneEngine {
         let head_stage = |s: Stage| {
             matches!(
                 s,
-                Stage::Dif | Stage::DifLoad | Stage::Dit | Stage::DitCarry | Stage::DitCarry24
+                Stage::Dif
+                    | Stage::DifLoad
+                    | Stage::DifLoad24
+                    | Stage::Dit
+                    | Stage::DitCarry
+                    | Stage::DitCarry24
             )
         };
         let dit_carry = if passes.is_empty() {
@@ -558,8 +593,10 @@ impl MersenneEngine {
         } else {
             two_field_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B)
         };
+        let dif_load = dif_load_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B);
         let unused = |s: Stage| {
             (passes.is_empty() && head_stage(s))
+                || (matches!(s, Stage::DifLoad | Stage::DifLoad24) && s != dif_load)
                 || (matches!(s, Stage::DitCarry | Stage::DitCarry24) && Some(s) != dit_carry)
         };
         for stage in Stage::ALL.into_iter().filter(|&s| !unused(s)) {
@@ -724,6 +761,7 @@ impl MersenneEngine {
         let plan = Plan {
             programs,
             dit_carry,
+            dif_load,
             full_slot,
             pass_slots,
             tail_slot,
@@ -1475,6 +1513,39 @@ pub async fn prp3_checked_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_pass_follows_the_device_limits_and_the_size() {
+        let defaults = wgpu::Limits::default();
+        let roomy = wgpu::Limits {
+            max_compute_workgroup_storage_size: TWO_FIELD_TILE_BYTES,
+            max_compute_invocations_per_workgroup: TWO_FIELD_WORKGROUP,
+            max_compute_workgroup_size_x: TWO_FIELD_WORKGROUP,
+            ..defaults.clone()
+        };
+        let big = DIF_LOAD24_MIN_TILES;
+        assert_eq!(dif_load_pass(&roomy, big), Stage::DifLoad24);
+        assert_eq!(dif_load_pass(&roomy, 4 * big), Stage::DifLoad24);
+        assert_eq!(dif_load_pass(&roomy, big - 1), Stage::DifLoad);
+        assert_eq!(dif_load_pass(&roomy, 2), Stage::DifLoad);
+        assert_eq!(dif_load_pass(&defaults, 4 * big), Stage::DifLoad);
+        for short in [
+            wgpu::Limits {
+                max_compute_workgroup_storage_size: TWO_FIELD_TILE_BYTES - 4,
+                ..roomy.clone()
+            },
+            wgpu::Limits {
+                max_compute_invocations_per_workgroup: WORKGROUP,
+                ..roomy.clone()
+            },
+            wgpu::Limits {
+                max_compute_workgroup_size_x: WORKGROUP,
+                ..roomy.clone()
+            },
+        ] {
+            assert_eq!(dif_load_pass(&short, 4 * big), Stage::DifLoad);
+        }
+    }
 
     #[test]
     fn the_two_field_pass_follows_the_device_limits_and_the_size() {
