@@ -1352,6 +1352,140 @@ const _: () = assert!(
         && CHUNK_POINTS <= 1 << (TAIL_LOG2B - HEAD_MAX_STAGES)
 );
 
+/// Stages a head pass runs in registers between two barriers: an invocation loads `2^HEAD_RADIX_LOG2`
+/// tile points, runs that many stages on them, and stores them back, so a pass of `m` stages needs
+/// `ceil(m / HEAD_RADIX_LOG2)` rounds of tile traffic and barriers instead of `m`. Two stages (four
+/// points, one work item for each of the 256 invocations) was fastest on an RTX 4070 Laptop; three
+/// (eight points) left half the invocations idle and was slower than one stage at a time.
+pub const HEAD_RADIX_LOG2: u32 = 2;
+
+/// The functions `grp{q}_{r}` for `r` in `1..=HEAD_RADIX_LOG2`, and the `if` chain that calls the one
+/// for `r` stages, for one field `q` of a head pass ([`head_run`] loops over the groups):
+/// [`HEAD_RADIX_LOG2`] stages at a time, fewer for the last group. A group of `r` stages with lowest stage `sl` works on `2^r` rows `hl =
+/// 2^(sl - 1)` apart (so on `2^(m - r) 2^lw` independent sets of rows, one per work item `k`), and
+/// stage `t` of the group pairs the elements `d = 2^(t - sl)` (DIT) or `2^(sl + r - 1 - t)` (DIF)
+/// apart in its set. The twiddle of the stage is that of the radix-2 pass: the pair's lower row `r`
+/// has `jr = r mod 2^(t - 1) = ((i mod d) hl) + jl`, `jl` the row within `hl`; so only `d` twiddles
+/// are read per stage, each used by all pairs that share `i mod d`. `index` is the WGSL that makes
+/// the table index `t` from `jr`, `x`, `hr` and the stage `st`.
+fn head_groups(q: &str, dit: bool, index: &str, lane: &str) -> (String, String) {
+    let mut funcs = String::new();
+    for r in 1..=HEAD_RADIX_LOG2 {
+        let n = 1u32 << r;
+        let mut code = String::new();
+        for i in 0..n {
+            code.push_str(&format!(
+                "
+        var p{i} = get{q}(eb + {i}u * es);"
+            ));
+        }
+        for u in 0..r {
+            let d = if dit { 1u32 << u } else { 1u32 << (r - 1 - u) };
+            let st = if dit {
+                format!("sl + {u}u")
+            } else {
+                format!("sl + {}u", r - 1 - u)
+            };
+            code.push_str(&format!(
+                "
+        {{
+            let st = {st};
+            let hr = 1u << (st - 1u);"
+            ));
+            for jj in 0..d {
+                code.push_str(&format!(
+                    "
+            var w{jj}: C{q};
+            {{
+                let jr = ({jj}u << (sl - 1u)) + jl;
+                {index}
+                w{jj} = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+            }}"
+                ));
+            }
+            for i in 0..n {
+                if i & d != 0 {
+                    continue;
+                }
+                let (a, b, w) = (i, i + d, i & (d - 1));
+                if dit {
+                    code.push_str(&format!(
+                        "
+            {{ let u = p{a}; let v = cmul{q}(p{b}, w{w}); p{a} = cadd{q}(u, v); p{b} = csub{q}(u, v); }}"
+                    ));
+                } else {
+                    code.push_str(&format!(
+                        "
+            {{ let u = p{a}; let v = p{b}; p{a} = cadd{q}(u, v); p{b} = cmul{q}(csub{q}(u, v), w{w}); }}"
+                    ));
+                }
+            }
+            code.push_str("\n        }");
+        }
+        for i in 0..n {
+            code.push_str(&format!(
+                "
+        put{q}(eb + {i}u * es, p{i});"
+            ));
+        }
+        funcs.push_str(&format!(
+            "
+fn grp{q}_{r}(sl: u32, lid: u32, lo: u32, lw: u32, c0: u32, m: u32) {{
+    let s = sl + {rm1}u;
+    let hl = 1u << (sl - 1u);
+    let es = hl << lw;
+    for (var k = lid; k < {items}u; k = k + {WORKGROUP}u) {{
+        let x = k & ((1u << lw) - 1u);
+        let rk = k >> lw;
+        let jl = rk & (hl - 1u);
+        let eb = ((((rk >> (sl - 1u)) << s) + jl) << lw) + x;{code}
+    }}
+}}
+",
+            rm1 = r - 1,
+            items = (1u32 << TAIL_LOG2B) >> r,
+        ));
+    }
+    let mut pick = String::new();
+    for r in 1..=HEAD_RADIX_LOG2 {
+        let kw = if r == 1 { "if" } else { "else if" };
+        pick.push_str(&format!(
+            "{kw} (r == {r}u) {{ grp{q}_{r}(sl, {lane}, lo, lw, c0, m); }} "
+        ));
+    }
+    (funcs, pick)
+}
+
+/// The loop that runs a head pass's stages, [`HEAD_RADIX_LOG2`] at a time, calling `pick` (from
+/// [`head_groups`], using `sl` and `r`) for each group and then waiting at a barrier. The loop and
+/// its barriers must be reached by the whole workgroup, so a pass that splits its invocations between
+/// two fields puts the branch inside `pick`.
+fn head_run(dit: bool, pick: &str) -> String {
+    let radix = HEAD_RADIX_LOG2;
+    if dit {
+        format!(
+            "var sl = 1u;
+    while (sl <= m) {{
+        let r = min(m + 1u - sl, {radix}u);
+        {pick}
+        workgroupBarrier();
+        sl = sl + r;
+    }}"
+        )
+    } else {
+        format!(
+            "var top = m;
+    while (top > 0u) {{
+        let r = min(top, {radix}u);
+        let sl = top + 1u - r;
+        {pick}
+        workgroupBarrier();
+        top = top - r;
+    }}"
+        )
+    }
+}
+
 /// The [`Stage::Dif`], [`Stage::DifLoad`] or [`Stage::Dit`] shader: one pass of `m` stages over tiles
 /// of strided rows.
 fn head(kind: Head, w: &Words) -> String {
@@ -1362,10 +1496,10 @@ fn head(kind: Head, w: &Words) -> String {
     // DifLoad and DitCarry only ever run the first pass, which reads the powers; Dif and Dit run
     // any pass, and choose by the uniform `lo + m == lp`.
     let index = if load || fused {
-        "let t = ((jr << lo) + c0 + x) << (m - s);"
+        "let t = ((jr << lo) + c0 + x) << (m - st);"
     } else {
         "var t = ((hr - 1u + jr) << lo) + c0 + x;
-            if (lo + m == prm.lp) { t = ((jr << lo) + c0 + x) << (m - s); }"
+                if (lo + m == prm.lp) { t = ((jr << lo) + c0 + x) << (m - st); }"
     };
     let mut fields = String::new();
     if fused {
@@ -1397,27 +1531,8 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
     }
     for (q, word, b0) in [("31", "u32", 1), ("61", word61(mode), 3)] {
         let b0 = if load { b0 + 3 } else { b0 };
-        let (stages, step) = if dit {
-            (
-                "for (var s = 1u; s <= m; s = s + 1u)",
-                format!(
-                    "let u = get{q}(e0);
-            let v = cmul{q}(get{q}(e1), w);
-            put{q}(e0, cadd{q}(u, v));
-            put{q}(e1, csub{q}(u, v));"
-                ),
-            )
-        } else {
-            (
-                "for (var s = m; s > 0u; s = s - 1u)",
-                format!(
-                    "let u = get{q}(e0);
-            let v = get{q}(e1);
-            put{q}(e0, cadd{q}(u, v));
-            put{q}(e1, cmul{q}(csub{q}(u, v), w));"
-                ),
-            )
-        };
+        let (group_fns, pick) = head_groups(q, dit, index, "lid");
+        let run = head_run(dit, &pick);
         let order = if dit {
             "half-size 2^lo up to 2^(lo + m - 1)"
         } else {
@@ -1512,6 +1627,7 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
 // j = (point index) mod 2^(lo + s - 1) = jr 2^lo + c0 + x, w^(j 2^lp / 2^(lo + s)), entry
 // (2^(s - 1) - 1) 2^lo + j = (hr - 1 + jr) 2^lo + c0 + x of the pass's table (`head_twiddles`), or
 // in the first pass (lo + m = lp: entries 2^(m - s) apart) entry j 2^(lp - lo - s) of the powers.
+{group_fns}
 fn head{q}(g: u32, lid: u32) {{
     let m = prm.m;
     let lo = prm.log2h;
@@ -1520,25 +1636,10 @@ fn head{q}(g: u32, lid: u32) {{
     let c0 = (g & ((1u << cols) - 1u)) << lw;
     let hi = (g >> cols) << (lo + m);{fill}
     workgroupBarrier();
-    {stages} {{
-        let hr = 1u << (s - 1u);
-        for (var k = lid; k < {half}u; k = k + {WORKGROUP}u) {{
-            let x = k & ((1u << lw) - 1u);
-            let rk = k >> lw;
-            let jr = rk & (hr - 1u);
-            let r0 = ((rk >> (s - 1u)) << s) + jr;
-            let e0 = (r0 << lw) + x;
-            let e1 = e0 + (hr << lw);
-            {index}
-            let w = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
-            {step}
-        }}
-        workgroupBarrier();
-    }}{store}
+    {run}{store}
 }}
 ",
             b1 = b0 + 1,
-            half = 1u32 << (TAIL_LOG2B - 1),
         ));
     }
     if fused {
@@ -1666,6 +1767,14 @@ var<workgroup> t61: array<u32, {w61}>;{access}",
         access = tile_access(mode, "t31", "t61"),
     );
     let carry1 = parallel_carry(w);
+    // Only ever the first pass: the powers, as in Stage::Dit.
+    let index = "let t = ((jr << lo) + c0 + x) << (m - st);";
+    let (fns31, pick31) = head_groups("31", true, index, "l");
+    let (fns61, pick61) = head_groups("61", true, index, "l");
+    let run = head_run(
+        true,
+        &format!("if (in61) {{ {pick61} }} else {{ {pick31} }}"),
+    );
     format!(
         "{prefix}{tiles}
 @group(0) @binding(1) var<storage, read> data31: array<u32>;
@@ -1677,6 +1786,7 @@ var<workgroup> t61: array<u32, {w61}>;{access}",
 {split}
 // Tile g as in Stage::Dit, in both fields at once: invocations below {WORKGROUP} in GF(M31^2), the
 // rest in GF(M61^2). Then carry pass 1 of each chunk from both tiles, four invocations a chunk.
+{fns31}{fns61}
 @compute @workgroup_size({TWO_FIELD_WORKGROUP})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {{
@@ -1699,33 +1809,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         }}
     }}
     workgroupBarrier();
-    for (var s = 1u; s <= m; s = s + 1u) {{
-        let hr = 1u << (s - 1u);
-        for (var k = l; k < {half}u; k = k + {WORKGROUP}u) {{
-            let x = k & ((1u << lw) - 1u);
-            let rk = k >> lw;
-            let jr = rk & (hr - 1u);
-            let r0 = ((rk >> (s - 1u)) << s) + jr;
-            let e0 = (r0 << lw) + x;
-            let e1 = e0 + (hr << lw);
-            // Only ever the first pass: the powers, as in Stage::Dit.
-            let t = ((jr << lo) + c0 + x) << (m - s);
-            if (in61) {{
-                let w = C61(tab61[2u * t], tab61[2u * t + 1u]);
-                let u = get61(e0);
-                let v = cmul61(get61(e1), w);
-                put61(e0, cadd61(u, v));
-                put61(e1, csub61(u, v));
-            }} else {{
-                let w = C31(tab31[2u * t], tab31[2u * t + 1u]);
-                let u = get31(e0);
-                let v = cmul31(get31(e1), w);
-                put31(e0, cadd31(u, v));
-                put31(e1, csub31(u, v));
-            }}
-        }}
-        workgroupBarrier();
-    }}{carry1}
+    {run}{carry1}
 }}
 ",
         prefix = prefix(mode),
@@ -1733,7 +1817,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         carry = w.carry,
         split = w.split(),
         points = 1u32 << TAIL_LOG2B,
-        half = 1u32 << (TAIL_LOG2B - 1),
     )
 }
 
