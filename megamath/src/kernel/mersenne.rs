@@ -255,19 +255,32 @@ fn pairmul{q}(a: C{q}, c: C{q}, ay: C{q}, cy: C{q}, w: C{q}) -> Pair{q} {{
 }
 
 /// The parameter block, the word layout and weights, the CRT and the split (twins of
-/// `Ibdwt::{start, bits, s, weight_shift, unweight_shift}`, `crt` and `split`).
+/// `Ibdwt::{start, bits, s, weight_shift, unweight_shift}`, `crt` and `split`). `n` is the number of
+/// words, `ROWS 2^log2n` with `ROWS` a constant of the module, 1 or 3 ([`Stage::source_rows`] sets it,
+/// `Ibdwt::rows`): a constant, not a field of the block, so the power-of-two form carries no test of
+/// it; `log2n` is `log2` of the words in a row, as `Ibdwt::log2n`.
 const ENGINE_WGSL: &str = "
+const ROWS: u32 = 1u;
 struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: i64, lo: i64 }
 struct Split { d: i32, carry: i64 }
 
-// Word j starts at bit ceil(j p / n) and has bits(j) bits.
-fn start(j: u32) -> u64 { return (u64(j) * u64(prm.p) + u64((1u << prm.log2n) - 1u)) >> prm.log2n; }
+// Word j starts at bit ceil(j p / n) and has bits(j) bits. n = rows 2^log2n, with rows 1 or 3
+// (ROWS): ceil(j p / n) = floor(floor((j p + n - 1) / 2^log2n) / rows).
+fn start(j: u32) -> u64 {
+    let t = (u64(j) * u64(prm.p) + u64(prm.n) - 1lu) >> prm.log2n;
+    if (ROWS != 3u) { return t; }
+    return t / 3lu;
+}
 fn bits(j: u32) -> u32 { return u32(start(j + 1u) - start(j)); }
 // s_j = n start(j) - j p, in 0..n.
-fn s_of(j: u32) -> u32 { return u32((start(j) << prm.log2n) - u64(j) * u64(prm.p)); }
+fn s_of(j: u32) -> u32 {
+    var sn = start(j) << prm.log2n;
+    if (ROWS == 3u) { sn = sn + (sn << 1u); }
+    return u32(sn - u64(j) * u64(prm.p));
+}
 fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
 // The inverse weight times 1/(2n): the inverse transform of n/2 points and the pairing's 4.
 fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - (prm.log2n + 1u) % q) % q; }
@@ -465,16 +478,28 @@ fn dit4_61(p0: C61, bb: C61, cc: C61, dd: C61, neg: bool) -> Q61 {
 
 /// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
 const ENGINE_WGSL_EMULATED: &str = "
+const ROWS: u32 = 1u;
 struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: W, lo: W }
 struct Split { d: i32, carry: W }
 
-// start(j) <= p < 2^32, so it is returned as a u32; j p is formed in W.
-fn start(j: u32) -> u32 { return wshr(wadd(wmul(j, prm.p), W((1u << prm.log2n) - 1u, 0u)), prm.log2n).x; }
+// start(j) <= p < 2^32, so it is returned as a u32; j p is formed in W. With three rows the shifted
+// j p + n - 1 is at most 3 p + 2 (j <= n), below 2^32 for every p the transform takes (at most
+// 427,819,008: `the_three_row_exponents_keep_start_in_a_u32` checks), so it fits a u32 before its
+// division by 3.
+fn start(j: u32) -> u32 {
+    let t = wshr(wadd(wmul(j, prm.p), W(prm.n - 1u, 0u)), prm.log2n).x;
+    if (ROWS != 3u) { return t; }
+    return t / 3u;
+}
 fn bits(j: u32) -> u32 { return start(j + 1u) - start(j); }
-fn s_of(j: u32) -> u32 { return wsub(wshl(W(start(j), 0u), prm.log2n), wmul(j, prm.p)).x; }
+fn s_of(j: u32) -> u32 {
+    var sn = wshl(W(start(j), 0u), prm.log2n);
+    if (ROWS == 3u) { sn = wadd(sn, wshl(sn, 1u)); }
+    return wsub(sn, wmul(j, prm.p)).x;
+}
 fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
 // The inverse weight times 1/(2n): the inverse transform of n/2 points and the pairing's 4.
 fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - (prm.log2n + 1u) % q) % q; }
@@ -692,6 +717,27 @@ impl Stage {
     /// starts with `enable wgpu_int64;`; in [`Int64Mode::Emulated`] it uses no optional feature. Only
     /// the stages that touch the words (see the module docs) depend on `words`.
     pub fn source(self, mode: Int64Mode, words: WordWidth) -> String {
+        self.source_rows(mode, words, 1)
+    }
+
+    /// [`Stage::source`] for words laid out in `rows` rows, `rows` 1 or 3: the transform of `n = rows
+    /// 2^log2n` words, whose word boundaries and weights (`start`, `s_of`) the stages that touch the
+    /// words compute for that `n`. `rows` is a constant of the source, so one row has the code it always
+    /// had. The transform stages run one row only: a transform of three rows is the word layout of
+    /// this and a 3-point DFT that is not in them yet.
+    ///
+    /// # Panics
+    ///
+    /// If `rows` is not 1 or 3.
+    pub fn source_rows(self, mode: Int64Mode, words: WordWidth, rows: u32) -> String {
+        assert!(matches!(rows, 1 | 3), "{rows} rows: the layout has 1 or 3");
+        self.source_text(mode, words).replace(
+            "const ROWS: u32 = 1u;",
+            &format!("const ROWS: u32 = {rows}u;"),
+        )
+    }
+
+    fn source_text(self, mode: Int64Mode, words: WordWidth) -> String {
         let emulated = mode == Int64Mode::Emulated;
         let w61 = word61(mode);
         let wide = words == WordWidth::Wide;
@@ -2585,6 +2631,33 @@ mod tests {
                 assert!(!code.contains(word), "{} {w:?}: has {word}", stage.name());
             }
         }
+    }
+
+    #[test]
+    fn three_rows_change_only_the_word_layout() {
+        for (stage, w) in stages_and_widths() {
+            for mode in Int64Mode::ALL {
+                let one = stage.source(mode, w);
+                assert_eq!(one, stage.source_rows(mode, w, 1), "{}", stage.name());
+                let three = stage.source_rows(mode, w, 3);
+                assert_eq!(
+                    one.replace("const ROWS: u32 = 1u;", "const ROWS: u32 = 3u;"),
+                    three,
+                    "{} {w:?} {}",
+                    stage.name(),
+                    mode.name()
+                );
+                assert_eq!(three.matches("const ROWS: u32 = 3u;").count(), 1);
+                validates(&three, mode == N)
+                    .unwrap_or_else(|e| panic!("{} {w:?} {}: {e}", stage.name(), mode.name()));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "2 rows")]
+    fn two_rows_are_refused() {
+        let _ = Stage::Load.source_rows(N, NARROW, 2);
     }
 
     #[test]

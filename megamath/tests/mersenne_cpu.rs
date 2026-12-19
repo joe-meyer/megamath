@@ -601,3 +601,18 @@ fn three_row_prp3_gives_the_known_answers() {
         assert_ne!(got, BigUint::from(9u32), "M{p} is composite");
     }
 }
+
+/// The emulated-64-bit shader forms `start(j)` of three rows from a `u32`: `j p + n - 1` shifted
+/// right by `log2n` is at most `3 p + 2` (at `j = n`), so it must stay below 2^32 at the largest
+/// exponent of every length (kernel/mersenne.rs, `start`).
+#[test]
+fn the_three_row_exponents_keep_start_in_a_u32() {
+    for log2n in mersenne::log2n_range(3) {
+        let p = mersenne::max_exponent_with(3, log2n);
+        assert!(3 * p + 2 < 1 << 32, "log2n {log2n}: p {p}");
+    }
+    // And a power of two's `p` itself fits (its start(n) = p).
+    for log2n in mersenne::log2n_range(1) {
+        assert!(mersenne::max_exponent(log2n) < 1 << 32, "log2n {log2n}");
+    }
+}
