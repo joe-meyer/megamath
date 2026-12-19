@@ -7,12 +7,28 @@ use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::compute::Program;
 use megamath::executor::gpu::mersenne::{
     CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
+    prp3_checked_on_async,
 };
 use megamath::kernel::Int64Mode;
 use megamath::kernel::mersenne::Stage;
 use megamath::kernel::mersenne::{TWO_FIELD_TILE_BYTES, field_wgsl, requires};
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
+
+/// An engine on the shortest power-of-two transform for `p`, whatever `Ibdwt::fastest` would pick:
+/// the tests that compare against `Ibdwt::new(p)` and its CPU twin want that one.
+fn power_engine(gpu: &Gpu, p: u32) -> Result<MersenneEngine, String> {
+    pollster::block_on(MersenneEngine::with_ibdwt_async(gpu, Ibdwt::new(p)?))
+}
+
+/// [`power_engine`] with the stages in `mode`.
+fn power_engine_in(gpu: &Gpu, p: u32, mode: Int64Mode) -> Result<MersenneEngine, String> {
+    pollster::block_on(MersenneEngine::with_ibdwt_in_async(
+        gpu,
+        Ibdwt::new(p)?,
+        mode,
+    ))
+}
 
 fn open(what: &str) -> Option<Gpu> {
     common::open_gpu_caps(
@@ -33,7 +49,7 @@ fn squarings_match_the_cpu_twin_and_num_bigint() {
     };
     let mut rng = XorShift64::new(61);
     for p in [89u32, 127, 521, 1279, 4423, 9689, 86243] {
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine = power_engine(&gpu, p).expect("engine");
         let t = Ibdwt::new(p).unwrap();
         let n = t.modulus();
         let x = random_below(&mut rng, &n);
@@ -60,7 +76,7 @@ fn many_squarings_at_small_lengths_match_num_bigint() {
     };
     let mut rng = XorShift64::new(89);
     for p in [89u32, 521] {
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine = power_engine(&gpu, p).expect("engine");
         let t = Ibdwt::new(p).unwrap();
         let n = t.modulus();
         let x = random_below(&mut rng, &n);
@@ -91,8 +107,7 @@ fn a_carry_past_its_chunk_in_the_first_pass_sets_the_flag() {
         let t = Ibdwt::new(p).unwrap();
         let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
         let engine = || {
-            pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
-                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()))
+            power_engine_in(&gpu, p, mode).unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()))
         };
         // Without the planted carries, the same words square without a flag.
         let mut e = engine();
@@ -130,7 +145,7 @@ fn deferred_carries_match_across_runs_and_batches() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             e.set_words(&gpu, &x).unwrap();
             pollster::block_on(e.square_async(&gpu, times)).unwrap();
@@ -213,7 +228,7 @@ fn stage_timing_squares_as_square_async_does() {
     {
         let p = 4423;
         let t = Ibdwt::new(p).unwrap();
-        let mut e = pollster::block_on(MersenneEngine::new_async(&gpu, p)).unwrap();
+        let mut e = power_engine(&gpu, p).unwrap();
         e.set_words(&gpu, &t.to_words(&BigUint::from(3u32)))
             .unwrap();
         let err = pollster::block_on(e.stage_times_async(&gpu, 1)).unwrap_err();
@@ -235,7 +250,7 @@ fn stage_timing_squares_as_square_async_does() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&timed, p, mode)).unwrap();
+            let mut e = power_engine_in(&timed, p, mode).unwrap();
             let err = pollster::block_on(e.stage_times_async(&timed, 0)).unwrap_err();
             assert!(err.contains("at least one"), "{err}");
             e.set_words(&timed, &x).unwrap();
@@ -297,7 +312,7 @@ fn the_two_field_first_pass_matches_the_cpu_twin() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             e.set_words(&gpu, &x).unwrap();
             pollster::block_on(e.square_async(&gpu, 3)).unwrap();
@@ -310,7 +325,7 @@ fn the_two_field_first_pass_matches_the_cpu_twin() {
         }
         // The stage the engine runs first, where the adapter can time stages.
         if let Some(timed) = reopen(&gpu, wgpu::Features::TIMESTAMP_QUERY, gpu.device.limits()) {
-            let mut e = pollster::block_on(MersenneEngine::new_async(&timed, p)).unwrap();
+            let mut e = power_engine(&timed, p).unwrap();
             e.set_words(&timed, &x).unwrap();
             let st = pollster::block_on(e.stage_times_async(&timed, 1)).unwrap();
             let want = if two_field {
@@ -353,7 +368,7 @@ fn the_default_limit_passes_match_the_cpu_twin() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&small, p, mode))
+            let mut e = power_engine_in(&small, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             e.set_words(&small, &x).unwrap();
             pollster::block_on(e.square_async(&small, times)).unwrap();
@@ -399,7 +414,7 @@ fn products_match_the_cpu_twin_and_num_bigint() {
         let t = Ibdwt::new(p).unwrap();
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let n = t.modulus();
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine = power_engine(&gpu, p).expect("engine");
         pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
         let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
         let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
@@ -444,7 +459,7 @@ fn the_emulated_engine_matches_native_word_for_word() {
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let n = t.modulus();
         let engine = |mode| {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             assert_eq!(e.int64_mode(), mode);
             pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
@@ -732,7 +747,7 @@ fn packed_matches_unpacked(what: &str, seed: u64, exponents: &[u32]) {
             })
             .collect();
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
             for (k, ((d, x), want)) in cases.iter().zip(&want).enumerate() {
@@ -799,7 +814,7 @@ fn a_verification_passes_on_consistent_state_and_fails_otherwise() {
     };
     let p = 4423u32;
     let t = Ibdwt::new(p).unwrap();
-    let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+    let mut engine = power_engine(&gpu, p).expect("engine");
     pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
     let three = t.to_words(&BigUint::from(3u32));
     let block = 37u64;
@@ -1038,7 +1053,8 @@ fn large_lengths_match_the_cpu_twin() {
         assert_eq!(t.log2n(), log2n, "p {p}");
         let width = t.word_width();
         let start = std::time::Instant::now();
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine =
+            pollster::block_on(MersenneEngine::with_ibdwt_async(&gpu, t.clone())).expect("engine");
         eprintln!(
             "p {p}, 2^{log2n} {width:?} words: engine built in {:.1?}",
             start.elapsed()
@@ -1055,9 +1071,12 @@ fn large_lengths_match_the_cpu_twin() {
         );
         drop(engine);
         let emulated = (width == WordWidth::Wide).then(|| {
-            let mut e =
-                pollster::block_on(MersenneEngine::new_in_async(&gpu, p, Int64Mode::Emulated))
-                    .expect("emulated engine");
+            let mut e = pollster::block_on(MersenneEngine::with_ibdwt_in_async(
+                &gpu,
+                t.clone(),
+                Int64Mode::Emulated,
+            ))
+            .expect("emulated engine");
             e.set_words(&gpu, &words).unwrap();
             pollster::block_on(e.square_async(&gpu, 2)).unwrap();
             pollster::block_on(e.words_async(&gpu)).unwrap()
@@ -1579,6 +1598,116 @@ fn three_row_prp3_gives_the_known_answers_on_the_gpu() {
             let got = run(p, mode);
             assert_eq!(got, want, "M{p} ({})", mode.name());
             assert_ne!(got, BigUint::from(9u32), "M{p} is composite");
+        }
+    }
+}
+
+/// The checked run and its verification on transforms of three rows: `verify_async` passes on
+/// consistent state and fails on a tampered check product, as at one row
+/// (`a_verification_passes_on_consistent_state_and_fails_otherwise`), and `prp3_checked_on_async`
+/// gives the known answers (9 for the Mersenne primes) and recovers from an injected fault, in both
+/// forms of the stages. The lengths are the shortest three-row ones for each exponent that fits.
+#[test]
+fn three_row_runs_are_checked_like_one_row_runs() {
+    let Some(gpu) = open("three rows checked") else {
+        return;
+    };
+    let rows3 = |p: u32| {
+        (2..=22)
+            .find_map(|k| Ibdwt::with_rows(p, 3, k).ok())
+            .unwrap_or_else(|| panic!("{p}: no three-row transform"))
+    };
+    for mode in Int64Mode::ALL {
+        let engine = |t: &Ibdwt| {
+            pollster::block_on(MersenneEngine::with_ibdwt_in_async(&gpu, t.clone(), mode))
+                .expect("engine")
+        };
+        // The verification.
+        let (p, block) = (4423u32, 37u64);
+        let t = rows3(p);
+        let mut e = engine(&t);
+        pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
+        let three = t.to_words(&BigUint::from(3u32));
+        for tamper in [false, true] {
+            e.set_words(&gpu, &three).unwrap();
+            let mut d = three.clone();
+            if tamper {
+                d[5] ^= 1;
+            }
+            e.set_check(&gpu, &d).unwrap();
+            pollster::block_on(e.square_async(&gpu, block)).unwrap();
+            let ok = pollster::block_on(e.verify_async(&gpu, block)).unwrap();
+            assert_eq!(ok, !tamper, "{}: tampered: {tamper}", mode.name());
+        }
+        // The checked run: the answers, and one fault in each vector.
+        for p in [607u32, 1279, 2203, 4253] {
+            let t = rows3(p);
+            let report = pollster::block_on(prp3_checked_on_async(
+                &gpu,
+                engine(&t),
+                &opts(10, 25),
+                |_, _| {},
+            ))
+            .unwrap();
+            assert_eq!(
+                report.residue,
+                BigUint::from(9u32),
+                "M{p} ({})",
+                mode.name()
+            );
+            assert_eq!(report.errors, 0, "M{p} ({})", mode.name());
+        }
+        let t = rows3(1279);
+        for target in [FaultTarget::State, FaultTarget::Check] {
+            let o = CheckOptions {
+                faults: vec![Fault {
+                    iteration: 55,
+                    target,
+                }],
+                ..opts(10, 25)
+            };
+            let r =
+                pollster::block_on(prp3_checked_on_async(&gpu, engine(&t), &o, |_, _| {})).unwrap();
+            assert_eq!(
+                r.residue,
+                BigUint::from(9u32),
+                "{target:?} ({})",
+                mode.name()
+            );
+            assert_eq!(r.errors, 1, "{target:?} ({})", mode.name());
+        }
+    }
+}
+
+/// `MersenneEngine::new_async` runs three rows where `Ibdwt::fastest` says they are faster (10M and up,
+/// words of at most 31 bits) and the power of two elsewhere, with the same words as the CPU twin of
+/// the transform it chose, in both forms of the stages.
+#[test]
+fn the_default_engine_runs_three_rows_where_they_are_faster() {
+    let Some(gpu) = open("default engine") else {
+        return;
+    };
+    let mut rng = XorShift64::new(31);
+    for (p, rows) in [(4_000_037u32, 1u32), (6_000_001, 1), (10_000_001, 3)] {
+        for mode in Int64Mode::ALL {
+            let mut engine =
+                pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode)).expect("engine");
+            let t = engine.ibdwt().clone();
+            assert_eq!(t.rows(), rows, "p {p}");
+            let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+            let words = t.to_words(&random_below(&mut rng, &t.modulus()));
+            engine.set_words(&gpu, &words).unwrap();
+            pollster::block_on(engine.square_async(&gpu, 2)).unwrap();
+            let got = pollster::block_on(engine.words_async(&gpu)).unwrap();
+            let mut cpu = words;
+            for _ in 0..2 {
+                t.square(&mut cpu, &t31, &t61).unwrap();
+            }
+            assert!(
+                got == cpu,
+                "p {p} ({}): GPU words differ from the twin",
+                mode.name()
+            );
         }
     }
 }
