@@ -1743,7 +1743,12 @@ fn the_default_engine_runs_three_rows_where_they_are_faster() {
         return;
     };
     let mut rng = XorShift64::new(31);
-    for (p, rows) in [(4_000_037u32, 1u32), (6_000_001, 1), (10_000_001, 3)] {
+    for (p, rows) in [
+        (3_000_017u32, 1u32),
+        (4_000_037, 1),
+        (6_000_001, 3),
+        (10_000_001, 3),
+    ] {
         for mode in Int64Mode::ALL {
             let mut engine =
                 pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode)).expect("engine");
