@@ -308,6 +308,15 @@ fn describe(info: &wgpu::AdapterInfo) -> String {
     )
 }
 
+/// A submission to the queue made by [`Gpu::submit_tracked`], to be waited for with
+/// [`Gpu::wait_submitted_async`].
+pub struct Submitted {
+    #[cfg(not(target_arch = "wasm32"))]
+    index: Option<wgpu::SubmissionIndex>,
+    #[cfg(target_arch = "wasm32")]
+    done: crate::signal::Receiver<()>,
+}
+
 impl Gpu {
     /// Opens the adapter chosen by `selector` (see [`AdapterSelector`]); the high-performance
     /// default when the selector is empty. Requests `Features::SUBGROUP` and `SHADER_INT64` when the
@@ -649,6 +658,48 @@ impl Gpu {
             let (tx, rx) = crate::signal::channel();
             self.queue.on_submitted_work_done(move || tx.send(()));
             rx.recv_or(|waker| self.unhealthy_waker(waker)).await?;
+            self.check_health()
+        }
+    }
+
+    /// Submits `commands` and returns a handle to wait for exactly that submission with
+    /// [`Gpu::wait_submitted_async`], while submissions made after it go on running. For keeping the
+    /// queue full: submit the next batch, then wait for the one before.
+    pub fn submit_tracked(&self, commands: wgpu::CommandBuffer) -> Submitted {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Submitted {
+                index: self.queue.submit([commands]),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.queue.submit([commands]);
+            let (tx, rx) = crate::signal::channel();
+            self.queue.on_submitted_work_done(move || tx.send(()));
+            Submitted { done: rx }
+        }
+    }
+
+    /// Resolves when `submitted` has finished, as [`Gpu::wait_async`] does for all the work so far
+    /// (the same timeout, device-loss and health handling), without waiting for submissions after it.
+    pub async fn wait_submitted_async(&self, submitted: Submitted) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.wait_polling(move |device, timeout| {
+                device.poll(wgpu::PollType::Wait {
+                    submission_index: submitted.index,
+                    timeout: Some(timeout),
+                })
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.check_health()?;
+            submitted
+                .done
+                .recv_or(|waker| self.unhealthy_waker(waker))
+                .await?;
             self.check_health()
         }
     }
