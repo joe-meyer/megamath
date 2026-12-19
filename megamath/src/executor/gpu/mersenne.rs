@@ -236,8 +236,8 @@ struct Plan {
     /// 1, or 3 for a transform of three rows ([`Ibdwt::rows`]).
     rows: u32,
     full_slot: (u64, u64),
-    /// The forward and inverse 3-point DFT across the rows ([`Stage::Dft3`]); three rows only.
-    dft_slots: [(u64, u64); 2],
+    /// The inverse 3-point DFT across the rows ([`Stage::Dft3`]); three rows only.
+    dft_slot: (u64, u64),
     pass_slots: Vec<(u64, u64)>,
     tail_slot: (u64, u64),
     chunk_slot: (u64, u64),
@@ -247,7 +247,7 @@ struct Plan {
 #[derive(Clone, Copy)]
 struct Grids {
     full: (u32, u32),
-    /// [`Stage::Dft3`]: a thread a column in each field.
+    /// [`Stage::Dft3`]: a word of a row an invocation, in each field.
     dft: (u32, u32),
     tiles: (u32, u32),
     /// One workgroup per tile, both fields in it ([`Stage::DitCarry`], [`Stage::DitCarry24`]).
@@ -306,28 +306,8 @@ impl Plan {
         }
     }
 
-    /// The 3-point DFT across the three rows of the field vectors `v31`, `v61` ([`Stage::Dft3`]),
-    /// `back` for the inverse one.
-    fn dft3(
-        &self,
-        device: &wgpu::Device,
-        b: &Buffers,
-        v31: &wgpu::Buffer,
-        v61: &wgpu::Buffer,
-        back: bool,
-    ) -> Recorded {
-        self.rec(
-            device,
-            &b.params,
-            Stage::Dft3,
-            &[v31, v61],
-            self.dft_slots[usize::from(back)],
-            self.grids.dft,
-        )
-    }
-
-    /// [`Stage::Load`] of `src` into the field vectors `v31`, `v61`, and with three rows the forward
-    /// 3-point DFT across them.
+    /// [`Stage::Load`] of `src` into the field vectors `v31`, `v61` (with three rows, the forward
+    /// 3-point DFT across them is in it).
     fn load(
         &self,
         device: &wgpu::Device,
@@ -336,18 +316,14 @@ impl Plan {
         v31: &wgpu::Buffer,
         v61: &wgpu::Buffer,
     ) -> Vec<Recorded> {
-        let mut steps = vec![self.rec(
+        vec![self.rec(
             device,
             &b.params,
             Stage::Load,
             &[src, v31, v61],
             self.full_slot,
             self.grids.full,
-        )];
-        if self.rows == 3 {
-            steps.push(self.dft3(device, b, v31, v61, false));
-        }
-        steps
+        )]
     }
 
     /// The forward passes before the tail on the field vectors `v31`, `v61`.
@@ -403,7 +379,14 @@ impl Plan {
             .map(dit)
             .collect();
         if self.rows == 3 {
-            steps.push(self.dft3(device, b, &b.f31, &b.f61, true));
+            steps.push(self.rec(
+                device,
+                &b.params,
+                Stage::Dft3,
+                &[&b.f31, &b.f61],
+                self.dft_slot,
+                self.grids.dft,
+            ));
         }
         steps.push(self.rec(
             device,
@@ -450,7 +433,7 @@ impl Plan {
         words: &wgpu::Buffer,
     ) -> (Vec<Recorded>, Vec<Recorded>) {
         let mut steps = Vec::new();
-        // One row folds the load into the first pass; three rows run the load, the 3-point DFT and
+        // One row folds the load into the first pass; three rows run the load (with the 3-point DFT) and
         // every pass one at a time.
         let folded = if self.rows == 1 {
             self.pass_slots.split_first()
@@ -655,8 +638,9 @@ impl MersenneEngine {
                     | Stage::DitCarry24
             )
         };
-        // Three rows run the passes one at a time: the 3-point DFT is not folded into the first and
-        // last passes (`DifLoad`, `DitCarry`) yet.
+        // Three rows run the passes one at a time: the 3-point DFT does not commute with them (its
+        // weights depend on the point's place in the row), so `DifLoad` (the load is `Load`'s, with the
+        // forward DFT) and `DitCarry` (`Dft3` comes before `Carry1`) are not used.
         let dit_carry = if passes.is_empty() || rows != 1 {
             None
         } else {
@@ -710,10 +694,11 @@ impl MersenneEngine {
             param_words.resize(param_words.len().div_ceil(stride) * stride, 0);
             (offset, PARAM_BYTES)
         };
-        let full_slot = slot(n, 0, 0);
-        // The 3-point DFT across the rows: a column of three points in each field, forward (m = 0)
-        // and inverse (m = 1).
-        let dft_slots = [slot(2 * row_points, 0, 0), slot(2 * row_points, 0, 1)];
+        // One invocation a word, or with three rows (`Load` has the forward 3-point DFT) a word of a
+        // row, for the word of each.
+        let full_slot = slot(n / rows as usize, 0, 0);
+        // The inverse 3-point DFT across the rows: a word of a row in each field.
+        let dft_slot = slot(2 * n / rows as usize, 0, 0);
         let pass_slots: Vec<(u64, u64)> = passes
             .iter()
             .map(|&(lo, m)| slot(points >> TAIL_LOG2B, lo, m))
@@ -839,13 +824,13 @@ impl MersenneEngine {
             dit_carry,
             dif_load,
             full_slot,
-            dft_slots,
+            dft_slot,
             pass_slots,
             tail_slot,
             chunk_slot,
             grids: Grids {
-                full: grid(n64),
-                dft: grid(2 * row_points as u64),
+                full: grid(n64 / u64::from(rows)),
+                dft: grid(2 * n64 / u64::from(rows)),
                 tiles: grid(((2 * points64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 tiles_once: grid((points64 >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 blocks: grid(2 * tail_groups as u64 * u64::from(WORKGROUP)),
