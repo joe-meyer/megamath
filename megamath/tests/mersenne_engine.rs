@@ -1204,7 +1204,9 @@ fn read_buffer(gpu: &Gpu, buffer: &wgpu::Buffer, bytes: u64) -> Vec<u32> {
 /// The stages that touch the words, on the lengths of three rows: [`Stage::Load`], then (with the
 /// scale a transform would have undone put back on the host) [`Stage::Carry1`] and [`Stage::Carry2`],
 /// against the CPU twin. The word boundaries `ceil(j p / n)`, the weights and the chunks' carries
-/// all depend on `n` here; the transform stages are not involved.
+/// all depend on `n` here; the transform stages are not involved. At three rows `Load` ends with the
+/// forward 3-point DFT across the rows and `Dft3` is the inverse one before `Carry1`, which with the
+/// rotation (a field multiplication, which commutes with them) between give back the words.
 ///
 /// Load multiplies word `j` by its weight, `2^(s_j e)`; carry pass 1 multiplies by the inverse
 /// weight and `2^-(log2n + 1)` (the scale of the inverse transform and the pairing), so rotating the
@@ -1263,7 +1265,7 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                     t.e(M61),
                     crt_inverse() as u32,
                     0,
-                    0,
+                    log2n - 1,
                     0,
                     0,
                 ];
@@ -1288,24 +1290,47 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                 };
                 gpu.queue.write_buffer(&words, 0, &encoded);
                 let on = |stage| (stage, mode, width, rows);
+                // One invocation a word of a row at three rows (the 3-point DFT is in Load).
+                let mut load_params = params;
+                load_params[0] = (n / rows as usize) as u32;
                 dispatch_stage(
                     &gpu,
                     on(Stage::Load),
-                    &params,
+                    &load_params,
                     &[&words, &f31, &f61],
-                    n as u64,
+                    u64::from(load_params[0]),
                 );
                 let l31 = read_buffer(&gpu, &f31, 4 * n as u64);
                 let l61 = read_buffer(&gpu, &f61, 8 * n as u64);
                 let mut r31 = Vec::with_capacity(n);
                 let mut r61 = Vec::with_capacity(n);
-                for (j, &w) in x.iter().enumerate() {
-                    let at = |f: megamath::arith::gfq::Mersenne| {
-                        f.shl(to_field(f, w), t.weight_shift(f, j))
-                    };
-                    assert_eq!(u64::from(l31[j]), at(M31), "{what}: weight 31 of word {j}");
+                // What Load gives: the weighted words, and with three rows the forward 3-point DFT
+                // across them (column word w of row i is at i 2^log2n + w, in the point w / 2 of
+                // the row, whose index mod 3 is (R i + w / 2) mod 3, R = 2^(log2n - 1)).
+                let expect = |f: megamath::arith::gfq::Mersenne| -> Vec<u64> {
+                    let at: Vec<u64> = (0..n)
+                        .map(|j| f.shl(to_field(f, x[j]), t.weight_shift(f, j)))
+                        .collect();
+                    if rows == 1 {
+                        return at;
+                    }
+                    let c = f.cube_root_of_unity();
+                    let pow = [1, c, f.mul(c, c)];
+                    (0..n)
+                        .map(|j| {
+                            let (o, w) = (j >> log2n, j & ((1 << log2n) - 1));
+                            (0..3usize).fold(0u64, |acc, k| {
+                                let t = ((1usize << (log2n - 1)) % 3 * k + (w >> 1)) % 3;
+                                f.add(acc, f.mul(at[(k << log2n) + w], pow[(o * t) % 3]))
+                            })
+                        })
+                        .collect()
+                };
+                let (e31, e61) = (expect(M31), expect(M61));
+                for j in 0..n {
+                    assert_eq!(u64::from(l31[j]), e31[j], "{what}: Load 31 of word {j}");
                     let got = u64::from(l61[2 * j]) | (u64::from(l61[2 * j + 1]) << 32);
-                    assert_eq!(got, at(M61), "{what}: weight 61 of word {j}");
+                    assert_eq!(got, e61[j], "{what}: Load 61 of word {j}");
                     // What the transform would have scaled by, put back.
                     r31.push(M31.shl(l31[j] as u64, (log2n + 1) % 31));
                     r61.push(M61.shl(got, (log2n + 1) % 61));
@@ -1314,6 +1339,18 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                 let up61: Vec<u8> = r61.iter().flat_map(|v| v.to_le_bytes()).collect();
                 gpu.queue.write_buffer(&f31, 0, &up31);
                 gpu.queue.write_buffer(&f61, 0, &up61);
+                if rows == 3 {
+                    // The inverse 3-point DFT across the rows, which Carry1 follows.
+                    let mut dft_params = params;
+                    dft_params[0] = (2 * n / rows as usize) as u32;
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::Dft3),
+                        &dft_params,
+                        &[&f31, &f61],
+                        u64::from(dft_params[0]),
+                    );
+                }
                 dispatch_stage(
                     &gpu,
                     on(Stage::Carry1),
@@ -1327,7 +1364,7 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                         params[6],
                         params[7],
                         0,
-                        0,
+                        log2n - 1,
                         0,
                         0,
                     ],
@@ -1347,7 +1384,7 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                         params[6],
                         params[7],
                         0,
-                        0,
+                        log2n - 1,
                         0,
                         0,
                     ],
