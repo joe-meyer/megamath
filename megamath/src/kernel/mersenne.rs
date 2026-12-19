@@ -684,6 +684,13 @@ pub enum Stage {
     /// forward one is in [`Stage::Load`]. `count = 2 * 2R` invocations, a word of a row each, the first
     /// `2R` in GF(M31^2). Bindings: `f31`, `f61`.
     Dft3,
+    /// [`Stage::Dft3`] and [`Stage::Carry1`] in one pass, for three rows of at least
+    /// [`DFT3_CARRY_WORDS`] words each: a workgroup takes that many words of each row at the same
+    /// place (coalesced reads of both fields), runs the inverse 3-point DFT on them into workgroup
+    /// memory (nothing is written back), and then each of its invocations runs carry pass 1 of one
+    /// chunk of those words, as `Carry1` does. `count = groups` workgroups, [`DFT3_CARRY_WORKGROUP`]
+    /// invocations each. Bindings as `Carry1`: `f31` (read), `f61` (read), `words`, `carries`.
+    Dft3Carry,
     /// Carry pass 2, per chunk; sets `flag[0]` when a carry runs past its chunk, and zeroes the carry
     /// it took, so the words are settled and the carries all zero after it. `count = chunks`.
     /// Bindings: `words`, `carries`, `flag`.
@@ -693,7 +700,7 @@ pub enum Stage {
 impl Stage {
     /// Every stage: those one squaring uses, in the order it first uses them, then the two only a
     /// multiply uses.
-    pub const ALL: [Stage; 13] = [
+    pub const ALL: [Stage; 14] = [
         Stage::Load,
         Stage::DifLoad,
         Stage::DifLoad24,
@@ -707,6 +714,7 @@ impl Stage {
         Stage::TailFwd,
         Stage::TailMul,
         Stage::Dft3,
+        Stage::Dft3Carry,
     ];
 
     /// A short name for labels and messages.
@@ -723,6 +731,7 @@ impl Stage {
             Stage::Carry1 => "mersenne carry1",
             Stage::Carry2 => "mersenne carry2",
             Stage::Dft3 => "mersenne dft3",
+            Stage::Dft3Carry => "mersenne dft3 carry",
             Stage::TailFwd => "mersenne tail forward",
             Stage::TailMul => "mersenne tail multiply",
         }
@@ -741,6 +750,7 @@ impl Stage {
                 | Stage::Dit
                 | Stage::DitCarry
                 | Stage::DitCarry24
+                | Stage::Dft3Carry
                 | Stage::Tail
                 | Stage::TailFwd
                 | Stage::TailMul
@@ -763,7 +773,7 @@ impl Stage {
             Stage::DitCarry | Stage::DitCarry24 => {
                 &["data31", "tab31", "data61", "tab61", "words", "carries"]
             }
-            Stage::Carry1 => &["f31", "f61", "words", "carries"],
+            Stage::Carry1 | Stage::Dft3Carry => &["f31", "f61", "words", "carries"],
             Stage::Carry2 => &["words", "carries", "flag"],
             Stage::Dft3 => &["f31", "f61"],
         }
@@ -794,7 +804,6 @@ impl Stage {
     }
 
     fn source_text(self, mode: Int64Mode, words: WordWidth) -> String {
-        let emulated = mode == Int64Mode::Emulated;
         let w61 = word61(mode);
         let wide = words == WordWidth::Wide;
         let forms = Words::new(mode, words);
@@ -822,48 +831,8 @@ impl Stage {
             Stage::Tail => return tail(Middle::Square, mode),
             Stage::TailFwd => return tail(Middle::None, mode),
             Stage::TailMul => return tail(Middle::Product, mode),
-            Stage::Carry1 if emulated => (
-                "@group(0) @binding(1) var<storage, read> f31: array<u32>;
-@group(0) @binding(2) var<storage, read> f61: array<W>;
-@group(0) @binding(3) var<storage, read_write> words: array<i32>;
-@group(0) @binding(4) var<storage, read_write> carries: array<W>;"
-                    .to_string(),
-                format!(
-                    "    let j0 = i * {CARRY_CHUNK}u;
-    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
-    var carry = W(0u, 0u);
-    for (var j = j0; j < j1; j = j + 1u) {{
-        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
-        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
-        let v = crt(r31, r61);
-        let sp = split(v.hi, wadd(v.lo, carry), bits(j));
-        words[j] = sp.d;
-        carry = sp.carry;
-    }}
-    carries[i] = carry;"
-                ),
-            ),
-            Stage::Carry1 => (
-                "@group(0) @binding(1) var<storage, read> f31: array<u32>;
-@group(0) @binding(2) var<storage, read> f61: array<u64>;
-@group(0) @binding(3) var<storage, read_write> words: array<i32>;
-@group(0) @binding(4) var<storage, read_write> carries: array<i64>;"
-                    .to_string(),
-                format!(
-                    "    let j0 = i * {CARRY_CHUNK}u;
-    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
-    var carry = i64(0);
-    for (var j = j0; j < j1; j = j + 1u) {{
-        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
-        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
-        let v = crt(r31, r61);
-        let sp = split(v.hi, v.lo + carry, bits(j));
-        words[j] = sp.d;
-        carry = sp.carry;
-    }}
-    carries[i] = carry;"
-                ),
-            ),
+            Stage::Carry1 => carry1(mode),
+            Stage::Dft3Carry => return dft3_carry(mode, wide),
         };
         format!(
             "{prefix}
@@ -1175,6 +1144,125 @@ fn carry2(w: &Words) -> (String, String) {
             nonzero = w.nonzero("carry"),
             carried = w.carried("words[j]", "j"),
         ),
+    )
+}
+
+/// The declarations and body of [`Stage::Carry1`] for narrow (`i32`) words.
+fn carry1(mode: Int64Mode) -> (String, String) {
+    let emulated = mode == Int64Mode::Emulated;
+    let (f61, carry, zero, add, split) = if emulated {
+        ("W", "W", "W(0u, 0u)", "wadd(v.lo, carry)", "split")
+    } else {
+        ("u64", "i64", "i64(0)", "v.lo + carry", "split")
+    };
+    (
+        format!(
+            "@group(0) @binding(1) var<storage, read> f31: array<u32>;
+@group(0) @binding(2) var<storage, read> f61: array<{f61}>;
+@group(0) @binding(3) var<storage, read_write> words: array<i32>;
+@group(0) @binding(4) var<storage, read_write> carries: array<{carry}>;"
+        ),
+        format!(
+            "    let j0 = i * {CARRY_CHUNK}u;
+    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
+    var carry = {zero};
+    for (var j = j0; j < j1; j = j + 1u) {{
+        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
+        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
+        let v = crt(r31, r61);
+        let sp = {split}(v.hi, {add}, bits(j));
+        words[j] = sp.d;
+        carry = sp.carry;
+    }}
+    carries[i] = carry;"
+        ),
+    )
+}
+
+/// Words of each row a workgroup of [`Stage::Dft3Carry`] takes.
+pub const DFT3_CARRY_WORDS: u32 = 256;
+
+/// Invocations a workgroup of [`Stage::Dft3Carry`] has, [`WORKGROUP`] like most stages: one a word of
+/// the DFT and, of those, one a chunk of the `3 * DFT3_CARRY_WORDS` words it holds (48) for the carry.
+pub const DFT3_CARRY_WORKGROUP: u32 = 256;
+
+/// [`Stage::Dft3Carry`]: the inverse 3-point DFT ([`dft3`]) of [`DFT3_CARRY_WORDS`] words of each
+/// row at the same place, into workgroup memory, and carry pass 1 ([`carry1`] or [`wide_carry1`]) of
+/// each chunk of them from there. Each chunk of 16 words sits in 17 slots (one spare, so the
+/// invocations, a chunk apart, fall in different banks).
+fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
+    let ty61 = word61(mode);
+    let (decls, body) = if wide {
+        wide_carry1(mode)
+    } else {
+        carry1(mode)
+    };
+    let l = DFT3_CARRY_WORDS;
+    let chunk = CARRY_CHUNK as u32;
+    let chunks = 3 * l / chunk;
+    let slots = chunks * (chunk + 1);
+    let body = body
+        .replace("f31[j]", "s31[lj0 + j - j0]")
+        .replace("f61[j]", "s61[lj0 + j - j0]");
+    let mut fill = String::new();
+    for q in ["31", "61"] {
+        fill.push_str(&format!(
+            "
+// Word w of the rows of field {q}, inverse DFT'd into the tile (see `dft3_{q}`'s twin in Stage::Dft3).
+fn dft3_tile_{q}(w: u32, e: u32) {{
+    let step = 2u << prm.lp;
+    let t0 = (1u << prm.lp) % 3u;
+    let r = (w >> 1u) % 3u;
+    let x0 = f{q}[w];
+    let x1 = f{q}[step + w];
+    let x2 = f{q}[2u * step + w];
+    for (var o = 0u; o < 3u; o = o + 1u) {{
+        let t = (t0 * o + r) % 3u;
+        var out = mul{q}(add{q}(add{q}(x0, x1), x2), bw{q}(0u));
+        if (t != 0u) {{
+            var a = sub{q}(x0, x1);
+            var b = sub{q}(x2, x1);
+            if (t == 2u) {{ a = sub{q}(x0, x2); b = sub{q}(x1, x2); }}
+            out = add{q}(mul{q}(a, bw{q}(0u)), mul{q}(b, bw{q}(1u)));
+        }}
+        s{q}[slot_of(o, e)] = out;
+    }}
+}}
+"
+        ));
+    }
+    format!(
+        "{prefix}{decls}
+var<workgroup> s31: array<u32, {slots}>;
+var<workgroup> s61: array<{ty61}, {slots}>;
+
+// Where word `e` of row `o` of the group's words sits in the tile: chunk `16 o + e / 16`, 17 slots each.
+fn slot_of(o: u32, e: u32) -> u32 {{ return (o * {per_row}u + (e >> 4u)) * {stride}u + (e & 15u); }}
+{fill}
+@compute @workgroup_size({DFT3_CARRY_WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= prm.count) {{ return; }}
+    let step = 2u << prm.lp;
+    let w0 = g * {l}u;
+    // The DFT of the group's words: the first 2R words are field 31's, the rest field 61's, as in Dft3.
+    for (var e = lid; e < {l}u; e = e + {DFT3_CARRY_WORKGROUP}u) {{
+        dft3_tile_31(w0 + e, e);
+        dft3_tile_61(w0 + e, e);
+    }}
+    workgroupBarrier();
+    if (lid < {chunks}u) {{
+        let o = lid / {per_row}u;
+        let lj0 = lid * {stride}u;
+        let i = (o * step + w0 + (lid % {per_row}u) * {CARRY_CHUNK}u) / {CARRY_CHUNK}u;
+{body}
+    }}
+}}
+",
+        prefix = prefix(mode),
+        per_row = l / chunk,
+        stride = chunk + 1,
     )
 }
 
@@ -3049,6 +3137,36 @@ mod tests {
     }
 
     #[test]
+    fn the_dft3_carry_tile_fits_the_default_workgroup_memory() {
+        // 3 DFT3_CARRY_WORDS words a field, in chunks of CARRY_CHUNK words with one spare slot each.
+        let chunks = 3 * u64::from(DFT3_CARRY_WORDS) / CARRY_CHUNK as u64;
+        let slots = chunks * (CARRY_CHUNK as u64 + 1);
+        assert!(
+            12 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size)
+        );
+        assert!(chunks <= u64::from(DFT3_CARRY_WORKGROUP));
+        for mode in Int64Mode::ALL {
+            // The carry reads the tile, not the field vectors (its text comes from Carry1's).
+            for width in [NARROW, WordWidth::Wide] {
+                let src = Stage::Dft3Carry.source_rows(mode, width, 3);
+                assert!(src.contains("s31[lj0 + j - j0]") && src.contains("s61[lj0 + j - j0]"));
+                assert!(!src.contains("f31[j]") && !src.contains("f61[j]"));
+            }
+            let src = Stage::Dft3Carry.source_rows(mode, NARROW, 3);
+            assert!(
+                src.contains(&format!("array<u32, {slots}>")),
+                "{}",
+                mode.name()
+            );
+            assert!(
+                src.contains(&format!("@workgroup_size({DFT3_CARRY_WORKGROUP})")),
+                "{}",
+                mode.name()
+            );
+        }
+    }
+
+    #[test]
     fn only_the_word_stages_depend_on_the_word_width() {
         for (stage, mode) in Stage::ALL
             .into_iter()
@@ -3066,6 +3184,7 @@ mod tests {
                     | Stage::DitCarry
                     | Stage::DitCarry24
                     | Stage::Carry1
+                    | Stage::Dft3Carry
                     | Stage::Carry2
             );
             assert_eq!(
@@ -3084,6 +3203,7 @@ mod tests {
                     | Stage::DitCarry
                     | Stage::DitCarry24
                     | Stage::Carry1
+                    | Stage::Dft3Carry
                     | Stage::Carry2
             ) {
                 assert!(wide.contains("splitw"));

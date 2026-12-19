@@ -54,12 +54,6 @@ pub const MAX_WORD_BITS: u32 = 44;
 /// shorter three-row length (3 * 2^16 words, to 7.27M) is not shorter by enough to pay.
 pub const THREE_ROW_MIN_P: u32 = 10_000_000;
 
-/// The most `log2n` of a three-row transform with wide words that [`Ibdwt::fastest`] still uses: at
-/// 3 * 2^19 words (35 bits a word, 55M) a squaring took 13% less than the power of two on an RTX 4070
-/// Laptop, at 3 * 2^20 (34 bits, 108M) 3% more, at 3 * 2^21 (32 bits, 200M) 3.5% more and at 3 * 2^22
-/// (33 bits, 420M) 1% more.
-pub const WIDE_THREE_ROW_MAX_LOG2N: u32 = 19;
-
 /// The largest exponent `p` a transform of `2^log2n` words takes: `(91 - log2n) 2^(log2n - 1)`, so
 /// `2p / n <= 91 - log2n` (35.5 bits a word on average at 2^20, 33.5 at 2^24), and at most
 /// [`MAX_WORD_BITS`] bits a word (which binds only at 2^2 and 2^3 words).
@@ -229,17 +223,14 @@ impl Ibdwt {
     }
 
     /// The transform the GPU engine runs for `2^p - 1` (`p >= 64`): [`Ibdwt::shortest`] where three
-    /// rows are measured to be faster than the power of two, else [`Ibdwt::new`]. That is from
-    /// [`THREE_ROW_MIN_P`] up, except for wide (64-bit) words in more than
-    /// 3 * 2^[`WIDE_THREE_ROW_MAX_LOG2N`] of them, which cost the three-row transform its lead. On an
-    /// RTX 4070 Laptop a squaring takes 10 to 18% less from 10M to 97M (14M to 55M with words of 35
-    /// bits too), 6.6% less at 150M and 6.1% less at 290M to 360M
+    /// rows are measured to be faster than the power of two, else [`Ibdwt::new`]: from
+    /// [`THREE_ROW_MIN_P`] up, and with the power of two where it is the shorter. On an RTX 4070 Laptop
+    /// a squaring takes 2 to 21% less from 10M to 420M (the least at 108M, with wide, 64-bit words)
     /// (`docs/results/2026-12-19-mersenne-three-row-default.md`).
     pub fn fastest(p: u32) -> Result<Ibdwt, String> {
         let t = Ibdwt::shortest(p)?;
-        let slow_wide = t.word_width() == WordWidth::Wide && t.log2n() > WIDE_THREE_ROW_MAX_LOG2N;
         if t.rows() == 3
-            && (p < THREE_ROW_MIN_P || slow_wide)
+            && p < THREE_ROW_MIN_P
             && let Ok(power) = Ibdwt::new(p)
         {
             return Ok(power);
