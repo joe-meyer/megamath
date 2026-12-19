@@ -464,8 +464,8 @@ fn three_row_lengths_follow_the_rules() {
     assert!(t.square_unpacked(&mut vec![0; t.n()]).is_err());
 }
 
-/// The transform the GPU engine runs: three rows from 10M, where they are the shorter, the power of two
-/// everywhere else.
+/// The transform the GPU engine runs: three rows from 4M, where they are the shorter, the power of two
+/// everywhere else (three rows are the shorter from 2.46M to 3.69M too, and slower there).
 #[test]
 fn the_engine_runs_three_rows_where_they_are_faster() {
     let shape = |p: u32| {
@@ -473,15 +473,19 @@ fn the_engine_runs_three_rows_where_they_are_faster() {
         (t.rows(), t.log2n())
     };
     for p in [
-        89u32, 521, 86_243, 1_257_787, 3_000_000, 5_000_000, 7_000_000, 9_999_999,
+        89u32, 521, 86_243, 1_257_787, 3_000_000, 3_689_999, 4_500_000, 4_830_000, 7_500_000,
+        9_560_000,
     ] {
         assert_eq!(shape(p), (1, Ibdwt::new(p).unwrap().log2n()), "p {p}");
     }
     assert_eq!(
-        shape(10_000_000),
-        (3, 17),
+        shape(4_850_000),
+        (3, 16),
         "the first exponent with three rows"
     );
+    assert_eq!(shape(7_200_000), (3, 16));
+    assert_eq!(shape(9_580_000), (3, 17));
+    assert_eq!(shape(10_000_000), (3, 17));
     assert_eq!(shape(28_000_000), (3, 18), "wide words, a small transform");
     assert_eq!(shape(40_000_000), (3, 19));
     assert_eq!(shape(55_000_000), (3, 19), "wide words");

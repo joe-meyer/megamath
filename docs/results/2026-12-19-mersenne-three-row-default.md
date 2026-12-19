@@ -12,7 +12,7 @@ fused inverse DFT and carry pass of `2026-12-19-mersenne-three-row-fused-carry.m
 3 * 2^20 or more words were left out: the table below, +3.0% at 108M, +3.5% at 200M, +0.9% at 420M; with
 it three rows win there too.)
 
-Everything else, including every exponent under 10M, runs the same transform as before.
+Everything else, including every exponent under 10M, runs the same transform as before. (The threshold is 4M in `2026-12-19-mersenne-three-rows-from-4m.md`.)
 
 ## Longer submissions
 

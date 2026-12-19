@@ -49,10 +49,13 @@ pub const MIN_BITS: u32 = 8;
 /// `|d| <= 2^43`.
 pub const MAX_WORD_BITS: u32 = 44;
 
-/// The smallest exponent for which [`Ibdwt::fastest`] uses three rows: measured 14% faster than the
-/// power of two at 10M on an RTX 4070 Laptop, 4% at 5M and not at all (0.2%) at 7M. Below 9.57M the
-/// shorter three-row length (3 * 2^16 words, to 7.27M) is not shorter by enough to pay.
-pub const THREE_ROW_MIN_P: u32 = 10_000_000;
+/// The smallest exponent for which [`Ibdwt::fastest`] uses three rows. [`Ibdwt::shortest`] picks them
+/// from 2.46M to 3.69M (3 * 2^15 words, 4.6% slower than the power of two at 3M on an RTX 4070
+/// Laptop: at that size a squaring is about the cost of its dispatches), then from 4.85M to 7.27M
+/// (3 * 2^16 words, 2 to 4% faster at 5M to 7M) and from 9.57M (3 * 2^17 and longer, 7 to 8% faster at
+/// 10M); in between the power of two is the shorter. Any value from 3.69M to 4.85M gives the same
+/// lengths.
+pub const THREE_ROW_MIN_P: u32 = 4_000_000;
 
 /// The largest exponent `p` a transform of `2^log2n` words takes: `(91 - log2n) 2^(log2n - 1)`, so
 /// `2p / n <= 91 - log2n` (35.5 bits a word on average at 2^20, 33.5 at 2^24), and at most
@@ -225,7 +228,7 @@ impl Ibdwt {
     /// The transform the GPU engine runs for `2^p - 1` (`p >= 64`): [`Ibdwt::shortest`] where three
     /// rows are measured to be faster than the power of two, else [`Ibdwt::new`]: from
     /// [`THREE_ROW_MIN_P`] up, and with the power of two where it is the shorter. On an RTX 4070 Laptop
-    /// a squaring takes 2 to 21% less from 10M to 420M (the least at 108M, with wide, 64-bit words)
+    /// a squaring takes 2 to 21% less from 4.85M to 420M (the least at 5M to 7M and at 108M)
     /// (`docs/results/2026-12-19-mersenne-three-row-default.md`).
     pub fn fastest(p: u32) -> Result<Ibdwt, String> {
         let t = Ibdwt::shortest(p)?;
