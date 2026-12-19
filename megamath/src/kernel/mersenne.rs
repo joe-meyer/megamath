@@ -130,6 +130,12 @@ const M31: u32 = 0x7fffffffu;
 struct C31 { re: u32, im: u32 }
 struct C61 { re: u64, im: u64 }
 
+// A point as stored (re, then im), read or written in one access.
+fn ld31(v: vec2<u32>) -> C31 { return C31(v.x, v.y); }
+fn st31(c: C31) -> vec2<u32> { return vec2<u32>(c.re, c.im); }
+fn ld61(v: vec2<u64>) -> C61 { return C61(v.x, v.y); }
+fn st61(c: C61) -> vec2<u64> { return vec2<u64>(c.re, c.im); }
+
 // GF(M31): values in 0..M31. Products are below 2^62, so one fold and one conditional subtraction.
 fn add31(a: u32, b: u32) -> u32 { let s = a + b; return select(s, s - M31, s >= M31); }
 fn sub31(a: u32, b: u32) -> u32 { return select(a - b, a + M31 - b, a < b); }
@@ -317,6 +323,12 @@ const FIELD_WGSL_EMULATED: &str = "
 const M31: u32 = 0x7fffffffu;
 struct C31 { re: u32, im: u32 }
 struct C61 { re: W, im: W }
+
+// A point as stored (re, then im, each low word first), read or written in one access.
+fn ld31(v: vec2<u32>) -> C31 { return C31(v.x, v.y); }
+fn st31(c: C31) -> vec2<u32> { return vec2<u32>(c.re, c.im); }
+fn ld61(v: vec4<u32>) -> C61 { return C61(v.xy, v.zw); }
+fn st61(c: C61) -> vec4<u32> { return vec4<u32>(c.re, c.im); }
 
 // GF(M31): as FIELD_WGSL. t < 2^62, so t >> 31 fits a u32.
 fn add31(a: u32, b: u32) -> u32 { let s = a + b; return select(s, s - M31, s >= M31); }
@@ -599,6 +611,22 @@ fn word61(mode: Int64Mode) -> &'static str {
     match mode {
         Int64Mode::Native => "u64",
         Int64Mode::Emulated => "W",
+    }
+}
+
+/// The WGSL type of one GF(M31^2) point in a storage array (re, then im), read and written whole
+/// (`ld31`, `st31`): one 8-byte access a point instead of two 4-byte ones.
+fn point31() -> &'static str {
+    "vec2<u32>"
+}
+
+/// The WGSL type of one GF(M61^2) point in a storage array in `mode` (re, then im, each low word
+/// first), read and written whole (`ld61`, `st61`): one 16-byte access a point instead of two 8-byte
+/// ones. The bytes are those of two `word61` values, so the buffers are laid out as before.
+fn point61(mode: Int64Mode) -> &'static str {
+    match mode {
+        Int64Mode::Native => "vec2<u64>",
+        Int64Mode::Emulated => "vec4<u32>",
     }
 }
 
@@ -1325,7 +1353,7 @@ enum Middle {
 /// barrier).
 fn tail(middle: Middle, mode: Int64Mode) -> String {
     let mut fields = String::new();
-    for (q, word) in [("31", "u32"), ("61", word61(mode))] {
+    for (q, word) in [("31", point31()), ("61", point61(mode))] {
         // Bindings in `Stage::bindings()` order: GF(M31^2)'s, then GF(M61^2)'s, then the operands.
         let (decls, inner) = match middle {
             Middle::None => {
@@ -1349,7 +1377,7 @@ fn tail(middle: Middle, mode: Int64Mode) -> String {
 // Entry i of the inverse table's compact tail part (`ftw{q}`).
 fn itw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
-    return C{q}(inv{q}[2u * t], inv{q}[2u * t + 1u]);
+    return ld{q}(inv{q}[t]);
 }}",
                     b1 = b0 + 1,
                     b2 = b0 + 2
@@ -1365,7 +1393,7 @@ fn itw{q}(i: u32) -> C{q} {{
 fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
     let b = 1u << lb;
     let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
-    return C{q}(other{q}[2u * i], other{q}[2u * i + 1u]);
+    return ld{q}(other{q}[i]);
 }}",
                         b = if q == "31" { 7 } else { 8 }
                     ));
@@ -1519,7 +1547,7 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
 // few KiB read densely, where the powers' own entries lie 2^(lp - s) apart, a cache line each.
 fn ftw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
-    return C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
+    return ld{q}(fwd{q}[t]);
 }}
 
 // The pointwise twiddle of row `row` of three (ROWS): c^row times the row's table entry, a real constant
@@ -1534,7 +1562,7 @@ fn rscale{q}(row: u32, w: C{q}) -> C{q} {{
 fn tw{q}(j: u32) -> C{q} {{
     let half = 1u << (prm.lp - 1u);
     let t = j & (half - 1u);
-    let w = C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
+    let w = ld{q}(fwd{q}[t]);
     if (j >= half) {{ return cneg{q}(w); }}
     return w;
 }}
@@ -1571,7 +1599,7 @@ fn tail{q}(gw: u32, lid: u32) {{
     let size = select(b, 2u * b, lnb > 0u);
     for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
         let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
-        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
+        put{q}(e, ld{q}(data{q}[i]));
     }}
     workgroupBarrier();
     // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1, two stages
@@ -1664,8 +1692,7 @@ fn tail{q}(gw: u32, lid: u32) {{
     for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
         let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
         let c = get{q}(e);
-        data{q}[2u * i] = c.re;
-        data{q}[2u * i + 1u] = c.im;
+        data{q}[i] = st{q}(c);
     }}
 }}
 "
@@ -1837,7 +1864,7 @@ fn head_groups(q: &str, dit: bool, index: &str, lane: &str, powers: Powers) -> (
             {{
                 let jr = ({jj}u << (sl - 1u)) + jl;
                 {index}
-                w{jj} = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+                w{jj} = ld{q}(tab{q}[t]);
             }}"
                 ));
             }
@@ -1943,7 +1970,7 @@ fn radix4_group(q: &str, dit: bool, index: &str, powers: Powers) -> String {
             let hr = 1u << (st - 1u);
             let jr = {jr};
             {index}
-            {name} = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+            {name} = ld{q}(tab{q}[t]);
         }}"
         )
     };
@@ -1968,7 +1995,7 @@ fn radix4_group(q: &str, dit: bool, index: &str, powers: Powers) -> String {
             let c0 = j3w & ((1u << lo) - 1u);
             let x = 0u;
             {index}
-            wc = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+            wc = ld{q}(tab{q}[t]);
         }}",
             tw("wb", "sl", "jl", declare)
         )
@@ -2122,7 +2149,7 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
             weigh = w.weigh(),
         ));
     }
-    for (q, word, b0) in [("31", "u32", 1), ("61", word61(mode), 3)] {
+    for (q, word, b0) in [("31", point31(), 1), ("61", point61(mode), 3)] {
         let b0 = if load { b0 + 3 } else { b0 };
         let (group_fns, pick) = head_groups(q, dit, index, "lid", Powers::Read);
         let run = head_run(dit, &pick);
@@ -2175,7 +2202,7 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
                 "
     for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
         let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
-        put{q}(e, C{q}(data{q}[2u * i], data{q}[2u * i + 1u]));
+        put{q}(e, ld{q}(data{q}[i]));
     }}",
                 points = 1u32 << TAIL_LOG2B,
             )
@@ -2186,8 +2213,7 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
     for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
         let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
         let c = get{q}(e);
-        data{q}[2u * i] = c.re;
-        data{q}[2u * i + 1u] = c.im;
+        data{q}[i] = st{q}(c);
     }}",
                 points = 1u32 << TAIL_LOG2B,
             )
@@ -2349,7 +2375,7 @@ pub const TWO_FIELD_TILE_BYTES: u32 = 24 << TAIL_LOG2B;
 /// so both passes run in parallel, half the invocations in each field.
 fn dit_carry24(w: &Words) -> String {
     let mode = w.mode;
-    let w61 = word61(mode);
+    let p61 = point61(mode);
     // One tile per field: 2 u32 a GF(M31^2) point, 4 a GF(M61^2) point.
     let tiles = format!(
         "
@@ -2370,10 +2396,10 @@ var<workgroup> t61: array<u32, {w61}>;{access}",
     );
     format!(
         "{prefix}{tiles}
-@group(0) @binding(1) var<storage, read> data31: array<u32>;
-@group(0) @binding(2) var<storage, read> tab31: array<u32>;
-@group(0) @binding(3) var<storage, read> data61: array<{w61}>;
-@group(0) @binding(4) var<storage, read> tab61: array<{w61}>;
+@group(0) @binding(1) var<storage, read> data31: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> tab31: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> data61: array<{p61}>;
+@group(0) @binding(4) var<storage, read> tab61: array<{p61}>;
 @group(0) @binding(5) var<storage, read_write> words: array<{word}>;
 @group(0) @binding(6) var<storage, read_write> carries: array<{carry}>;
 {split}
@@ -2396,9 +2422,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     for (var e = l; e < {points}u; e = e + {WORKGROUP}u) {{
         let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
         if (in61) {{
-            put61(e, C61(data61[2u * i], data61[2u * i + 1u]));
+            put61(e, ld61(data61[i]));
         }} else {{
-            put31(e, C31(data31[2u * i], data31[2u * i + 1u]));
+            put31(e, ld31(data31[i]));
         }}
     }}
     workgroupBarrier();
@@ -2418,7 +2444,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 /// fields' passes run in parallel, half the invocations in each.
 fn dif_load24(w: &Words) -> String {
     let mode = w.mode;
-    let w61 = word61(mode);
+    let p61 = point61(mode);
     let tiles = format!(
         "
 var<workgroup> t31: array<u32, {w31}>;
@@ -2440,10 +2466,10 @@ var<workgroup> t61: array<u32, {w61n}>;{access}",
 @group(0) @binding(1) var<storage, read> words: array<{word}>;
 @group(0) @binding(2) var<storage, read> carries: array<{carry}>;
 @group(0) @binding(3) var<storage, read_write> flag: array<u32>;
-@group(0) @binding(4) var<storage, read_write> data31: array<u32>;
-@group(0) @binding(5) var<storage, read> tab31: array<u32>;
-@group(0) @binding(6) var<storage, read_write> data61: array<{w61}>;
-@group(0) @binding(7) var<storage, read> tab61: array<{w61}>;
+@group(0) @binding(4) var<storage, read_write> data31: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read> tab31: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> data61: array<{p61}>;
+@group(0) @binding(7) var<storage, read> tab61: array<{p61}>;
 {split}{weigh}
 {fns31}{fns61}
 // Tile g as in Stage::DifLoad, in both fields at once: invocations below {WORKGROUP} in GF(M31^2), the
@@ -2506,12 +2532,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
         if (in61) {{
             let c = get61(e);
-            data61[2u * i] = c.re;
-            data61[2u * i + 1u] = c.im;
+            data61[i] = st61(c);
         }} else {{
             let c = get31(e);
-            data31[2u * i] = c.re;
-            data31[2u * i + 1u] = c.im;
+            data31[i] = st31(c);
         }}
     }}
 }}
