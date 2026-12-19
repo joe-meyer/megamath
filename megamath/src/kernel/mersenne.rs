@@ -156,11 +156,15 @@ fn cmul31(a: C31, b: C31) -> C31 {
 }
 fn csq31(a: C31) -> C31 { return C31(mul31(add31(a.re, a.im), sub31(a.re, a.im)), shl31(mul31(a.re, a.im), 1u)); }
 
-// GF(M61): values in 0..M61 as u64. WGSL has no 64 x 64 -> 128 multiply: four 32 x 32 products, with
-// 2^61 = 1 and 2^64 = 8 (mod M61). mul61 takes a, b < 2^62 (a sum of two values, unreduced): then
-// a1, b1 < 2^30, p11 2^3 < 2^63, mid < 2^63, and s < 2^63 + 2^61 + 2^61 + 2^34 < 2^64; red61 of any
-// u64 is below M61 (s & M61 + s >> 61 < 2^61 + 8 < 2 M61). The same holds for a < 2^63 when b < 2^61
-// (a1 < 2^31, b1 < 2^29: p11 2^3 < 2^63, mid < 2^63 + 2^61, s < 2^63 + 2^62 + 2^35); lcmul61 uses that.
+// GF(M61): values in 0..M61 as u64. WGSL has no 64 x 64 -> 128 multiply: four 32 x 32 products of the
+// halves, with 2^61 = 1 and 2^64 = 8 (mod M61). The high half of p00 joins the middle products, so
+// a b = p11 2^64 + mid 2^32 + (p00 mod 2^32), and mid 2^32 = (mid >> 29) 2^61 + (mid mod 2^29) 2^32:
+// s = 8 p11 + (mid >> 29) + ((mid mod 2^29) 2^32 | p00 mod 2^32), the last term two halves side by side
+// (no add, and no reduction of p00). mul61 takes a, b < 2^62 (a sum of two values, unreduced): then
+// a1, b1 < 2^30, 8 p11 < 2^63, mid < 2^63 + 2^32, and s < 2^63 + 2^35 + 2^61 < 2^64; red61 of any u64
+// is below M61 (s & M61 + s >> 61 < 2^61 + 8 < 2 M61). The same holds for a < 2^63 when b < 2^61
+// (a1 < 2^31, b1 < 2^29: 8 p11 < 2^63, mid < 2^63 + 2^61 + 2^32, s < 2^63 + 2^35 + 2^61); lcmul61 uses
+// that.
 fn m61() -> u64 { return (u64(1u) << 61u) - u64(1u); }
 fn red61(s: u64) -> u64 { let m = m61(); let t = (s & m) + (s >> 61u); return select(t, t - m, t >= m); }
 // add61 takes reduced values (every helper here returns them): a + b < 2 M61, one conditional subtraction.
@@ -182,9 +186,9 @@ fn mul61(a: u64, b: u64) -> u64 {
     let b0 = b & low;
     let b1 = b >> 32u;
     let p00 = a0 * b0;
-    let mid = a0 * b1 + a1 * b0;
+    let mid = a0 * b1 + a1 * b0 + (p00 >> 32u);
     let p11 = a1 * b1;
-    let s = (p11 << 3u) + (mid >> 29u) + ((mid & u64(0x1fffffffu)) << 32u) + red61(p00);
+    let s = (p11 << 3u) + (mid >> 29u) + (((mid & u64(0x1fffffffu)) << 32u) | (p00 & low));
     return red61(s);
 }
 fn shl61(a: u64, k: u32) -> u64 {
@@ -367,9 +371,9 @@ fn lneg2m61(a: W) -> W { return wsub(wadd(m61(), m61()), a); }
 fn lfold61(a: W) -> W { return wadd(a & m61(), W(a.y >> 29u, 0u)); }
 fn mul61(a: W, b: W) -> W {
     let p00 = wmul(a.x, b.x);
-    let mid = wadd(wmul(a.x, b.y), wmul(a.y, b.x));
+    let mid = wadd(wadd(wmul(a.x, b.y), wmul(a.y, b.x)), W(p00.y, 0u));
     let p11 = wmul(a.y, b.y);
-    let s = wadd(wadd(wshl(p11, 3u), wshr(mid, 29u)), wadd(W(0u, mid.x & 0x1fffffffu), red61(p00)));
+    let s = wadd(wadd(wshl(p11, 3u), wshr(mid, 29u)), W(p00.x, mid.x & 0x1fffffffu));
     return red61(s);
 }
 fn shl61(a: W, k: u32) -> W {
@@ -2737,11 +2741,11 @@ mod tests {
         pub fn mul61(a: u64, b: u64) -> u64 {
             let (a0, a1, b0, b1) = (a & 0xffff_ffff, a >> 32, b & 0xffff_ffff, b >> 32);
             let p00 = a0 * b0;
-            let mid = add(a0 * b1, a1 * b0);
+            let mid = add(add(a0 * b1, a1 * b0), p00 >> 32);
             let p11 = a1.checked_mul(8 * b1).expect("p11 8 overflows");
             let s = add(
                 add(p11, mid >> 29),
-                add((mid & 0x1fff_ffff) << 32, red61(p00)),
+                ((mid & 0x1fff_ffff) << 32) | (p00 & 0xffff_ffff),
             );
             red61(s)
         }
