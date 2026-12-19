@@ -1033,8 +1033,10 @@ impl MersenneEngine {
     }
 
     /// Squares the state `iterations` times. Submits batches of at most `BATCH_WORDS` / n squarings
-    /// and at most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring, and
-    /// waits after each, so no submission runs long and a failure surfaces promptly.
+    /// and at most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring,
+    /// and keeps one batch queued behind the one running (it waits for a batch only after submitting
+    /// the next), so the GPU does not idle between batches, no submission runs long and a failure
+    /// surfaces within a batch.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         self.usable(gpu)?;
         let out = match gpu.check_health() {
@@ -1054,7 +1056,8 @@ impl MersenneEngine {
 
     /// Replays `steps` `times` times: batches of at most `BATCH_WORDS` / n repetitions and
     /// [`DISPATCH_BUDGET`] dispatches (at least one repetition), each batch ending with `settle`,
-    /// waiting after each. So the words are settled and the carries zero after every batch.
+    /// each waited for after the next is submitted (and the last one at the end). So the words are
+    /// settled and the carries zero after every batch, and at the end of the run.
     async fn run_steps(
         &self,
         gpu: &Gpu,
@@ -1067,6 +1070,7 @@ impl MersenneEngine {
             .min(DISPATCH_BUDGET.saturating_sub(settle.len() as u64) / per)
             .max(1);
         let mut done = 0;
+        let mut running = None;
         while done < times {
             let count = batch.min(times - done);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -1078,10 +1082,16 @@ impl MersenneEngine {
                     pass.dispatch_workgroups(step.grid.0, step.grid.1, 1);
                 }
             }
-            gpu.queue.submit([enc.finish()]);
-            gpu.wait_async().await?;
-            gpu.check_health()?;
+            let submitted = gpu.submit_tracked(enc.finish());
+            if let Some(before) = running.replace(submitted) {
+                gpu.wait_submitted_async(before).await?;
+                gpu.check_health()?;
+            }
             done += count;
+        }
+        if let Some(last) = running {
+            gpu.wait_submitted_async(last).await?;
+            gpu.check_health()?;
         }
         Ok(())
     }
