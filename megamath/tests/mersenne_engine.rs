@@ -2,17 +2,33 @@
 
 mod common;
 use megamath::arith::gfq::{M31, M61};
-use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth};
+use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt, crt_inverse, to_field};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::compute::Program;
 use megamath::executor::gpu::mersenne::{
     CheckOptions, Fault, FaultTarget, MersenneEngine, prp3_async, prp3_checked_async,
+    prp3_checked_on_async,
 };
 use megamath::kernel::Int64Mode;
 use megamath::kernel::mersenne::Stage;
 use megamath::kernel::mersenne::{TWO_FIELD_TILE_BYTES, field_wgsl, requires};
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
+
+/// An engine on the shortest power-of-two transform for `p`, whatever `Ibdwt::fastest` would pick:
+/// the tests that compare against `Ibdwt::new(p)` and its CPU twin want that one.
+fn power_engine(gpu: &Gpu, p: u32) -> Result<MersenneEngine, String> {
+    pollster::block_on(MersenneEngine::with_ibdwt_async(gpu, Ibdwt::new(p)?))
+}
+
+/// [`power_engine`] with the stages in `mode`.
+fn power_engine_in(gpu: &Gpu, p: u32, mode: Int64Mode) -> Result<MersenneEngine, String> {
+    pollster::block_on(MersenneEngine::with_ibdwt_in_async(
+        gpu,
+        Ibdwt::new(p)?,
+        mode,
+    ))
+}
 
 fn open(what: &str) -> Option<Gpu> {
     common::open_gpu_caps(
@@ -33,7 +49,7 @@ fn squarings_match_the_cpu_twin_and_num_bigint() {
     };
     let mut rng = XorShift64::new(61);
     for p in [89u32, 127, 521, 1279, 4423, 9689, 86243] {
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine = power_engine(&gpu, p).expect("engine");
         let t = Ibdwt::new(p).unwrap();
         let n = t.modulus();
         let x = random_below(&mut rng, &n);
@@ -60,7 +76,7 @@ fn many_squarings_at_small_lengths_match_num_bigint() {
     };
     let mut rng = XorShift64::new(89);
     for p in [89u32, 521] {
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine = power_engine(&gpu, p).expect("engine");
         let t = Ibdwt::new(p).unwrap();
         let n = t.modulus();
         let x = random_below(&mut rng, &n);
@@ -91,8 +107,7 @@ fn a_carry_past_its_chunk_in_the_first_pass_sets_the_flag() {
         let t = Ibdwt::new(p).unwrap();
         let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
         let engine = || {
-            pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
-                .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()))
+            power_engine_in(&gpu, p, mode).unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()))
         };
         // Without the planted carries, the same words square without a flag.
         let mut e = engine();
@@ -130,7 +145,7 @@ fn deferred_carries_match_across_runs_and_batches() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             e.set_words(&gpu, &x).unwrap();
             pollster::block_on(e.square_async(&gpu, times)).unwrap();
@@ -213,7 +228,7 @@ fn stage_timing_squares_as_square_async_does() {
     {
         let p = 4423;
         let t = Ibdwt::new(p).unwrap();
-        let mut e = pollster::block_on(MersenneEngine::new_async(&gpu, p)).unwrap();
+        let mut e = power_engine(&gpu, p).unwrap();
         e.set_words(&gpu, &t.to_words(&BigUint::from(3u32)))
             .unwrap();
         let err = pollster::block_on(e.stage_times_async(&gpu, 1)).unwrap_err();
@@ -235,7 +250,7 @@ fn stage_timing_squares_as_square_async_does() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&timed, p, mode)).unwrap();
+            let mut e = power_engine_in(&timed, p, mode).unwrap();
             let err = pollster::block_on(e.stage_times_async(&timed, 0)).unwrap_err();
             assert!(err.contains("at least one"), "{err}");
             e.set_words(&timed, &x).unwrap();
@@ -297,7 +312,7 @@ fn the_two_field_first_pass_matches_the_cpu_twin() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             e.set_words(&gpu, &x).unwrap();
             pollster::block_on(e.square_async(&gpu, 3)).unwrap();
@@ -310,7 +325,7 @@ fn the_two_field_first_pass_matches_the_cpu_twin() {
         }
         // The stage the engine runs first, where the adapter can time stages.
         if let Some(timed) = reopen(&gpu, wgpu::Features::TIMESTAMP_QUERY, gpu.device.limits()) {
-            let mut e = pollster::block_on(MersenneEngine::new_async(&timed, p)).unwrap();
+            let mut e = power_engine(&timed, p).unwrap();
             e.set_words(&timed, &x).unwrap();
             let st = pollster::block_on(e.stage_times_async(&timed, 1)).unwrap();
             let want = if two_field {
@@ -353,7 +368,7 @@ fn the_default_limit_passes_match_the_cpu_twin() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&small, p, mode))
+            let mut e = power_engine_in(&small, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             e.set_words(&small, &x).unwrap();
             pollster::block_on(e.square_async(&small, times)).unwrap();
@@ -399,7 +414,7 @@ fn products_match_the_cpu_twin_and_num_bigint() {
         let t = Ibdwt::new(p).unwrap();
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let n = t.modulus();
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine = power_engine(&gpu, p).expect("engine");
         pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
         let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
         let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
@@ -444,7 +459,7 @@ fn the_emulated_engine_matches_native_word_for_word() {
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let n = t.modulus();
         let engine = |mode| {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             assert_eq!(e.int64_mode(), mode);
             pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
@@ -732,7 +747,7 @@ fn packed_matches_unpacked(what: &str, seed: u64, exponents: &[u32]) {
             })
             .collect();
         for mode in Int64Mode::ALL {
-            let mut e = pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode))
+            let mut e = power_engine_in(&gpu, p, mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
             for (k, ((d, x), want)) in cases.iter().zip(&want).enumerate() {
@@ -799,7 +814,7 @@ fn a_verification_passes_on_consistent_state_and_fails_otherwise() {
     };
     let p = 4423u32;
     let t = Ibdwt::new(p).unwrap();
-    let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+    let mut engine = power_engine(&gpu, p).expect("engine");
     pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
     let three = t.to_words(&BigUint::from(3u32));
     let block = 37u64;
@@ -1038,7 +1053,8 @@ fn large_lengths_match_the_cpu_twin() {
         assert_eq!(t.log2n(), log2n, "p {p}");
         let width = t.word_width();
         let start = std::time::Instant::now();
-        let mut engine = pollster::block_on(MersenneEngine::new_async(&gpu, p)).expect("engine");
+        let mut engine =
+            pollster::block_on(MersenneEngine::with_ibdwt_async(&gpu, t.clone())).expect("engine");
         eprintln!(
             "p {p}, 2^{log2n} {width:?} words: engine built in {:.1?}",
             start.elapsed()
@@ -1055,9 +1071,12 @@ fn large_lengths_match_the_cpu_twin() {
         );
         drop(engine);
         let emulated = (width == WordWidth::Wide).then(|| {
-            let mut e =
-                pollster::block_on(MersenneEngine::new_in_async(&gpu, p, Int64Mode::Emulated))
-                    .expect("emulated engine");
+            let mut e = pollster::block_on(MersenneEngine::with_ibdwt_in_async(
+                &gpu,
+                t.clone(),
+                Int64Mode::Emulated,
+            ))
+            .expect("emulated engine");
             e.set_words(&gpu, &words).unwrap();
             pollster::block_on(e.square_async(&gpu, 2)).unwrap();
             pollster::block_on(e.words_async(&gpu)).unwrap()
@@ -1124,4 +1143,631 @@ fn m756839_is_a_probable_prime() {
     }))
     .unwrap();
     assert_eq!(v, BigUint::from(9u32));
+}
+
+/// Runs `stage` (its source in `mode` for `width` words) once with `buffers` bound after the
+/// parameter block, over `threads` invocations, the grid as the engine lays it out; `rows` is the
+/// layout of the words ([`Stage::source_rows`]).
+fn dispatch_stage(
+    gpu: &Gpu,
+    (stage, mode, width, rows): (Stage, Int64Mode, WordWidth, u32),
+    params: &[u32; 12],
+    buffers: &[&wgpu::Buffer],
+    threads: u64,
+) {
+    let device = &gpu.device;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(stage.name()),
+        source: wgpu::ShaderSource::Wgsl(stage.source_rows(mode, width, rows).into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(stage.name()),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("params"),
+        size: 48,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bytes: Vec<u8> = params.iter().flat_map(|w| w.to_le_bytes()).collect();
+    gpu.queue.write_buffer(&uniform, 0, &bytes);
+    let mut entries = vec![wgpu::BindGroupEntry {
+        binding: 0,
+        resource: uniform.as_entire_binding(),
+    }];
+    entries.extend(
+        buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32 + 1,
+                resource: b.as_entire_binding(),
+            }),
+    );
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(stage.name()),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let groups = threads.div_ceil(256).max(1);
+    let x = groups.min(65_535);
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(x as u32, groups.div_ceil(x) as u32, 1);
+    }
+    gpu.queue.submit([enc.finish()]);
+}
+
+/// The first `bytes` of `buffer`, read back.
+fn read_buffer(gpu: &Gpu, buffer: &wgpu::Buffer, bytes: u64) -> Vec<u32> {
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
+    gpu.queue.submit([enc.finish()]);
+    gpu.read_back(&staging, bytes).expect("read back")
+}
+
+/// The stages that touch the words, on the lengths of three rows: [`Stage::Load`], then (with the
+/// scale a transform would have undone put back on the host) [`Stage::Carry1`] and [`Stage::Carry2`],
+/// against the CPU twin. The word boundaries `ceil(j p / n)`, the weights and the chunks' carries
+/// all depend on `n` here; the transform stages are not involved. At three rows `Load` ends with the
+/// forward 3-point DFT across the rows and `Dft3` is the inverse one before `Carry1`, which with the
+/// rotation (a field multiplication, which commutes with them) between give back the words.
+///
+/// Load multiplies word `j` by its weight, `2^(s_j e)`; carry pass 1 multiplies by the inverse
+/// weight and `2^-(log2n + 1)` (the scale of the inverse transform and the pairing), so rotating the
+/// loaded values left by `log2n + 1` between the two gives back the words, as residues, and carry
+/// pass 1 must split exactly what [`Ibdwt::carry`] does from the CRT of those.
+#[test]
+fn the_word_stages_match_the_cpu_twin_at_three_rows() {
+    let Some(gpu) = open("word stages at three rows") else {
+        return;
+    };
+    let mut rng = XorShift64::new(91);
+    // (p, rows, log2n): both shapes, narrow and wide words, a few chunks to millions, p near the
+    // largest the 3 * 2^22 words take (427,819,008: 3 p + 2 is the largest value the emulated start
+    // divides, below 2^31).
+    let cases: [(u32, u32, u32); 14] = [
+        (127, 3, 2),
+        (521, 3, 4),
+        (4001, 3, 5),
+        (4423, 3, 6),
+        (86_243, 3, 10),
+        (1_257_787, 3, 14),
+        (1_257_787, 1, 16),
+        (86_243, 1, 12),
+        (40_000_001, 3, 19),
+        (110_100_480, 3, 20),
+        (110_100_481, 1, 22),
+        (217_055_232, 3, 21),
+        (427_819_008, 3, 22),
+        (13_466_917, 1, 19),
+    ];
+    for (p, rows, log2n) in cases {
+        let t = Ibdwt::with_rows(p, rows, log2n).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let (n, width) = (t.n(), t.word_width());
+        let chunks = n.div_ceil(CARRY_CHUNK);
+        // Words as the host makes them: random with carries, all at the top, and balanced.
+        let cap = if width == WordWidth::Narrow { 30 } else { 50 };
+        let big = |j: usize| 1i64 << (t.bits(j) + 6).min(cap);
+        let random: Vec<i64> = (0..n)
+            .map(|j| (rng.next_u64() % (2 * big(j) as u64)) as i64 - big(j))
+            .collect();
+        let top: Vec<i64> = (0..n).map(|j| big(j) / 2).collect();
+        let low: Vec<i64> = (0..n).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+        for (case, x) in [("random", random), ("top", top), ("low", low)] {
+            for mode in Int64Mode::ALL {
+                let what = format!(
+                    "p {p} rows {rows} 2^{log2n} {width:?} {case} {}",
+                    mode.name()
+                );
+                let params: [u32; 12] = [
+                    n as u32,
+                    n as u32,
+                    log2n,
+                    0,
+                    p,
+                    t.e(M31),
+                    t.e(M61),
+                    crt_inverse() as u32,
+                    0,
+                    log2n - 1,
+                    0,
+                    0,
+                ];
+                let storage = wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC;
+                let buffer = |bytes: u64| {
+                    gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: bytes,
+                        usage: storage,
+                        mapped_at_creation: false,
+                    })
+                };
+                let wbytes = width.bytes() * n as u64;
+                let (words, f31, f61) =
+                    (buffer(wbytes), buffer(4 * n as u64), buffer(8 * n as u64));
+                let (out, carries, flag) = (buffer(wbytes), buffer(8 * chunks as u64), buffer(4));
+                let encoded: Vec<u8> = match width {
+                    WordWidth::Narrow => x.iter().flat_map(|&w| (w as i32).to_le_bytes()).collect(),
+                    WordWidth::Wide => x.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                };
+                gpu.queue.write_buffer(&words, 0, &encoded);
+                let on = |stage| (stage, mode, width, rows);
+                // One invocation a word of a row at three rows (the 3-point DFT is in Load).
+                let mut load_params = params;
+                load_params[0] = (n / rows as usize) as u32;
+                dispatch_stage(
+                    &gpu,
+                    on(Stage::Load),
+                    &load_params,
+                    &[&words, &f31, &f61],
+                    u64::from(load_params[0]),
+                );
+                let l31 = read_buffer(&gpu, &f31, 4 * n as u64);
+                let l61 = read_buffer(&gpu, &f61, 8 * n as u64);
+                let mut r31 = Vec::with_capacity(n);
+                let mut r61 = Vec::with_capacity(n);
+                // What Load gives: the weighted words, and with three rows the forward 3-point DFT
+                // across them (column word w of row i is at i 2^log2n + w, in the point w / 2 of
+                // the row, whose index mod 3 is (R i + w / 2) mod 3, R = 2^(log2n - 1)).
+                let expect = |f: megamath::arith::gfq::Mersenne| -> Vec<u64> {
+                    let at: Vec<u64> = (0..n)
+                        .map(|j| f.shl(to_field(f, x[j]), t.weight_shift(f, j)))
+                        .collect();
+                    if rows == 1 {
+                        return at;
+                    }
+                    let c = f.cube_root_of_unity();
+                    let pow = [1, c, f.mul(c, c)];
+                    (0..n)
+                        .map(|j| {
+                            let (o, w) = (j >> log2n, j & ((1 << log2n) - 1));
+                            (0..3usize).fold(0u64, |acc, k| {
+                                let t = ((1usize << (log2n - 1)) % 3 * k + (w >> 1)) % 3;
+                                f.add(acc, f.mul(at[(k << log2n) + w], pow[(o * t) % 3]))
+                            })
+                        })
+                        .collect()
+                };
+                let (e31, e61) = (expect(M31), expect(M61));
+                for j in 0..n {
+                    assert_eq!(u64::from(l31[j]), e31[j], "{what}: Load 31 of word {j}");
+                    let got = u64::from(l61[2 * j]) | (u64::from(l61[2 * j + 1]) << 32);
+                    assert_eq!(got, e61[j], "{what}: Load 61 of word {j}");
+                    // What the transform would have scaled by, put back.
+                    r31.push(M31.shl(l31[j] as u64, (log2n + 1) % 31));
+                    r61.push(M61.shl(got, (log2n + 1) % 61));
+                }
+                let up31: Vec<u8> = r31.iter().flat_map(|&v| (v as u32).to_le_bytes()).collect();
+                let up61: Vec<u8> = r61.iter().flat_map(|v| v.to_le_bytes()).collect();
+                gpu.queue.write_buffer(&f31, 0, &up31);
+                gpu.queue.write_buffer(&f61, 0, &up61);
+                if rows == 3 {
+                    // The inverse 3-point DFT across the rows, which Carry1 follows.
+                    let mut dft_params = params;
+                    dft_params[0] = (2 * n / rows as usize) as u32;
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::Dft3),
+                        &dft_params,
+                        &[&f31, &f61],
+                        u64::from(dft_params[0]),
+                    );
+                }
+                dispatch_stage(
+                    &gpu,
+                    on(Stage::Carry1),
+                    &[
+                        chunks as u32,
+                        params[1],
+                        params[2],
+                        0,
+                        p,
+                        params[5],
+                        params[6],
+                        params[7],
+                        0,
+                        log2n - 1,
+                        0,
+                        0,
+                    ],
+                    &[&f31, &f61, &out, &carries],
+                    chunks as u64,
+                );
+                dispatch_stage(
+                    &gpu,
+                    on(Stage::Carry2),
+                    &[
+                        chunks as u32,
+                        params[1],
+                        params[2],
+                        0,
+                        p,
+                        params[5],
+                        params[6],
+                        params[7],
+                        0,
+                        log2n - 1,
+                        0,
+                        0,
+                    ],
+                    &[&out, &carries, &flag],
+                    chunks as u64,
+                );
+                let raw = read_buffer(&gpu, &out, wbytes);
+                let got: Vec<i64> = match width {
+                    WordWidth::Narrow => raw.iter().map(|&w| i64::from(w as i32)).collect(),
+                    WordWidth::Wide => raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[lo, hi]| (u64::from(lo) | (u64::from(hi) << 32)) as i64)
+                        .collect(),
+                };
+                let flagged = read_buffer(&gpu, &flag, 4)[0] != 0;
+                if rows == 3 && (1u64 << log2n) >= 256 {
+                    // Dft3Carry, the two stages in one pass, from the same field values.
+                    gpu.queue.write_buffer(&f31, 0, &up31);
+                    gpu.queue.write_buffer(&f61, 0, &up61);
+                    gpu.queue
+                        .write_buffer(&carries, 0, &vec![0u8; carries.size() as usize]);
+                    gpu.queue.write_buffer(&flag, 0, &[0u8; 4]);
+                    let groups = (1u32 << log2n) / 256;
+                    let fused = [
+                        groups,
+                        params[1],
+                        params[2],
+                        0,
+                        p,
+                        params[5],
+                        params[6],
+                        params[7],
+                        0,
+                        log2n - 1,
+                        0,
+                        0,
+                    ];
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::Dft3Carry),
+                        &fused,
+                        &[&f31, &f61, &out, &carries],
+                        u64::from(groups) * 256,
+                    );
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::Carry2),
+                        &[
+                            chunks as u32,
+                            params[1],
+                            params[2],
+                            0,
+                            p,
+                            params[5],
+                            params[6],
+                            params[7],
+                            0,
+                            log2n - 1,
+                            0,
+                            0,
+                        ],
+                        &[&out, &carries, &flag],
+                        chunks as u64,
+                    );
+                    assert!(
+                        read_buffer(&gpu, &out, wbytes) == raw,
+                        "{what}: Dft3Carry gives other words than Dft3 and Carry1"
+                    );
+                    assert_eq!(read_buffer(&gpu, &flag, 4)[0] != 0, flagged, "{what}: flag");
+                }
+                let values: Vec<(i64, i64)> = x
+                    .iter()
+                    .map(|&w| crt(to_field(M31, w), to_field(M61, w)))
+                    .collect();
+                let mut want = vec![0i64; n];
+                match t.carry(&values, &mut want) {
+                    Ok(()) => {
+                        assert!(!flagged, "{what}: flag set");
+                        if let Some(j) = (0..n).find(|&j| got[j] != want[j]) {
+                            panic!(
+                                "{what}: word {j} is {}, the CPU twin has {}",
+                                got[j], want[j]
+                            );
+                        }
+                        if p < 200_000 {
+                            let (a, b) = (t.value(&got), t.value(&x));
+                            assert_eq!(a, b, "{what}: the words are not the same number");
+                        }
+                    }
+                    Err(_) => assert!(flagged, "{what}: a carry ran past a chunk, no flag"),
+                }
+            }
+        }
+        eprintln!("p {p} rows {rows} 2^{log2n}: word stages match");
+    }
+}
+
+/// The transforms of three rows (`3 * 2^k` words, `Ibdwt::with_rows`) on the GPU, against the CPU twin
+/// word for word, in both `Int64Mode` forms: squarings and products of random values and of the
+/// extreme words, from the shortest length (tail only, 3 * 2^2 words) through the head passes (rows of
+/// 2^11 points and more). Small `p` also against `num-bigint`. The CPU twin is slow at millions of
+/// words: `three_row_transforms_match_the_cpu_twin_at_millions_of_words` has those.
+#[test]
+fn three_row_transforms_match_the_cpu_twin() {
+    three_rows_against_the_twin(
+        "three rows",
+        &[
+            (127, 2),
+            (521, 4),
+            (4001, 5),
+            (4423, 6),
+            (9689, 8),
+            (86_243, 10),
+            (200_003, 11),
+            (400_009, 12),
+            (1_257_787, 14),
+            (4_000_037, 16),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "manual: the CPU twin takes minutes at millions of words"]
+fn three_row_transforms_match_the_cpu_twin_at_millions_of_words() {
+    three_rows_against_the_twin(
+        "three rows, millions of words",
+        &[(13_466_917, 19), (55_836_672, 19), (110_100_480, 20)],
+    );
+}
+
+fn three_rows_against_the_twin(what: &str, cases: &[(u32, u32)]) {
+    let Some(gpu) = open(what) else {
+        return;
+    };
+    let mut rng = XorShift64::new(97);
+    for &(p, log2n) in cases {
+        let t = Ibdwt::with_rows(p, 3, log2n).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let n = t.modulus();
+        let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+        let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
+        let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
+        let big = p < 200_000;
+        // What the CPU twin gives, once for both forms.
+        let squares: Vec<(Vec<i64>, Vec<i64>)> = [random(&mut rng), low.clone(), high.clone()]
+            .into_iter()
+            .map(|x| {
+                let mut cpu = x.clone();
+                for _ in 0..3 {
+                    t.square(&mut cpu, &t31, &t61).unwrap();
+                }
+                (x, cpu)
+            })
+            .collect();
+        let products: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = [
+            (random(&mut rng), random(&mut rng)),
+            (low.clone(), low.clone()),
+            (high.clone(), low.clone()),
+        ]
+        .into_iter()
+        .map(|(d, x)| {
+            let mut cpu = d.clone();
+            t.mul(&mut cpu, &x, &t31, &t61).unwrap();
+            (d, x, cpu)
+        })
+        .collect();
+        for mode in Int64Mode::ALL {
+            let what = format!("p {p} 3 * 2^{log2n} {}", mode.name());
+            let mut engine =
+                pollster::block_on(MersenneEngine::with_ibdwt_in_async(&gpu, t.clone(), mode))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
+            for (k, (x, cpu)) in squares.iter().enumerate() {
+                engine.set_words(&gpu, x).unwrap();
+                pollster::block_on(engine.square_async(&gpu, 3)).unwrap();
+                let got = pollster::block_on(engine.words_async(&gpu)).unwrap();
+                if let Some(j) = (0..t.n()).find(|&j| got[j] != cpu[j]) {
+                    panic!(
+                        "{what} square {k}: word {j} is {}, the CPU twin {}",
+                        got[j], cpu[j]
+                    );
+                }
+                if big && k == 0 {
+                    let want = t.value(x).modpow(&BigUint::from(8u32), &n);
+                    assert_eq!(t.value(&got), want, "{what}: against num-bigint");
+                }
+            }
+            for (k, (d, x, cpu)) in products.iter().enumerate() {
+                engine.set_words(&gpu, x).unwrap();
+                engine.set_check(&gpu, d).unwrap();
+                pollster::block_on(engine.mul_check_async(&gpu)).unwrap();
+                let got = pollster::block_on(engine.check_words_async(&gpu)).unwrap();
+                if let Some(j) = (0..t.n()).find(|&j| got[j] != cpu[j]) {
+                    panic!(
+                        "{what} product {k}: word {j} is {}, the CPU twin {}",
+                        got[j], cpu[j]
+                    );
+                }
+                if big {
+                    assert_eq!(
+                        t.value(&got),
+                        t.value(d) * t.value(x) % &n,
+                        "{what} product {k}: against num-bigint"
+                    );
+                }
+            }
+        }
+        eprintln!("p {p} 3 * 2^{log2n}: squarings and products match");
+    }
+}
+
+/// `3^(2^p) mod 2^p - 1` on the GPU through a transform of three rows: 9 for the Mersenne primes,
+/// the CPU value for composites.
+#[test]
+fn three_row_prp3_gives_the_known_answers_on_the_gpu() {
+    let Some(gpu) = open("three rows known answers") else {
+        return;
+    };
+    let run = |p: u32, mode: Int64Mode| {
+        let t = Ibdwt::with_rows(p, 3, 2)
+            .ok()
+            .or_else(|| (3..=20).find_map(|k| Ibdwt::with_rows(p, 3, k).ok()))
+            .unwrap();
+        let mut engine =
+            pollster::block_on(MersenneEngine::with_ibdwt_in_async(&gpu, t.clone(), mode))
+                .expect("engine");
+        engine
+            .set_words(&gpu, &t.to_words(&BigUint::from(3u32)))
+            .unwrap();
+        pollster::block_on(engine.square_async(&gpu, u64::from(p))).unwrap();
+        t.value(&pollster::block_on(engine.words_async(&gpu)).unwrap())
+    };
+    for mode in Int64Mode::ALL {
+        for p in [607u32, 1279, 2203, 2281, 3217, 4253, 4423, 9689] {
+            assert_eq!(
+                run(p, mode),
+                BigUint::from(9u32),
+                "M{p} is prime ({})",
+                mode.name()
+            );
+        }
+        for p in [1009u32, 9691] {
+            let n = (BigUint::from(1u32) << p) - 1u32;
+            let want = BigUint::from(3u32).modpow(&(BigUint::from(1u32) << p), &n);
+            let got = run(p, mode);
+            assert_eq!(got, want, "M{p} ({})", mode.name());
+            assert_ne!(got, BigUint::from(9u32), "M{p} is composite");
+        }
+    }
+}
+
+/// The checked run and its verification on transforms of three rows: `verify_async` passes on
+/// consistent state and fails on a tampered check product, as at one row
+/// (`a_verification_passes_on_consistent_state_and_fails_otherwise`), and `prp3_checked_on_async`
+/// gives the known answers (9 for the Mersenne primes) and recovers from an injected fault, in both
+/// forms of the stages. The lengths are the shortest three-row ones for each exponent that fits.
+#[test]
+fn three_row_runs_are_checked_like_one_row_runs() {
+    let Some(gpu) = open("three rows checked") else {
+        return;
+    };
+    let rows3 = |p: u32| {
+        (2..=22)
+            .find_map(|k| Ibdwt::with_rows(p, 3, k).ok())
+            .unwrap_or_else(|| panic!("{p}: no three-row transform"))
+    };
+    for mode in Int64Mode::ALL {
+        let engine = |t: &Ibdwt| {
+            pollster::block_on(MersenneEngine::with_ibdwt_in_async(&gpu, t.clone(), mode))
+                .expect("engine")
+        };
+        // The verification.
+        let (p, block) = (4423u32, 37u64);
+        let t = rows3(p);
+        let mut e = engine(&t);
+        pollster::block_on(e.enable_check_async(&gpu)).expect("check state");
+        let three = t.to_words(&BigUint::from(3u32));
+        for tamper in [false, true] {
+            e.set_words(&gpu, &three).unwrap();
+            let mut d = three.clone();
+            if tamper {
+                d[5] ^= 1;
+            }
+            e.set_check(&gpu, &d).unwrap();
+            pollster::block_on(e.square_async(&gpu, block)).unwrap();
+            let ok = pollster::block_on(e.verify_async(&gpu, block)).unwrap();
+            assert_eq!(ok, !tamper, "{}: tampered: {tamper}", mode.name());
+        }
+        // The checked run: the answers, and one fault in each vector.
+        for p in [607u32, 1279, 2203, 4253] {
+            let t = rows3(p);
+            let report = pollster::block_on(prp3_checked_on_async(
+                &gpu,
+                engine(&t),
+                &opts(10, 25),
+                |_, _| {},
+            ))
+            .unwrap();
+            assert_eq!(
+                report.residue,
+                BigUint::from(9u32),
+                "M{p} ({})",
+                mode.name()
+            );
+            assert_eq!(report.errors, 0, "M{p} ({})", mode.name());
+        }
+        let t = rows3(1279);
+        for target in [FaultTarget::State, FaultTarget::Check] {
+            let o = CheckOptions {
+                faults: vec![Fault {
+                    iteration: 55,
+                    target,
+                }],
+                ..opts(10, 25)
+            };
+            let r =
+                pollster::block_on(prp3_checked_on_async(&gpu, engine(&t), &o, |_, _| {})).unwrap();
+            assert_eq!(
+                r.residue,
+                BigUint::from(9u32),
+                "{target:?} ({})",
+                mode.name()
+            );
+            assert_eq!(r.errors, 1, "{target:?} ({})", mode.name());
+        }
+    }
+}
+
+/// `MersenneEngine::new_async` runs three rows where `Ibdwt::fastest` says they are faster (10M and up,
+/// words of at most 31 bits) and the power of two elsewhere, with the same words as the CPU twin of
+/// the transform it chose, in both forms of the stages.
+#[test]
+fn the_default_engine_runs_three_rows_where_they_are_faster() {
+    let Some(gpu) = open("default engine") else {
+        return;
+    };
+    let mut rng = XorShift64::new(31);
+    for (p, rows) in [
+        (3_000_017u32, 1u32),
+        (4_000_037, 1),
+        (6_000_001, 3),
+        (10_000_001, 3),
+    ] {
+        for mode in Int64Mode::ALL {
+            let mut engine =
+                pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode)).expect("engine");
+            let t = engine.ibdwt().clone();
+            assert_eq!(t.rows(), rows, "p {p}");
+            let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+            let words = t.to_words(&random_below(&mut rng, &t.modulus()));
+            engine.set_words(&gpu, &words).unwrap();
+            pollster::block_on(engine.square_async(&gpu, 2)).unwrap();
+            let got = pollster::block_on(engine.words_async(&gpu)).unwrap();
+            let mut cpu = words;
+            for _ in 0..2 {
+                t.square(&mut cpu, &t31, &t61).unwrap();
+            }
+            assert!(
+                got == cpu,
+                "p {p} ({}): GPU words differ from the twin",
+                mode.name()
+            );
+        }
+    }
 }

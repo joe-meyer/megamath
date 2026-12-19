@@ -356,3 +356,311 @@ fn to_words_is_exact_where_a_carry_crosses_a_chunk() {
         assert_eq!(t.value(&words), &x * &x % t.modulus(), "p {p} squared");
     }
 }
+
+/// The lengths `3 * 2^log2n` words: the exponents they take, and which of the two shapes is the
+/// shortest for an exponent.
+#[test]
+fn three_row_lengths_follow_the_rules() {
+    // The proven bound (see `max_exponent_with`): a coefficient is at most `n 2^E`, `E = ceil(2p/n) -
+    // 1`, and the CRT resolves `|c| <= (2^30 - 1) M61`; at most MAX_WORD_BITS a word. Worked out here
+    // from the bound itself, not from the formula `max_exponent_with` uses.
+    let range = (1u128 << 30) - 1;
+    let range = range * ((1u128 << 61) - 1);
+    let fits = |p: u64, log2n: u32| {
+        let n = 3u64 << log2n;
+        let e = (2 * p).div_ceil(n) - 1;
+        u128::from(n) * (1u128 << e) <= range && p.div_ceil(n) <= u64::from(mersenne::MAX_WORD_BITS)
+    };
+    for log2n in mersenne::log2n_range(3) {
+        let p = mersenne::max_exponent_with(3, log2n);
+        assert!(fits(p, log2n) && !fits(p + 1, log2n), "log2n {log2n}");
+        assert_eq!(
+            mersenne::max_bits_with(3, log2n),
+            p.div_ceil(3 << log2n) as u32,
+            "log2n {log2n}"
+        );
+    }
+    // The ladder of 3 * 2^log2n words, next to the powers of two (18.9M, 37.2M, 73.4M, 144.7M).
+    for (log2n, p) in [
+        (16u32, 7_274_496u64),
+        (17, 14_352_384),
+        (18, 28_311_552),
+        (19, 55_836_672),
+        (20, 110_100_480),
+        (21, 217_055_232),
+        (22, 427_819_008),
+    ] {
+        assert_eq!(mersenne::max_exponent_with(3, log2n), p, "log2n {log2n}");
+        assert!(Ibdwt::with_rows(p as u32, 3, log2n).is_ok());
+        assert!(Ibdwt::with_rows(p as u32 + 1, 3, log2n).is_err());
+        // 0.75 of the next power of two's exponent range, and half a bit a word more.
+        let next = mersenne::max_exponent(log2n + 2);
+        assert_eq!(p * 4, 3 * next + (3 << (log2n + 1)));
+    }
+    assert_eq!(
+        mersenne::max_exponent_with(1, 20),
+        mersenne::max_exponent(20)
+    );
+    assert_eq!(
+        (
+            mersenne::max_bits_with(3, 2),
+            mersenne::max_bits_with(3, 22)
+        ),
+        (44, 34)
+    );
+    assert!(Ibdwt::with_rows(1_000_003, 2, 10).is_err(), "two rows");
+    assert!(
+        Ibdwt::with_rows(1_000_003, 3, 23).is_err(),
+        "3 * 2^23 words is over 2^24"
+    );
+    assert!(
+        Ibdwt::with_rows(521, 3, 5).is_err(),
+        "5 bits a word is under MIN_BITS"
+    );
+    // The shortest of both shapes: the power of two where it is the shorter.
+    let shape = |p: u32| {
+        let t = Ibdwt::shortest(p).unwrap();
+        (t.rows(), t.log2n())
+    };
+    assert_eq!(shape(89), (1, 2), "12 words would be 7 bits a word");
+    assert_eq!(shape(756_839), (3, 13), "24,576 words against 2^15");
+    assert_eq!(
+        shape(37_156_667),
+        (1, 20),
+        "2^20 words are shorter than 3 * 2^19"
+    );
+    assert_eq!(shape(40_000_000), (3, 19), "2^21 words against 3 * 2^19");
+    assert_eq!(shape(100_000_000), (3, 20), "2^22 words against 3 * 2^20");
+    assert_eq!(shape(110_100_480), (3, 20));
+    assert_eq!(
+        shape(110_100_481),
+        (1, 22),
+        "3 * 2^21 words are longer than 2^22"
+    );
+    assert_eq!(shape(140_000_023), (1, 22));
+    assert_eq!(shape(150_000_000), (3, 21), "2^23 words against 3 * 2^21");
+    assert!(Ibdwt::shortest(63).is_err(), "below 64 bits");
+    assert!(
+        Ibdwt::shortest(600_000_000).is_err(),
+        "over the longest lengths"
+    );
+    for p in [89u32, 521, 86_243, 1_257_787, 13_466_917, 72_000_007] {
+        let (a, b) = (Ibdwt::new(p).unwrap(), Ibdwt::shortest(p).unwrap());
+        assert!(b.n() <= a.n(), "p {p}");
+        assert_eq!(b.rows() == 1, a.n() == b.n(), "p {p}");
+    }
+    // A power-of-two transform is unchanged: one row, `n`, `points` and `log2_points` as before.
+    let t = Ibdwt::new(756_839).unwrap();
+    assert_eq!(
+        (t.rows(), t.n(), t.points(), t.row_points()),
+        (1, 1 << 15, 1 << 14, 1 << 14)
+    );
+    let t = Ibdwt::with_rows(40_000_000, 3, 19).unwrap();
+    assert_eq!(
+        (t.rows(), t.n(), t.points(), t.row_points()),
+        (3, 3 << 19, 3 << 18, 1 << 18)
+    );
+    assert_eq!(t.log2_points(), 18);
+    assert!(t.square_unpacked(&mut vec![0; t.n()]).is_err());
+}
+
+/// The transform the GPU engine runs: three rows from 4M, where they are the shorter, the power of two
+/// everywhere else (three rows are the shorter from 2.46M to 3.69M too, and slower there).
+#[test]
+fn the_engine_runs_three_rows_where_they_are_faster() {
+    let shape = |p: u32| {
+        let t = Ibdwt::fastest(p).unwrap();
+        (t.rows(), t.log2n())
+    };
+    for p in [
+        89u32, 521, 86_243, 1_257_787, 3_000_000, 3_689_999, 4_500_000, 4_830_000, 7_500_000,
+        9_560_000,
+    ] {
+        assert_eq!(shape(p), (1, Ibdwt::new(p).unwrap().log2n()), "p {p}");
+    }
+    assert_eq!(
+        shape(4_850_000),
+        (3, 16),
+        "the first exponent with three rows"
+    );
+    assert_eq!(shape(7_200_000), (3, 16));
+    assert_eq!(shape(9_580_000), (3, 17));
+    assert_eq!(shape(10_000_000), (3, 17));
+    assert_eq!(shape(28_000_000), (3, 18), "wide words, a small transform");
+    assert_eq!(shape(40_000_000), (3, 19));
+    assert_eq!(shape(55_000_000), (3, 19), "wide words");
+    assert_eq!(shape(75_000_000), (3, 20));
+    assert_eq!(shape(97_000_000), (3, 20));
+    assert_eq!(shape(108_000_000), (3, 20), "wide words in 3 * 2^20");
+    assert_eq!(shape(150_000_000), (3, 21));
+    assert_eq!(shape(200_000_000), (3, 21), "wide words in 3 * 2^21");
+    assert_eq!(shape(300_000_000), (3, 22));
+    assert_eq!(shape(420_000_000), (3, 22), "wide words in 3 * 2^22");
+    assert_eq!(
+        shape(140_000_023),
+        (1, 22),
+        "3 * 2^21 words are longer than 2^22"
+    );
+    for p in [607u32, 9689, 6_000_001, 62_000_000, 140_000_023] {
+        let (a, b) = (Ibdwt::fastest(p).unwrap(), Ibdwt::shortest(p).unwrap());
+        assert!(a.n() >= b.n(), "p {p}");
+    }
+    assert!(Ibdwt::fastest(63).is_err(), "below 64 bits");
+    assert!(
+        Ibdwt::fastest(600_000_000).is_err(),
+        "over the longest lengths"
+    );
+}
+
+#[test]
+fn three_row_words_round_trip() {
+    let mut rng = XorShift64::new(57);
+    for (p, log2n) in [
+        (127u32, 2u32),
+        (521, 4),
+        (1279, 5),
+        (4423, 6),
+        (86243, 10),
+        (1_212_415, 14),
+    ] {
+        let t = Ibdwt::with_rows(p, 3, log2n).unwrap();
+        assert_eq!(t.n(), 3 << log2n);
+        let n = t.modulus();
+        for _ in 0..5 {
+            let x = random_below(&mut rng, &n);
+            assert_eq!(t.value(&t.to_words(&x)), x, "p {p}");
+        }
+        // Word boundaries: start(j) = ceil(j p / n), start(n) = p, and bits sum to p.
+        assert_eq!(t.start(0), 0);
+        assert_eq!(t.start(t.n()), u64::from(p));
+        let sum: u64 = (0..t.n()).map(|j| u64::from(t.bits(j))).sum();
+        assert_eq!(sum, u64::from(p), "p {p}");
+        for j in 0..t.n() {
+            let (jp, nn) = (j as u128 * u128::from(p), t.n() as u128);
+            assert_eq!(u128::from(t.start(j)), jp.div_ceil(nn), "p {p} word {j}");
+            assert_eq!(
+                u128::from(t.s(j)),
+                nn * jp.div_ceil(nn) - jp,
+                "p {p} word {j}"
+            );
+        }
+        for top in [false, true] {
+            let w: Vec<i64> = (0..t.n())
+                .map(|j| {
+                    let half = 1i64 << (t.bits(j) - 1);
+                    if top { half - 1 } else { -half }
+                })
+                .collect();
+            let m = BigInt::from(n.clone());
+            let sum: BigInt = (0..t.n()).map(|j| BigInt::from(w[j]) << t.start(j)).sum();
+            let want = ((sum % &m + &m) % &m).to_biguint().unwrap();
+            assert_eq!(t.value(&w), want, "p {p} log2n {log2n} top {top}");
+            assert_eq!(
+                t.value(&t.to_words(&want)),
+                want,
+                "p {p} log2n {log2n} top {top}"
+            );
+        }
+    }
+}
+
+#[test]
+fn three_row_squarings_and_products_match_num_bigint() {
+    let mut rng = XorShift64::new(58);
+    let mut lengths = 0;
+    for p in [127u32, 521, 1279, 4423, 9689, 86243] {
+        let n = (BigUint::from(1u32) << p) - 1u32;
+        for log2n in 2..=12 {
+            let Ok(t) = Ibdwt::with_rows(p, 3, log2n) else {
+                continue;
+            };
+            lengths += 1;
+            let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+            assert_eq!(t31.forward.len(), t.row_points() / 2);
+            let mut x = random_below(&mut rng, &n);
+            let mut words = t.to_words(&x);
+            for k in 0..4 {
+                t.square(&mut words, &t31, &t61).unwrap();
+                x = &x * &x % &n;
+                assert_eq!(t.value(&words), x, "p {p} log2n {log2n} square {k}");
+                let y = random_below(&mut rng, &n);
+                t.mul(&mut words, &t.to_words(&y), &t31, &t61).unwrap();
+                x = &x * &y % &n;
+                assert_eq!(t.value(&words), x, "p {p} log2n {log2n} product {k}");
+            }
+        }
+    }
+    // 127: 1 length, 521: 3, 1279, 4423, 9689 and 86243: 2 each (the shortest ones have the most bits a
+    // word, and wide words from 32 bits).
+    assert_eq!(lengths, 12, "lengths checked");
+}
+
+/// Every word at the bottom or the top of its range, in both operands, at each length's largest
+/// exponent (`max_exponent_with`): the largest convolution coefficients the bound allows, up to
+/// `3 * 2^89`, which the CRT must still resolve, at even and odd `log2n` (the permutation of the three
+/// points in a column depends on `2^(log2n - 1) mod 3`).
+#[test]
+fn three_row_products_of_extreme_words_are_exact_at_the_largest_exponent() {
+    for log2n in 2..=12u32 {
+        let p = mersenne::max_exponent_with(3, log2n) as u32;
+        let t = Ibdwt::with_rows(p, 3, log2n).unwrap();
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+        let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
+        let cases = [(&low, &low), (&high, &high), (&low, &high)];
+        for (k, (x, y)) in cases.into_iter().enumerate() {
+            let want = t.value(x) * t.value(y) % t.modulus();
+            let mut a = x.clone();
+            t.mul(&mut a, y, &t31, &t61).unwrap();
+            assert_eq!(t.value(&a), want, "p {p} log2n {log2n} case {k}");
+        }
+        let v = t.value(&low);
+        let mut a = low.clone();
+        t.square(&mut a, &t31, &t61).unwrap();
+        assert_eq!(
+            t.value(&a),
+            &v * &v % t.modulus(),
+            "p {p} log2n {log2n} square"
+        );
+    }
+}
+
+#[test]
+fn three_row_prp3_gives_the_known_answers() {
+    let shortest_three = |p: u32| {
+        mersenne::log2n_range(3)
+            .find_map(|log2n| Ibdwt::with_rows(p, 3, log2n).ok())
+            .unwrap_or_else(|| panic!("no length of 3 rows for {p}"))
+    };
+    for p in [607u32, 1279, 2203, 2281, 3217, 4253, 4423, 9689] {
+        let t = shortest_three(p);
+        assert_eq!(t.rows(), 3);
+        assert_eq!(
+            mersenne::prp3_with(&t).unwrap(),
+            BigUint::from(9u32),
+            "M{p} is prime"
+        );
+    }
+    for p in [1009u32, 2003, 4001, 9691] {
+        let n = (BigUint::from(1u32) << p) - 1u32;
+        let want = BigUint::from(3u32).modpow(&(BigUint::from(1u32) << p), &n);
+        let got = mersenne::prp3_with(&shortest_three(p)).unwrap();
+        assert_eq!(got, want, "M{p}");
+        assert_ne!(got, BigUint::from(9u32), "M{p} is composite");
+    }
+}
+
+/// The emulated-64-bit shader forms `start(j)` of three rows from a `u32`: `j p + n - 1` shifted
+/// right by `log2n` is at most `3 p + 2` (at `j = n`), so it must stay below 2^32 at the largest
+/// exponent of every length (kernel/mersenne.rs, `start`).
+#[test]
+fn the_three_row_exponents_keep_start_in_a_u32() {
+    for log2n in mersenne::log2n_range(3) {
+        let p = mersenne::max_exponent_with(3, log2n);
+        assert!(3 * p + 2 < 1 << 32, "log2n {log2n}: p {p}");
+    }
+    // And a power of two's `p` itself fits (its start(n) = p).
+    for log2n in mersenne::log2n_range(1) {
+        assert!(mersenne::max_exponent(log2n) < 1 << 32, "log2n {log2n}");
+    }
+}

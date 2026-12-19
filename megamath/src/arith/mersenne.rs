@@ -15,6 +15,21 @@
 //! unity the transform uses has power-of-two order dividing `M_q + 1`, so its conjugate is its inverse:
 //! `conj(Z_(m - j))` is the transform of the conjugated points at `j`, exactly as over the complex
 //! numbers. [`Ibdwt::square_unpacked`] keeps the full-length transform as a reference.
+//!
+//! The length is `n = rows * 2^log2n` words, `rows` 1 or 3. With three rows the `m = n / 2 = 3 * 2^k`
+//! points go through a Good-Thomas split: a 3-point DFT over the points `r`, `r + 2^k`, `r + 2 * 2^k`
+//! (root `c`, the cube root of unity of GF(M), which is not on the norm-1 circle), then three
+//! independent transforms of `2^k` points, one per row, with the same tables as a power-of-two length.
+//! The roots multiply out as `w = c rho` (`rho` of order `2^k`), so `w^(j t)` is `c^(j t) rho^(j t)`
+//! with `c^(j t)` depending on `j mod 3` and `t mod 3` and `rho^(j t)` on `j mod 2^k` and `t mod
+//! 2^k`; and the three points of a column `r` have `t mod 3 = (2^k i + r) mod 3`, a permutation of
+//! the three that `r mod 3` picks, so no twiddle is needed between the two steps. The mirror pairing
+//! survives within each row: the conjugation `x -> x^M` sends frequency `j` to `M j mod m`, and `M` is
+//! 1 mod 3 and -1 mod `2^k`, so it keeps `j mod 3` and negates `j mod 2^k`. The pointwise twiddle is
+//! the row's table entry times `c^(j mod 3)`. The rows' inverse transforms multiply by `2^k`, the
+//! inverse 3-point DFT by 3 and the pairing by 4, so the words come out `4 m = 4 * 3 * 2^k` times too
+//! large: the `4 * 2^k` is a rotation, as for a power of two, and the 3 is one real multiply by `3^-1`
+//! a word. The GPU engine runs power-of-two lengths only.
 
 use super::gfq::{Complex, M31, M61, Mersenne};
 use num_bigint::{BigInt, BigUint};
@@ -33,6 +48,14 @@ pub const MIN_BITS: u32 = 8;
 /// The most bits any word may have: the GPU's wide-word arithmetic assumes a balanced word fits
 /// `|d| <= 2^43`.
 pub const MAX_WORD_BITS: u32 = 44;
+
+/// The smallest exponent for which [`Ibdwt::fastest`] uses three rows. [`Ibdwt::shortest`] picks them
+/// from 2.46M to 3.69M (3 * 2^15 words, 4.6% slower than the power of two at 3M on an RTX 4070
+/// Laptop: at that size a squaring is about the cost of its dispatches), then from 4.85M to 7.27M
+/// (3 * 2^16 words, 2 to 4% faster at 5M to 7M) and from 9.57M (3 * 2^17 and longer, 7 to 8% faster at
+/// 10M); in between the power of two is the shorter. Any value from 3.69M to 4.85M gives the same
+/// lengths.
+pub const THREE_ROW_MIN_P: u32 = 4_000_000;
 
 /// The largest exponent `p` a transform of `2^log2n` words takes: `(91 - log2n) 2^(log2n - 1)`, so
 /// `2p / n <= 91 - log2n` (35.5 bits a word on average at 2^20, 33.5 at 2^24), and at most
@@ -63,6 +86,47 @@ pub fn max_exponent(log2n: u32) -> u64 {
     ((91 - u64::from(log2n)) << (log2n - 1)).min(u64::from(MAX_WORD_BITS) << log2n)
 }
 
+/// The range of `log2n` for `rows` rows: `rows * 2^log2n` words, at most `2^`[`MAX_LOG2N`] (one
+/// GF(M61^2) vector fills one 128 MiB binding at 2^23 points, and 3 * 2^22 words are 100 MB of it).
+pub fn log2n_range(rows: u32) -> std::ops::RangeInclusive<u32> {
+    match rows {
+        1 => MIN_LOG2N..=MAX_LOG2N,
+        3 => MIN_LOG2N..=MAX_LOG2N - 2,
+        // No lengths: an empty range.
+        #[allow(clippy::reversed_empty_ranges)]
+        _ => 1..=0,
+    }
+}
+
+/// [`max_exponent`] for `rows * 2^log2n` words, `rows` 1 or 3. For three rows it is `(90 - log2n) 3
+/// 2^(log2n - 1)`, that is `2p / n <= 90 - log2n`: 0.75 `max_exponent(log2n + 2)` plus `n / 2`, so
+/// 0.75 of what the next power of two but one takes, at half a bit a word more.
+///
+/// The proof is [`max_exponent`]'s with one change. Every coefficient is a sum of at most `n` terms of
+/// at most `2^E`, `E = ceil(2p / n) - 1`, so `|c| <= n 2^E`, and the CRT resolves `-(2^30 - 1) M61 <=
+/// c < 2^30 M61` ([`crt`]). With `n` a power of two `2^k` that holds up to `k + E = 90`
+/// (`2^90 < (2^30 - 1) M61 < 2^91`). With `n = 3 * 2^k` it holds up to `E = 89 - k`: `3 * 2^89` is
+/// 0.75 of `2^91`, under the bound, and `3 * 2^90` is over it. So `2p / n <= 90 - k`. The terms'
+/// sizes and the weights do not depend on `n` being a power of two (the weights are `2^(s_j / n)`
+/// with `s_j = n ceil(j p / n) - j p`, for any `n` that `q` does not divide), and packing two words
+/// a point and the three-row transform change none of the coefficients: they are those of the same
+/// length-`n` convolution.
+///
+/// # Panics
+///
+/// If `rows` is not 1 or 3, or `log2n` is outside [`log2n_range`]`(rows)`.
+pub fn max_exponent_with(rows: u32, log2n: u32) -> u64 {
+    assert!(
+        log2n_range(rows).contains(&log2n),
+        "{rows} rows of 2^{log2n} words are outside the lengths this module runs"
+    );
+    if rows == 1 {
+        return max_exponent(log2n);
+    }
+    let n = 3u64 << log2n;
+    ((90 - u64::from(log2n)) * (n / 2)).min(u64::from(MAX_WORD_BITS) * n)
+}
+
 /// The most bits a word has at length `2^log2n` ([`max_exponent`]'s words): from 44 at 4 words down
 /// to 34 at 2^24. Panics as [`max_exponent`] does.
 ///
@@ -70,6 +134,12 @@ pub fn max_exponent(log2n: u32) -> u64 {
 /// twin always uses `i64`.
 pub fn max_bits(log2n: u32) -> u32 {
     max_exponent(log2n).div_ceil(1 << log2n) as u32
+}
+
+/// [`max_bits`] for `rows * 2^log2n` words: from 44 down to 34. Panics as [`max_exponent_with`]
+/// does.
+pub fn max_bits_with(rows: u32, log2n: u32) -> u32 {
+    max_exponent_with(rows, log2n).div_ceil(u64::from(rows) << log2n) as u32
 }
 
 /// How the GPU stores the words of a transform.
@@ -91,10 +161,13 @@ impl WordWidth {
     }
 }
 
-/// A transform for one exponent: its length and the layout and weights of the words.
+/// A transform for one exponent: its length and the layout and weights of the words. The length is
+/// `rows * 2^log2n` words, `rows` 1 or 3 (the module docs have the three-row transform); the GPU
+/// engine runs one row only.
 #[derive(Clone, Debug)]
 pub struct Ibdwt {
     p: u32,
+    rows: u32,
     log2n: u32,
     /// [`Ibdwt::e`] in GF(M31) and GF(M61), computed once: every weight needs it.
     e31: u32,
@@ -110,19 +183,20 @@ pub struct Twiddles {
     pub inverse: Vec<Complex>,
 }
 
-/// `2^-log2n mod q`, by Fermat (`q` is prime).
-fn inverse_of_n(f: Mersenne, log2n: u32) -> u32 {
+/// `n^-1 mod q`, by Fermat (`q` is prime and `n` is not a multiple of it).
+fn inverse_of_n(f: Mersenne, n: u64) -> u32 {
     let q = u64::from(f.q());
-    let two_n = (0..log2n).fold(1u64, |a, _| a * 2 % q);
+    let n = n % q;
     let mut r = 1u64;
     for _ in 0..q - 2 {
-        r = r * two_n % q;
+        r = r * n % q;
     }
     r as u32
 }
 
 impl Ibdwt {
-    /// The shortest transform for `2^p - 1` (`p >= 64`).
+    /// The shortest power-of-two transform for `2^p - 1` (`p >= 64`). The GPU engine runs
+    /// [`Ibdwt::fastest`], which is this one except where three rows are faster.
     pub fn new(p: u32) -> Result<Ibdwt, String> {
         if p < 64 {
             return Err(format!("the Mersenne engine needs p >= 64, not {p}"));
@@ -138,28 +212,82 @@ impl Ibdwt {
             })
     }
 
+    /// The shortest transform for `2^p - 1` (`p >= 64`) of either shape, `2^log2n` or `3 * 2^log2n`
+    /// words. The two never have the same length, so there is one.
+    pub fn shortest(p: u32) -> Result<Ibdwt, String> {
+        let power = Ibdwt::new(p);
+        let three = log2n_range(3).find_map(|log2n| Ibdwt::with_rows(p, 3, log2n).ok());
+        match (power, three) {
+            (Ok(a), Some(b)) => Ok(if b.n() < a.n() { b } else { a }),
+            (Ok(a), None) => Ok(a),
+            (Err(_), Some(b)) => Ok(b),
+            (Err(e), None) => Err(e),
+        }
+    }
+
+    /// The transform the GPU engine runs for `2^p - 1` (`p >= 64`): [`Ibdwt::shortest`] where three
+    /// rows are measured to be faster than the power of two, else [`Ibdwt::new`]: from
+    /// [`THREE_ROW_MIN_P`] up, and with the power of two where it is the shorter. On an RTX 4070 Laptop
+    /// a squaring takes 2 to 21% less from 4.85M to 420M (the least at 5M to 7M and at 108M)
+    /// (`docs/results/2026-12-19-mersenne-three-row-default.md`).
+    pub fn fastest(p: u32) -> Result<Ibdwt, String> {
+        let t = Ibdwt::shortest(p)?;
+        if t.rows() == 3
+            && p < THREE_ROW_MIN_P
+            && let Ok(power) = Ibdwt::new(p)
+        {
+            return Ok(power);
+        }
+        Ok(t)
+    }
+
     /// A transform of exactly `2^log2n` words, if each has at least [`MIN_BITS`] bits and `p <=`
     /// [`max_exponent`]`(log2n)`.
     pub fn with_log2n(p: u32, log2n: u32) -> Result<Ibdwt, String> {
-        if !(MIN_LOG2N..=MAX_LOG2N).contains(&log2n) {
+        Ibdwt::with_rows(p, 1, log2n)
+    }
+
+    /// A transform of exactly `rows * 2^log2n` words, `rows` 1 or 3, if each has at least
+    /// [`MIN_BITS`] bits and `p <=` [`max_exponent_with`]`(rows, log2n)`.
+    pub fn with_rows(p: u32, rows: u32, log2n: u32) -> Result<Ibdwt, String> {
+        let range = log2n_range(rows);
+        if range.is_empty() {
+            return Err(format!("{rows} rows: the transform has 1 or 3"));
+        }
+        let shape = if rows == 1 {
+            format!("2^{log2n}")
+        } else {
+            format!("{rows} * 2^{log2n}")
+        };
+        if !range.contains(&log2n) {
+            let at = |log2n: &u32| {
+                if rows == 1 {
+                    format!("2^{log2n}")
+                } else {
+                    format!("{rows} * 2^{log2n}")
+                }
+            };
             return Err(format!(
-                "length 2^{log2n} is outside 2^{MIN_LOG2N}..=2^{MAX_LOG2N}"
+                "length {shape} is outside {}..={}",
+                at(range.start()),
+                at(range.end())
             ));
         }
-        let n = 1u64 << log2n;
+        let n = u64::from(rows) << log2n;
         let (low, high) = (u64::from(p) / n, u64::from(p).div_ceil(n));
-        if low < u64::from(MIN_BITS) || u64::from(p) > max_exponent(log2n) {
+        let most = max_exponent_with(rows, log2n);
+        if low < u64::from(MIN_BITS) || u64::from(p) > most {
             return Err(format!(
-                "2^{p} - 1 in 2^{log2n} words has {low} to {high} bits a word: it needs at least \
-                 {MIN_BITS}, and 2^{log2n} words take p up to {}",
-                max_exponent(log2n)
+                "2^{p} - 1 in {shape} words has {low} to {high} bits a word: it needs at least \
+                 {MIN_BITS}, and {shape} words take p up to {most}"
             ));
         }
         Ok(Ibdwt {
             p,
+            rows,
             log2n,
-            e31: inverse_of_n(M31, log2n),
-            e61: inverse_of_n(M61, log2n),
+            e31: inverse_of_n(M31, n),
+            e61: inverse_of_n(M61, n),
         })
     }
 
@@ -168,14 +296,19 @@ impl Ibdwt {
         self.p
     }
 
-    /// `log2` of the number of words.
+    /// `log2` of the number of words in a row: of all of them in a power-of-two length.
     pub fn log2n(&self) -> u32 {
         self.log2n
     }
 
-    /// The number of words.
+    /// The rows the transform splits into: 1 for a power-of-two length, 3 for three times one.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// The number of words, `rows * 2^log2n`.
     pub fn n(&self) -> usize {
-        1 << self.log2n
+        (self.rows as usize) << self.log2n
     }
 
     /// How the GPU stores this transform's words: [`WordWidth::Wide`] when some word has more than 31
@@ -188,14 +321,20 @@ impl Ibdwt {
         }
     }
 
-    /// `log2` of the number of transform points: two words a point.
+    /// `log2` of the number of points in a row: two words a point, so a row of `2^log2n` words has
+    /// `2^(log2n - 1)` points, and the twiddle tables ([`Ibdwt::twiddles`]) are for that many.
     pub fn log2_points(&self) -> u32 {
         self.log2n - 1
     }
 
-    /// The number of transform points, `n / 2`.
-    pub fn points(&self) -> usize {
+    /// The number of points in a row, `2^log2_points`.
+    pub fn row_points(&self) -> usize {
         1 << self.log2_points()
+    }
+
+    /// The number of transform points, `n / 2`: [`Ibdwt::rows`] rows of [`Ibdwt::row_points`].
+    pub fn points(&self) -> usize {
+        (self.rows as usize) << self.log2_points()
     }
 
     /// `2^p - 1`.
@@ -205,7 +344,13 @@ impl Ibdwt {
 
     /// The first bit of word `j`: `ceil(j p / n)` (`start(n) = p`).
     pub fn start(&self, j: usize) -> u64 {
-        (j as u64 * u64::from(self.p) + (1u64 << self.log2n) - 1) >> self.log2n
+        let jp = j as u64 * u64::from(self.p);
+        if self.rows == 1 {
+            (jp + (1u64 << self.log2n) - 1) >> self.log2n
+        } else {
+            let n = self.n() as u64;
+            jp.div_ceil(n)
+        }
     }
 
     /// The bits of word `j`.
@@ -215,7 +360,7 @@ impl Ibdwt {
 
     /// `s_j = n start(j) - j p`, in `0..n`: the weight of word `j` is `2^(s_j / n)`.
     pub fn s(&self, j: usize) -> u32 {
-        ((self.start(j) << self.log2n) - j as u64 * u64::from(self.p)) as u32
+        (self.start(j) * self.n() as u64 - j as u64 * u64::from(self.p)) as u32
     }
 
     /// `e = n^-1 mod q`: in GF(M_q), `(2^e)^n = 2`.
@@ -229,8 +374,10 @@ impl Ibdwt {
         self.s(j) % f.q() * self.e(f) % f.q()
     }
 
-    /// The inverse weight of word `j` times `1/(2n)`, as a left rotation: the inverse transform of
-    /// `m = n / 2` points multiplies by `m`, and the pairing ([`pair_square`]) by 4.
+    /// The inverse weight of word `j` times `1/(2 2^log2n)`, as a left rotation: the inverse transform
+    /// of `m = n / 2` points multiplies by `m`, and the pairing ([`pair_square`]) by 4. With three
+    /// rows `m` has a factor 3 that is no rotation: [`Ibdwt::square`] multiplies the words by `3^-1`
+    /// after this one.
     pub fn unweight_shift(&self, f: Mersenne, j: usize) -> u32 {
         self.unweight_by(f, j, self.log2n + 1)
     }
@@ -258,6 +405,12 @@ impl Ibdwt {
     }
 
     fn product_unpacked(&self, words: &mut [i64], other: Option<&[i64]>) -> Result<(), String> {
+        if self.rows != 1 {
+            return Err(format!(
+                "the full-length reference runs power-of-two lengths, not {} * 2^{}",
+                self.rows, self.log2n
+            ));
+        }
         let n = self.n();
         if words.len() != n || other.is_some_and(|b| b.len() != n) {
             return Err(format!("the transform has {n} words"));
@@ -430,14 +583,85 @@ impl Ibdwt {
     }
 
     /// The weighted words of `words` in `f`, two to a point (word `2k` the real part of point `k`,
-    /// `2k + 1` its imaginary part), forward-transformed (bit-reversed order).
+    /// `2k + 1` its imaginary part), forward-transformed: each row in bit-reversed order, and with
+    /// three rows after the 3-point DFT across them, so row `j3` holds the frequencies `j = j3 (mod
+    /// 3)`.
     fn transformed(&self, f: Mersenne, words: &[i64], t: &Twiddles) -> Vec<Complex> {
         let weighted = |j: usize| f.shl(to_field(f, words[j]), self.weight_shift(f, j));
         let mut a: Vec<Complex> = (0..self.points())
             .map(|k| (weighted(2 * k), weighted(2 * k + 1)))
             .collect();
-        forward(f, &mut a, &t.forward, self.log2_points());
+        if self.rows == 3 {
+            self.dft3(f, &mut a, false);
+        }
+        for row in a.chunks_mut(self.row_points()) {
+            forward(f, row, &t.forward, self.log2_points());
+        }
         a
+    }
+
+    /// `1, c, c^2`, `c` the cube root of unity of `f`: the twiddle scale of each row. One row has only
+    /// the first, `1`, so `c` is not looked for.
+    fn cube_powers(&self, f: Mersenne) -> [u64; 3] {
+        if self.rows == 1 {
+            return [1; 3];
+        }
+        let c = f.cube_root_of_unity();
+        [1, c, f.mul(c, c)]
+    }
+
+    /// The 3-point DFT across the three rows, in place, or its inverse (without the factor `1/3`).
+    /// Column `r` is the points `r`, `r + R`, `r + 2 R` (`R` the points in a row), and point `i` of it
+    /// has `t = (R i + r) mod 3` as its index mod 3: that, not `i`, is the position the DFT's root
+    /// `c` is taken to: output `j3` is `sum_i c^(j3 t(i)) x_i`. No twiddle is wanted between this
+    /// step and the rows' transforms (Good-Thomas); `r mod 3` only picks which of the three points
+    /// is at which position.
+    fn dft3(&self, f: Mersenne, a: &mut [Complex], back: bool) {
+        let row = self.row_points();
+        let powers = self.cube_powers(f);
+        for r in 0..row {
+            let x = [a[r], a[row + r], a[2 * row + r]];
+            let slot = |i: usize| (row % 3 * i + r) % 3;
+            for out in 0..3 {
+                let mut acc = (0, 0);
+                for (inp, v) in x.iter().enumerate() {
+                    // Forward, output `out` is the frequency `j3` and input `inp` the point `i`;
+                    // back, the other way round and with the root `c^-1 = c^2`.
+                    let (j3, i) = if back { (inp, out) } else { (out, inp) };
+                    let e = j3 * slot(i) % 3;
+                    let w = powers[if back { (3 - e) % 3 } else { e }];
+                    acc = f.cadd(acc, (f.mul(v.0, w), f.mul(v.1, w)));
+                }
+                a[out * row + r] = acc;
+            }
+        }
+    }
+
+    /// [`pointwise`] on every row: the same pairing of `j` with `-j` within the row, with the twiddle
+    /// `c^j3 rho^j2` (the row's table entry times a real constant, `1` for one row).
+    fn pointwise_rows(
+        &self,
+        f: Mersenne,
+        a: &mut [Complex],
+        b: Option<&[Complex]>,
+        table: &[Complex],
+    ) {
+        let row = self.row_points();
+        let powers = self.cube_powers(f);
+        for (j3, ra) in a.chunks_mut(row).enumerate() {
+            let rb = b.map(|b| &b[j3 * row..(j3 + 1) * row]);
+            pointwise_scaled(f, ra, rb, table, self.log2_points(), powers[j3]);
+        }
+    }
+
+    /// The inverse transform of every row, then with three rows the inverse 3-point DFT across them.
+    fn inverse_rows(&self, f: Mersenne, a: &mut [Complex], table: &[Complex]) {
+        for row in a.chunks_mut(self.row_points()) {
+            inverse(f, row, table, self.log2_points());
+        }
+        if self.rows == 3 {
+            self.dft3(f, a, true);
+        }
     }
 
     /// `words <- words * other` (`other = None`: the square), through the packed transform.
@@ -448,7 +672,7 @@ impl Ibdwt {
         t31: &Twiddles,
         t61: &Twiddles,
     ) -> Result<(), String> {
-        let (n, half) = (self.n(), self.points() / 2);
+        let (n, half) = (self.n(), self.row_points() / 2);
         let what = if other.is_some() { "mul" } else { "square" };
         if words.len() != n || other.is_some_and(|b| b.len() != n) {
             return Err(format!(
@@ -463,20 +687,22 @@ impl Ibdwt {
         {
             return Err(format!("{what}: twiddle tables must have {half} entries"));
         }
-        let log2m = self.log2_points();
         let mut residues = [Vec::new(), Vec::new()];
         for (slot, (f, t)) in residues.iter_mut().zip([(M31, t31), (M61, t61)]) {
             let mut a = self.transformed(f, words, t);
             let b = other.map(|b| self.transformed(f, b, t));
-            pointwise(f, &mut a, b.as_deref(), &t.forward, log2m);
-            inverse(f, &mut a, &t.inverse, log2m);
+            self.pointwise_rows(f, &mut a, b.as_deref(), &t.forward);
+            self.inverse_rows(f, &mut a, &t.inverse);
+            // The scale left after the rotation is 1 (one row) or `3^-1` (three).
+            let third = if self.rows == 3 { f.inv(3) } else { 1 };
             *slot = (0..n)
                 .map(|j| {
                     let x = a[j / 2];
-                    f.shl(
+                    let v = f.shl(
                         if j % 2 == 0 { x.0 } else { x.1 },
                         self.unweight_shift(f, j),
-                    )
+                    );
+                    if third == 1 { v } else { f.mul(v, third) }
                 })
                 .collect::<Vec<u64>>();
         }
@@ -576,6 +802,19 @@ pub fn pointwise(
     table: &[Complex],
     log2m: u32,
 ) {
+    pointwise_scaled(f, a, b, table, log2m, 1);
+}
+
+/// [`pointwise`] with every twiddle `w^j` multiplied by `scale`, a real constant (`1`: none): the
+/// three-row transform's rows have the twiddle `c^j3 rho^j2`, `c^j3` the scale.
+fn pointwise_scaled(
+    f: Mersenne,
+    a: &mut [Complex],
+    b: Option<&[Complex]>,
+    table: &[Complex],
+    log2m: u32,
+    scale: u64,
+) {
     let m = a.len();
     for j in 0..m {
         let jm = (m - j) % m;
@@ -584,6 +823,11 @@ pub fn pointwise(
         }
         let (pj, pm) = (bit_reverse(j, log2m), bit_reverse(jm, log2m));
         let w = twiddle(f, table, j);
+        let w = if scale == 1 {
+            w
+        } else {
+            (f.mul(w.0, scale), f.mul(w.1, scale))
+        };
         let (lo, hi) = match b {
             None => pair_square(f, a[pj], a[pm], w),
             Some(b) => pair_mul(f, (a[pj], a[pm]), (b[pj], b[pm]), w),
@@ -672,10 +916,14 @@ pub fn split(hi: i64, lo: i64, bits: u32) -> (i64, i64) {
 
 /// `3^(2^p) mod 2^p - 1` on the CPU: `p` squarings of 3. 9 when `2^p - 1` is a probable prime.
 pub fn prp3(p: u32) -> Result<BigUint, String> {
-    let t = Ibdwt::new(p)?;
+    prp3_with(&Ibdwt::new(p)?)
+}
+
+/// [`prp3`] through a transform of the caller's choice (`t.p()` squarings).
+pub fn prp3_with(t: &Ibdwt) -> Result<BigUint, String> {
     let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
     let mut words = t.to_words(&BigUint::from(3u32));
-    for _ in 0..p {
+    for _ in 0..t.p() {
         t.square(&mut words, &t31, &t61)?;
     }
     Ok(t.value(&words))

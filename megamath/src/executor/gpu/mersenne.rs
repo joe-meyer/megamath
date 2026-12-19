@@ -16,6 +16,17 @@
 //! 2^11, with no head pass: load, tail, two carry passes). All are recorded once. Many squarings go
 //! into one submission; the host reads the words back only when asked.
 //!
+//! Transforms of `3 * 2^k` words (three rows, [`crate::arith::mersenne::Ibdwt::with_rows`]) run on the
+//! same stages, a quarter shorter than the next power of two for much of the range. A squaring is
+//! [`Stage::Load`] (which ends with the forward 3-point DFT across the rows), the head passes one at
+//! a time over the three rows' tiles, the tail over the rows' blocks (with the row's constant in its
+//! twiddle), the inverse passes, then [`Stage::Dft3Carry`] (the inverse DFT, and carry pass 1 from the
+//! results in workgroup memory; [`Stage::Dft3`] and [`Stage::Carry1`] for rows of under 256 words):
+//! the DFT's weights depend on the point's place in its row, so it cannot go inside the passes.
+//! [`MersenneEngine::new_async`] chooses them where they were measured faster
+//! ([`crate::arith::mersenne::Ibdwt::fastest`]), and [`MersenneEngine::with_ibdwt_async`] takes any
+//! transform.
+//!
 //! Limits: `p` from 64 to 562,036,736 (at most 2^24 words of 33.5 bits on average in 2^23 points,
 //! so one GF(M61^2) vector fits one 128 MiB storage binding; checked up to 2^24 words, see
 //! `tests/mersenne_engine.rs`). A length takes `p` up to [`crate::arith::mersenne::max_exponent`].
@@ -42,8 +53,9 @@ use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
-    PARAM_BYTES, Stage, TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP,
-    head_passes, head_twiddles, requires, tail_log2b, tail_twiddles,
+    DERIVE_POWERS_MIN_LOG2M, DFT3_CARRY_WORDS, PARAM_BYTES, Stage, TAIL_LOG2B,
+    TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP, head_passes, head_twiddles, requires,
+    tail_log2b, tail_twiddles,
 };
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
@@ -60,6 +72,13 @@ const DISPATCH_BUDGET: u64 = 1 << 14;
 /// timestamps each (so well inside one query set's 4,096): an RX 6700 XT (Vulkan, Windows) lost the
 /// device on 2,044 passes in one submission.
 const TIMED_PASSES: u64 = 512;
+
+/// Words (`n` a squaring) a submission of [`MersenneEngine::square_async`] covers at most. A squaring
+/// takes 0.5 to 0.8 ns a word on an RTX 4070 Laptop, so a submission runs tens of milliseconds. Each
+/// ends in a wait, during which the GPU idles for about a millisecond, and longer submissions
+/// amortize it: with 2^25 words instead of 2^23 a power-of-two squaring took 7 to 12% less from 5M
+/// to 150M (`docs/results/2026-12-19-mersenne-three-row-default.md`).
+const BATCH_WORDS: u64 = 1 << 25;
 
 /// Parameter blocks sit at this stride at least (the device's uniform alignment when larger).
 const SLOT_BYTES: u64 = 256;
@@ -129,10 +148,10 @@ fn check_limits(limits: &wgpu::Limits, t: &Ibdwt) -> Result<(), String> {
         .min(limits.max_buffer_size);
     if need > limit {
         return Err(format!(
-            "2^{} - 1 needs a transform of 2^{} points, whose GF(M61^2) vector is {need} bytes, but \
+            "2^{} - 1 needs a transform of {} points, whose GF(M61^2) vector is {need} bytes, but \
              the adapter binds at most {limit} bytes in one storage buffer",
             t.p(),
-            t.log2_points()
+            t.points()
         ));
     }
     Ok(())
@@ -233,7 +252,16 @@ struct Plan {
     dit_carry: Option<Stage>,
     /// The first forward pass with the load and carry pass 2 folded in ([`dif_load_pass`]).
     dif_load: Stage,
+    /// 1, or 3 for a transform of three rows ([`Ibdwt::rows`]).
+    rows: u32,
     full_slot: (u64, u64),
+    /// The inverse 3-point DFT across the rows ([`Stage::Dft3`]); three rows only.
+    dft_slot: (u64, u64),
+    /// Whether [`Stage::Dft3Carry`] does the inverse DFT and carry pass 1 in one pass: three rows of
+    /// at least [`DFT3_CARRY_WORDS`] words.
+    dft_carry: bool,
+    /// [`Stage::Dft3Carry`]'s parameters: `count` = workgroups.
+    dft_carry_slot: (u64, u64),
     pass_slots: Vec<(u64, u64)>,
     tail_slot: (u64, u64),
     chunk_slot: (u64, u64),
@@ -243,6 +271,10 @@ struct Plan {
 #[derive(Clone, Copy)]
 struct Grids {
     full: (u32, u32),
+    /// [`Stage::Dft3`]: a word of a row an invocation, in each field.
+    dft: (u32, u32),
+    /// One workgroup of [`Stage::Dft3Carry`] a [`DFT3_CARRY_WORDS`] words of each row.
+    dft_carry: (u32, u32),
     tiles: (u32, u32),
     /// One workgroup per tile, both fields in it ([`Stage::DitCarry`], [`Stage::DitCarry24`]).
     tiles_once: (u32, u32),
@@ -300,6 +332,26 @@ impl Plan {
         }
     }
 
+    /// [`Stage::Load`] of `src` into the field vectors `v31`, `v61` (with three rows, the forward
+    /// 3-point DFT across them is in it).
+    fn load(
+        &self,
+        device: &wgpu::Device,
+        b: &Buffers,
+        src: &wgpu::Buffer,
+        v31: &wgpu::Buffer,
+        v61: &wgpu::Buffer,
+    ) -> Vec<Recorded> {
+        vec![self.rec(
+            device,
+            &b.params,
+            Stage::Load,
+            &[src, v31, v61],
+            self.full_slot,
+            self.grids.full,
+        )]
+    }
+
     /// The forward passes before the tail on the field vectors `v31`, `v61`.
     fn head(
         &self,
@@ -352,6 +404,27 @@ impl Plan {
             .rev()
             .map(dit)
             .collect();
+        if self.dft_carry {
+            steps.push(self.rec(
+                device,
+                &b.params,
+                Stage::Dft3Carry,
+                &[&b.f31, &b.f61, words, &b.carries],
+                self.dft_carry_slot,
+                self.grids.dft_carry,
+            ));
+            return steps;
+        }
+        if self.rows == 3 {
+            steps.push(self.rec(
+                device,
+                &b.params,
+                Stage::Dft3,
+                &[&b.f31, &b.f61],
+                self.dft_slot,
+                self.grids.dft,
+            ));
+        }
         steps.push(self.rec(
             device,
             &b.params,
@@ -397,7 +470,14 @@ impl Plan {
         words: &wgpu::Buffer,
     ) -> (Vec<Recorded>, Vec<Recorded>) {
         let mut steps = Vec::new();
-        if let Some((&first, rest)) = self.pass_slots.split_first() {
+        // One row folds the load into the first pass; three rows run the load (with the 3-point DFT) and
+        // every pass one at a time.
+        let folded = if self.rows == 1 {
+            self.pass_slots.split_first()
+        } else {
+            None
+        };
+        if let Some((&first, rest)) = folded {
             let grid = if self.dif_load == Stage::DifLoad24 {
                 self.grids.tiles_once
             } else {
@@ -424,14 +504,8 @@ impl Plan {
                 self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles)
             }));
         } else {
-            steps.push(self.rec(
-                device,
-                &b.params,
-                Stage::Load,
-                &[words, &b.f31, &b.f61],
-                self.full_slot,
-                self.grids.full,
-            ));
+            steps.extend(self.load(device, b, words, &b.f31, &b.f61));
+            steps.extend(self.head(device, b, &b.f31, &b.f61));
         }
         let tail = [
             &b.f31,
@@ -449,7 +523,7 @@ impl Plan {
             self.tail_slot,
             self.grids.blocks,
         ));
-        if self.pass_slots.is_empty() {
+        if self.pass_slots.is_empty() || self.rows == 3 {
             steps.extend(self.finish(device, b, words));
             (steps, Vec::new())
         } else {
@@ -470,14 +544,7 @@ impl Plan {
         g31: &wgpu::Buffer,
         g61: &wgpu::Buffer,
     ) -> Vec<Recorded> {
-        let mut steps = vec![self.rec(
-            device,
-            &b.params,
-            Stage::Load,
-            &[src, g31, g61],
-            self.full_slot,
-            self.grids.full,
-        )];
+        let mut steps = self.load(device, b, src, g31, g61);
         steps.extend(self.head(device, b, g31, g61));
         steps.push(self.rec(
             device,
@@ -487,14 +554,7 @@ impl Plan {
             self.tail_slot,
             self.grids.blocks,
         ));
-        steps.push(self.rec(
-            device,
-            &b.params,
-            Stage::Load,
-            &[dst, &b.f31, &b.f61],
-            self.full_slot,
-            self.grids.full,
-        ));
+        steps.extend(self.load(device, b, dst, &b.f31, &b.f61));
         steps.extend(self.head(device, b, &b.f31, &b.f61));
         let tail = [
             &b.f31,
@@ -530,7 +590,7 @@ fn flatten64(v: &[Complex]) -> Vec<u64> {
 }
 
 impl MersenneEngine {
-    /// An engine for `2^p - 1`, its transform chosen by [`Ibdwt::new`], its twiddle tables uploaded,
+    /// An engine for `2^p - 1`, its transform chosen by [`Ibdwt::fastest`], its twiddle tables uploaded,
     /// its stages in the faster form the device runs ([`Int64Mode::for_caps`]: native 64-bit integers
     /// where the device has `SHADER_INT64`, emulated ones otherwise, as in every browser).
     pub async fn new_async(gpu: &Gpu, p: u32) -> Result<MersenneEngine, String> {
@@ -552,7 +612,31 @@ impl MersenneEngine {
                 missing.join(" and ")
             ));
         }
-        let t = Ibdwt::new(p)?;
+        Self::with_ibdwt_in_async(gpu, Ibdwt::fastest(p)?, mode).await
+    }
+
+    /// An engine for the transform `t`, of one row (a power of two, as [`MersenneEngine::new_async`]
+    /// makes) or three (`3 * 2^k` words, [`Ibdwt::with_rows`], [`Ibdwt::shortest`]), in the stages' form
+    /// for the device ([`Int64Mode::for_caps`]).
+    pub async fn with_ibdwt_async(gpu: &Gpu, t: Ibdwt) -> Result<MersenneEngine, String> {
+        Self::with_ibdwt_in_async(gpu, t, Int64Mode::for_caps(gpu.caps())).await
+    }
+
+    /// [`MersenneEngine::with_ibdwt_async`] with the stages in `mode`. An error when the device cannot
+    /// run it, or has too small limits for `t`.
+    pub async fn with_ibdwt_in_async(
+        gpu: &Gpu,
+        t: Ibdwt,
+        mode: Int64Mode,
+    ) -> Result<MersenneEngine, String> {
+        let missing = gpu.caps().missing(requires(mode));
+        if !missing.is_empty() {
+            return Err(format!(
+                "the Mersenne engine in {} needs {}, which the adapter lacks",
+                mode.name(),
+                missing.join(" and ")
+            ));
+        }
         check_limits(&gpu.device.limits(), &t)?;
         gpu.check_health()?;
         Self::build(gpu, t, mode).await.map_err(|e| gpu.explain(e))
@@ -565,8 +649,11 @@ impl MersenneEngine {
 
     async fn build(gpu: &Gpu, t: Ibdwt, mode: Int64Mode) -> Result<MersenneEngine, String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
+        let rows = t.rows();
         let (n, log2n, log2m) = (t.n(), t.log2n(), t.log2_points());
+        // `points` is all the rows' points, `2^log2m` in each ([`Ibdwt::row_points`]).
         let points = t.points();
+        let row_points = t.row_points();
         let chunks = n.div_ceil(CARRY_CHUNK);
         let passes = head_passes(log2m);
         // DifLoad settles whole chunks of the tile; every length with head passes is a multiple.
@@ -588,14 +675,22 @@ impl MersenneEngine {
                     | Stage::DitCarry24
             )
         };
-        let dit_carry = if passes.is_empty() {
+        // Three rows run the passes one at a time: the 3-point DFT does not commute with them (its
+        // weights depend on the point's place in the row), so `DifLoad` (the load is `Load`'s, with the
+        // forward DFT) and `DitCarry` (`Dft3` comes before `Carry1`) are not used.
+        let dit_carry = if passes.is_empty() || rows != 1 {
             None
         } else {
             two_field_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B)
         };
         let dif_load = dif_load_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B);
+        let dft_carry = rows == 3 && (1u64 << log2n) >= u64::from(DFT3_CARRY_WORDS);
         let unused = |s: Stage| {
-            (passes.is_empty() && head_stage(s))
+            (matches!(s, Stage::Dft3) && (rows == 1 || dft_carry))
+                || (s == Stage::Dft3Carry && !dft_carry)
+                || (s == Stage::Carry1 && dft_carry)
+                || (rows != 1 && matches!(s, Stage::DifLoad | Stage::DifLoad24))
+                || (passes.is_empty() && head_stage(s))
                 || (matches!(s, Stage::DifLoad | Stage::DifLoad24) && s != dif_load)
                 || (matches!(s, Stage::DitCarry | Stage::DitCarry24) && Some(s) != dit_carry)
         };
@@ -605,7 +700,7 @@ impl MersenneEngine {
                 Program::compile_with_async(
                     gpu,
                     stage.name(),
-                    stage.source(mode, t.word_width()),
+                    stage.source_rows(mode, t.word_width(), rows),
                     !stage.writes_workgroup_memory_first(),
                 )
                 .await?,
@@ -639,16 +734,35 @@ impl MersenneEngine {
             param_words.resize(param_words.len().div_ceil(stride) * stride, 0);
             (offset, PARAM_BYTES)
         };
-        let full_slot = slot(n, 0, 0);
+        // One invocation a word, or with three rows (`Load` has the forward 3-point DFT) a word of a
+        // row, for the word of each.
+        let full_slot = slot(n / rows as usize, 0, 0);
+        // The inverse 3-point DFT across the rows: a word of a row in each field.
+        let dft_slot = slot(2 * n / rows as usize, 0, 0);
+        // The same, and carry pass 1, a workgroup a DFT3_CARRY_WORDS words of each row.
+        let dft_groups = if dft_carry {
+            (1usize << log2n) / DFT3_CARRY_WORDS as usize
+        } else {
+            0
+        };
+        let dft_carry_slot = slot(dft_groups, 0, 0);
         let pass_slots: Vec<(u64, u64)> = passes
             .iter()
             .map(|&(lo, m)| slot(points >> TAIL_LOG2B, lo, m))
             .collect();
         let log2b = tail_log2b(log2m);
         // One workgroup per block and its mirror; one for the single block when there is one.
-        let tail_groups = (points >> log2b).div_ceil(2);
+        // (and the same for each row)
+        let tail_groups = rows as usize * (row_points >> log2b).div_ceil(2);
         let tail_slot = slot(tail_groups, log2b, 0);
         let chunk_slot = slot(chunks, 0, 0);
+        // The first pass multiplies out the twiddles `a^2` and `a^3` of its radix-4 groups from the
+        // lengths where that beats reading them (`Stage::DitCarry24`; `Stage::DifLoad24` always does).
+        if let Some(&(first, _)) = pass_slots.first()
+            && log2m >= DERIVE_POWERS_MIN_LOG2M
+        {
+            param_words[first as usize / 4 + 11] = 1;
+        }
 
         // Millions of sequential multiplies on this thread at the largest lengths: fine natively; in a
         // browser this blocks the page for a moment at large `p`.
@@ -760,14 +874,24 @@ impl MersenneEngine {
         // inside the tail.
         let plan = Plan {
             programs,
+            rows,
             dit_carry,
             dif_load,
             full_slot,
+            dft_slot,
+            dft_carry,
+            dft_carry_slot,
             pass_slots,
             tail_slot,
             chunk_slot,
             grids: Grids {
-                full: grid(n64),
+                full: grid(n64 / u64::from(rows)),
+                dft: grid(2 * n64 / u64::from(rows)),
+                dft_carry: {
+                    let groups = (dft_groups as u64).max(1);
+                    let x = groups.min(65_535);
+                    (x as u32, groups.div_ceil(x) as u32)
+                },
                 tiles: grid(((2 * points64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 tiles_once: grid((points64 >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 blocks: grid(2 * tail_groups as u64 * u64::from(WORKGROUP)),
@@ -916,9 +1040,11 @@ impl MersenneEngine {
         Ok(())
     }
 
-    /// Squares the state `iterations` times. Submits batches of at most 2^23 / n squarings and at
-    /// most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring, and
-    /// waits after each, so no submission runs long and a failure surfaces promptly.
+    /// Squares the state `iterations` times. Submits batches of at most `BATCH_WORDS` / n squarings
+    /// and at most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring,
+    /// and keeps one batch queued behind the one running (it waits for a batch only after submitting
+    /// the next), so the GPU does not idle between batches, no submission runs long and a failure
+    /// surfaces within a batch.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         self.usable(gpu)?;
         let out = match gpu.check_health() {
@@ -936,9 +1062,10 @@ impl MersenneEngine {
             .await
     }
 
-    /// Replays `steps` `times` times: batches of at most 2^23 / n repetitions and
+    /// Replays `steps` `times` times: batches of at most `BATCH_WORDS` / n repetitions and
     /// [`DISPATCH_BUDGET`] dispatches (at least one repetition), each batch ending with `settle`,
-    /// waiting after each. So the words are settled and the carries zero after every batch.
+    /// each waited for after the next is submitted (and the last one at the end). So the words are
+    /// settled and the carries zero after every batch, and at the end of the run.
     async fn run_steps(
         &self,
         gpu: &Gpu,
@@ -947,10 +1074,11 @@ impl MersenneEngine {
         times: u64,
     ) -> Result<(), String> {
         let per = steps.len() as u64;
-        let batch = ((1u64 << 23) >> self.t.log2n())
+        let batch = (BATCH_WORDS / self.t.n() as u64)
             .min(DISPATCH_BUDGET.saturating_sub(settle.len() as u64) / per)
             .max(1);
         let mut done = 0;
+        let mut running = None;
         while done < times {
             let count = batch.min(times - done);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -962,10 +1090,16 @@ impl MersenneEngine {
                     pass.dispatch_workgroups(step.grid.0, step.grid.1, 1);
                 }
             }
-            gpu.queue.submit([enc.finish()]);
-            gpu.wait_async().await?;
-            gpu.check_health()?;
+            let submitted = gpu.submit_tracked(enc.finish());
+            if let Some(before) = running.replace(submitted) {
+                gpu.wait_submitted_async(before).await?;
+                gpu.check_health()?;
+            }
             done += count;
+        }
+        if let Some(last) = running {
+            gpu.wait_submitted_async(last).await?;
+            gpu.check_health()?;
         }
         Ok(())
     }
@@ -1010,7 +1144,7 @@ impl MersenneEngine {
     ) -> Result<Result<StageTimes, String>, String> {
         let (steps, settle) = (&self.iteration, &self.settle);
         let per = steps.len() as u64;
-        let batch = ((1u64 << 23) >> self.t.log2n())
+        let batch = ((1u64 << 23) / self.t.n() as u64)
             .min(TIMED_PASSES.saturating_sub(settle.len() as u64) / per)
             .max(1);
         let slots = batch.min(times) * per + settle.len() as u64;
@@ -1407,13 +1541,29 @@ pub async fn prp3_checked_async(
     gpu: &Gpu,
     p: u32,
     opts: &CheckOptions,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<Prp3Report, String> {
     if opts.block == 0 || opts.blocks_per_verify == 0 {
         return Err("block and blocks_per_verify must be at least 1".to_string());
     }
     let mode = opts.int64.unwrap_or(Int64Mode::for_caps(gpu.caps()));
-    let mut engine = MersenneEngine::new_in_async(gpu, p, mode).await?;
+    let engine = MersenneEngine::new_in_async(gpu, p, mode).await?;
+    prp3_checked_on_async(gpu, engine, opts, progress).await
+}
+
+/// [`prp3_checked_async`] on an engine you built, for `2^p - 1` with `p` that of its transform
+/// ([`MersenneEngine::ibdwt`]): a transform of three rows, say ([`MersenneEngine::with_ibdwt_async`]).
+/// `opts.int64` is not read: the engine has its form already.
+pub async fn prp3_checked_on_async(
+    gpu: &Gpu,
+    mut engine: MersenneEngine,
+    opts: &CheckOptions,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Prp3Report, String> {
+    if opts.block == 0 || opts.blocks_per_verify == 0 {
+        return Err("block and blocks_per_verify must be at least 1".to_string());
+    }
+    let p = engine.ibdwt().p();
     engine.enable_check_async(gpu).await?;
     let three = engine.ibdwt().to_words(&BigUint::from(3u32));
     let (block, total) = (u64::from(opts.block), u64::from(p));
@@ -1590,7 +1740,7 @@ mod tests {
         };
         let err = check_limits(&small, &t).expect_err("128 MiB does not fit 64 MiB");
         assert!(
-            err.contains("2^23 points") && err.contains("67108864"),
+            err.contains("8388608 points") && err.contains("67108864"),
             "{err}"
         );
     }

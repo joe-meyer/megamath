@@ -20,6 +20,7 @@
 //! `array<i64>` (or `vec2<u32>`), one per chunk; the flag one `u32`.
 
 use super::{ENABLE_INT64, Int64Mode, wide_wgsl};
+use crate::arith::gfq::{M31, M61, Mersenne};
 use crate::arith::mersenne::{CARRY_CHUNK, WordWidth};
 use crate::scheme::Caps;
 
@@ -68,7 +69,10 @@ pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32) -> Vec<T> {
 /// The engine builds them for every pass but the first. The first (`lo + m = log2m`) reads `powers`
 /// itself, the start of the tails' table: its stage `s` reads entries only `2^(m - s)` apart, and
 /// its own table would be twice the bytes (on an RTX 4070 Laptop it made `Stage::DifLoad` slower
-/// from `2^19` points up).
+/// from `2^19` points up, and `Stage::DifLoad24` slower at 72,000,007: 242 to 264 µs with the stages
+/// 1 to `m - 2` dense, 281 µs with all). What helps instead is reading fewer of those twiddles: the
+/// two-field first passes read one twiddle `a` of a radix-4 group and multiply out `a^2` and `a^3`
+/// ([`DERIVE_POWERS_MIN_LOG2M`]).
 pub fn head_twiddles<T: Copy>(powers: &[T], log2m: u32, lo: u32, m: u32) -> Vec<T> {
     assert_eq!(
         powers.len(),
@@ -255,19 +259,32 @@ fn pairmul{q}(a: C{q}, c: C{q}, ay: C{q}, cy: C{q}, w: C{q}) -> Pair{q} {{
 }
 
 /// The parameter block, the word layout and weights, the CRT and the split (twins of
-/// `Ibdwt::{start, bits, s, weight_shift, unweight_shift}`, `crt` and `split`).
+/// `Ibdwt::{start, bits, s, weight_shift, unweight_shift}`, `crt` and `split`). `n` is the number of
+/// words, `ROWS 2^log2n` with `ROWS` a constant of the module, 1 or 3 ([`Stage::source_rows`] sets it,
+/// `Ibdwt::rows`): a constant, not a field of the block, so the power-of-two form carries no test of
+/// it; `log2n` is `log2` of the words in a row, as `Ibdwt::log2n`.
 const ENGINE_WGSL: &str = "
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
+const ROWS: u32 = 1u;
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: i64, lo: i64 }
 struct Split { d: i32, carry: i64 }
 
-// Word j starts at bit ceil(j p / n) and has bits(j) bits.
-fn start(j: u32) -> u64 { return (u64(j) * u64(prm.p) + u64((1u << prm.log2n) - 1u)) >> prm.log2n; }
+// Word j starts at bit ceil(j p / n) and has bits(j) bits. n = rows 2^log2n, with rows 1 or 3
+// (ROWS): ceil(j p / n) = floor(floor((j p + n - 1) / 2^log2n) / rows).
+fn start(j: u32) -> u64 {
+    let t = (u64(j) * u64(prm.p) + u64(prm.n) - 1lu) >> prm.log2n;
+    if (ROWS != 3u) { return t; }
+    return t / 3lu;
+}
 fn bits(j: u32) -> u32 { return u32(start(j + 1u) - start(j)); }
 // s_j = n start(j) - j p, in 0..n.
-fn s_of(j: u32) -> u32 { return u32((start(j) << prm.log2n) - u64(j) * u64(prm.p)); }
+fn s_of(j: u32) -> u32 {
+    var sn = start(j) << prm.log2n;
+    if (ROWS == 3u) { sn = sn + (sn << 1u); }
+    return u32(sn - u64(j) * u64(prm.p));
+}
 fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
 // The inverse weight times 1/(2n): the inverse transform of n/2 points and the pairing's 4.
 fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - (prm.log2n + 1u) % q) % q; }
@@ -465,16 +482,28 @@ fn dit4_61(p0: C61, bb: C61, cc: C61, dd: C61, neg: bool) -> Q61 {
 
 /// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
 const ENGINE_WGSL_EMULATED: &str = "
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
+const ROWS: u32 = 1u;
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: W, lo: W }
 struct Split { d: i32, carry: W }
 
-// start(j) <= p < 2^32, so it is returned as a u32; j p is formed in W.
-fn start(j: u32) -> u32 { return wshr(wadd(wmul(j, prm.p), W((1u << prm.log2n) - 1u, 0u)), prm.log2n).x; }
+// start(j) <= p < 2^32, so it is returned as a u32; j p is formed in W. With three rows the shifted
+// j p + n - 1 is at most 3 p + 2 (j <= n), below 2^32 for every p the transform takes (at most
+// 427,819,008: `the_three_row_exponents_keep_start_in_a_u32` checks), so it fits a u32 before its
+// division by 3.
+fn start(j: u32) -> u32 {
+    let t = wshr(wadd(wmul(j, prm.p), W(prm.n - 1u, 0u)), prm.log2n).x;
+    if (ROWS != 3u) { return t; }
+    return t / 3u;
+}
 fn bits(j: u32) -> u32 { return start(j + 1u) - start(j); }
-fn s_of(j: u32) -> u32 { return wsub(wshl(W(start(j), 0u), prm.log2n), wmul(j, prm.p)).x; }
+fn s_of(j: u32) -> u32 {
+    var sn = wshl(W(start(j), 0u), prm.log2n);
+    if (ROWS == 3u) { sn = wadd(sn, wshl(sn, 1u)); }
+    return wsub(sn, wmul(j, prm.p)).x;
+}
 fn wshift(j: u32, q: u32, e: u32) -> u32 { return s_of(j) % q * e % q; }
 // The inverse weight times 1/(2n): the inverse transform of n/2 points and the pairing's 4.
 fn unshift(j: u32, q: u32, e: u32) -> u32 { return (2u * q - wshift(j, q, e) - (prm.log2n + 1u) % q) % q; }
@@ -517,7 +546,52 @@ fn prefix(mode: Int64Mode) -> String {
         Int64Mode::Native => ENGINE_WGSL,
         Int64Mode::Emulated => ENGINE_WGSL_EMULATED,
     };
-    format!("{}{}{engine}", field_wgsl(mode), pair_wgsl())
+    format!(
+        "{}{}{engine}{}",
+        field_wgsl(mode),
+        pair_wgsl(),
+        row_wgsl(mode)
+    )
+}
+
+/// The constants of the three-row transform ([`Stage::source_rows`]), which the stages that run it
+/// use and the others carry unused: the cube root of unity `c` of each field
+/// ([`Mersenne::cube_root_of_unity`]) and `fw{q}(e) = c^e`, the row's twiddle scale and the forward
+/// 3-point DFT's weights, `bw{q}(e) = c^e / 3`, the inverse DFT's (the `1/3` of the scale
+/// [`crate::arith::mersenne`] describes is in it).
+fn row_wgsl(mode: Int64Mode) -> String {
+    let one = |f: Mersenne| -> [[u64; 3]; 2] {
+        let c = f.cube_root_of_unity();
+        let c2 = f.mul(c, c);
+        let third = f.inv(3);
+        [[1, c, c2], [third, f.mul(c, third), f.mul(c2, third)]]
+    };
+    let lit = |v: u64, wide: bool| match (wide, mode) {
+        (false, _) => format!("{v}u"),
+        (true, Int64Mode::Native) => format!("{v}lu"),
+        (true, Int64Mode::Emulated) => format!("W({}u, {}u)", v as u32, (v >> 32) as u32),
+    };
+    let mut out = String::new();
+    for (q, f, wide) in [("31", M31, false), ("61", M61, true)] {
+        let ty = if !wide {
+            "u32"
+        } else if mode == Int64Mode::Native {
+            "u64"
+        } else {
+            "W"
+        };
+        let [fw, bw] = one(f);
+        for (name, v) in [("fw", fw), ("bw", bw)] {
+            out.push_str(&format!(
+                "
+fn {name}{q}(e: u32) -> {ty} {{ return select(select({a}, {b}, e == 1u), {c}, e == 2u); }}",
+                a = lit(v[0], wide),
+                b = lit(v[1], wide),
+                c = lit(v[2], wide),
+            ));
+        }
+    }
+    out
 }
 
 /// The WGSL type of one GF(M61) value in `mode`.
@@ -606,6 +680,20 @@ pub enum Stage {
     /// chunk. Needs those device limits, above WebGPU's defaults. Grid, parameters and bindings as
     /// `DitCarry`.
     DitCarry24,
+    /// The inverse 3-point DFT across the three rows of a transform of `3 * 2^lp` points
+    /// ([`Stage::source_rows`] with 3 rows), both fields, in place on `f31` and `f61`: the output of
+    /// row `i` from the three rows' words at the same place, with the weights of the column's
+    /// points (their index mod 3 is `(R i + r) mod 3`, `R = 2^lp`) and the `1/3` of the scale. The
+    /// forward one is in [`Stage::Load`]. `count = 2 * 2R` invocations, a word of a row each, the first
+    /// `2R` in GF(M31^2). Bindings: `f31`, `f61`.
+    Dft3,
+    /// [`Stage::Dft3`] and [`Stage::Carry1`] in one pass, for three rows of at least
+    /// [`DFT3_CARRY_WORDS`] words each: a workgroup takes that many words of each row at the same
+    /// place (coalesced reads of both fields), runs the inverse 3-point DFT on them into workgroup
+    /// memory (nothing is written back), and then each of its invocations runs carry pass 1 of one
+    /// chunk of those words, as `Carry1` does. `count = groups` workgroups, [`DFT3_CARRY_WORKGROUP`]
+    /// invocations each. Bindings as `Carry1`: `f31` (read), `f61` (read), `words`, `carries`.
+    Dft3Carry,
     /// Carry pass 2, per chunk; sets `flag[0]` when a carry runs past its chunk, and zeroes the carry
     /// it took, so the words are settled and the carries all zero after it. `count = chunks`.
     /// Bindings: `words`, `carries`, `flag`.
@@ -615,7 +703,7 @@ pub enum Stage {
 impl Stage {
     /// Every stage: those one squaring uses, in the order it first uses them, then the two only a
     /// multiply uses.
-    pub const ALL: [Stage; 12] = [
+    pub const ALL: [Stage; 14] = [
         Stage::Load,
         Stage::DifLoad,
         Stage::DifLoad24,
@@ -628,6 +716,8 @@ impl Stage {
         Stage::Carry2,
         Stage::TailFwd,
         Stage::TailMul,
+        Stage::Dft3,
+        Stage::Dft3Carry,
     ];
 
     /// A short name for labels and messages.
@@ -643,6 +733,8 @@ impl Stage {
             Stage::DitCarry24 => "mersenne dit carry 24k",
             Stage::Carry1 => "mersenne carry1",
             Stage::Carry2 => "mersenne carry2",
+            Stage::Dft3 => "mersenne dft3",
+            Stage::Dft3Carry => "mersenne dft3 carry",
             Stage::TailFwd => "mersenne tail forward",
             Stage::TailMul => "mersenne tail multiply",
         }
@@ -661,6 +753,7 @@ impl Stage {
                 | Stage::Dit
                 | Stage::DitCarry
                 | Stage::DitCarry24
+                | Stage::Dft3Carry
                 | Stage::Tail
                 | Stage::TailFwd
                 | Stage::TailMul
@@ -683,8 +776,9 @@ impl Stage {
             Stage::DitCarry | Stage::DitCarry24 => {
                 &["data31", "tab31", "data61", "tab61", "words", "carries"]
             }
-            Stage::Carry1 => &["f31", "f61", "words", "carries"],
+            Stage::Carry1 | Stage::Dft3Carry => &["f31", "f61", "words", "carries"],
             Stage::Carry2 => &["words", "carries", "flag"],
+            Stage::Dft3 => &["f31", "f61"],
         }
     }
 
@@ -692,7 +786,27 @@ impl Stage {
     /// starts with `enable wgpu_int64;`; in [`Int64Mode::Emulated`] it uses no optional feature. Only
     /// the stages that touch the words (see the module docs) depend on `words`.
     pub fn source(self, mode: Int64Mode, words: WordWidth) -> String {
-        let emulated = mode == Int64Mode::Emulated;
+        self.source_rows(mode, words, 1)
+    }
+
+    /// [`Stage::source`] for words laid out in `rows` rows, `rows` 1 or 3: the transform of `n = rows
+    /// 2^log2n` words, whose word boundaries and weights (`start`, `s_of`) the stages that touch the
+    /// words compute for that `n`. `rows` is a constant of the source, so one row has the code it always
+    /// had. The transform stages run one row only: a transform of three rows is the word layout of
+    /// this and a 3-point DFT that is not in them yet.
+    ///
+    /// # Panics
+    ///
+    /// If `rows` is not 1 or 3.
+    pub fn source_rows(self, mode: Int64Mode, words: WordWidth, rows: u32) -> String {
+        assert!(matches!(rows, 1 | 3), "{rows} rows: the layout has 1 or 3");
+        self.source_text(mode, words).replace(
+            "const ROWS: u32 = 1u;",
+            &format!("const ROWS: u32 = {rows}u;"),
+        )
+    }
+
+    fn source_text(self, mode: Int64Mode, words: WordWidth) -> String {
         let w61 = word61(mode);
         let wide = words == WordWidth::Wide;
         let forms = Words::new(mode, words);
@@ -706,12 +820,10 @@ impl Stage {
                     word = forms.word,
                     weigh = forms.weigh(),
                 ),
-                "    let d = words[i];
-    f31[i] = weigh31(d, i);
-    f61[i] = weigh61(d, i);"
-                    .to_string(),
+                load_body(mode),
             ),
             Stage::Carry2 => carry2(&forms),
+            Stage::Dft3 => dft3(mode),
             Stage::Carry1 if wide => wide_carry1(mode),
             Stage::Dif => return head(Head::Dif, &forms),
             Stage::DifLoad => return head(Head::DifLoad, &forms),
@@ -722,48 +834,8 @@ impl Stage {
             Stage::Tail => return tail(Middle::Square, mode),
             Stage::TailFwd => return tail(Middle::None, mode),
             Stage::TailMul => return tail(Middle::Product, mode),
-            Stage::Carry1 if emulated => (
-                "@group(0) @binding(1) var<storage, read> f31: array<u32>;
-@group(0) @binding(2) var<storage, read> f61: array<W>;
-@group(0) @binding(3) var<storage, read_write> words: array<i32>;
-@group(0) @binding(4) var<storage, read_write> carries: array<W>;"
-                    .to_string(),
-                format!(
-                    "    let j0 = i * {CARRY_CHUNK}u;
-    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
-    var carry = W(0u, 0u);
-    for (var j = j0; j < j1; j = j + 1u) {{
-        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
-        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
-        let v = crt(r31, r61);
-        let sp = split(v.hi, wadd(v.lo, carry), bits(j));
-        words[j] = sp.d;
-        carry = sp.carry;
-    }}
-    carries[i] = carry;"
-                ),
-            ),
-            Stage::Carry1 => (
-                "@group(0) @binding(1) var<storage, read> f31: array<u32>;
-@group(0) @binding(2) var<storage, read> f61: array<u64>;
-@group(0) @binding(3) var<storage, read_write> words: array<i32>;
-@group(0) @binding(4) var<storage, read_write> carries: array<i64>;"
-                    .to_string(),
-                format!(
-                    "    let j0 = i * {CARRY_CHUNK}u;
-    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
-    var carry = i64(0);
-    for (var j = j0; j < j1; j = j + 1u) {{
-        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
-        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
-        let v = crt(r31, r61);
-        let sp = split(v.hi, v.lo + carry, bits(j));
-        words[j] = sp.d;
-        carry = sp.carry;
-    }}
-    carries[i] = carry;"
-                ),
-            ),
+            Stage::Carry1 => carry1(mode),
+            Stage::Dft3Carry => return dft3_carry(mode, wide),
         };
         format!(
             "{prefix}
@@ -933,6 +1005,117 @@ fn residue61(d: W) -> W {
     }
 }
 
+/// The three-row forms of [`Stage::Load`] and [`Stage::Dft3`] ([`Stage::source_rows`]): the 3-point DFT
+/// across the rows is done by them, a word at a time (its weights are real constants, so the real
+/// and imaginary parts of a point never mix and the word is the unit). Word `w` of a row is at
+/// `row 2^(lp + 1) + w`, in the point `r = w / 2` of the row, whose index mod 3 is `(R i + r) mod 3`
+/// for row `i` (`R = 2^lp`): the root of output row `j3` from input row `i` is `c^(j3 t)` with
+/// `t = (R i + r) mod 3` forward, and `c^-(i t') / 3` inverse (`t' = (R j3 + r) mod 3`, `j3` the input
+/// row, `i` the output row). `c^2 = -1 - c`, so each output is a sum of differences of the three
+/// words and at most one product by `c` (`c / 3`, with the `1/3`, in the inverse):
+///
+/// - forward, with `x[m]` the word of the row whose `t` is `m` (`t` runs through 0, 1, 2 over the
+///   rows, as `R` is a unit mod 3): output row 0 is `x[0] + x[1] + x[2]`, row 1 is
+///   `(x[0] - x[2]) + c (x[1] - x[2])`, row 2 is `(x[0] - x[1]) + c (x[2] - x[1])`;
+/// - inverse, with `x[k]` the word of row `k`, and output row `i`'s `t'` as above: `t' = 0` gives
+///   `(x[0] + x[1] + x[2]) / 3`, `t' = 1` gives `((x[0] - x[1]) + c (x[2] - x[1])) / 3` and `t' = 2`
+///   gives `((x[0] - x[2]) + c (x[1] - x[2])) / 3`.
+///
+/// This is the body of [`Stage::Load`]: one invocation a column word `w < 2 R`, loading the word of
+/// each row, weighing it and writing the three outputs. With one row it is the plain
+/// `f[i] = weigh(words[i], i)`, one invocation a word.
+fn load_body(mode: Int64Mode) -> String {
+    let ty61 = if mode == Int64Mode::Emulated {
+        "W"
+    } else {
+        "u64"
+    };
+    // The outputs of one field: rows 0, 1 and 2 from the words `x{q}` (`kk` orders them by t).
+    let mut sums = String::new();
+    for q in ["31", "61"] {
+        sums.push_str(&format!(
+            "
+    {{
+        let a = add{q}(add{q}(x{q}[0], x{q}[1]), x{q}[2]);
+        let b = add{q}(sub{q}(x{q}[kk[0]], x{q}[kk[2]]), mul{q}(sub{q}(x{q}[kk[1]], x{q}[kk[2]]), fw{q}(1u)));
+        let c = add{q}(sub{q}(x{q}[kk[0]], x{q}[kk[1]]), mul{q}(sub{q}(x{q}[kk[2]], x{q}[kk[1]]), fw{q}(1u)));
+        f{q}[i] = a;
+        f{q}[step + i] = b;
+        f{q}[2u * step + i] = c;
+    }}"
+        ));
+    }
+    format!(
+        "    if (ROWS != 3u) {{
+        let d = words[i];
+        f31[i] = weigh31(d, i);
+        f61[i] = weigh61(d, i);
+        return;
+    }}
+    let step = 2u << prm.lp;
+    let t0 = ((1u << prm.lp) % 3u);
+    let r = (i >> 1u) % 3u;
+    // kk[m]: the row whose t is m (t = (t0 k + r) mod 3, and t0 is its own inverse mod 3).
+    var kk: array<u32, 3>;
+    for (var m = 0u; m < 3u; m = m + 1u) {{ kk[m] = ((m + 3u - r) % 3u * t0) % 3u; }}
+    var x31: array<u32, 3>;
+    var x61: array<{ty61}, 3>;
+    for (var k = 0u; k < 3u; k = k + 1u) {{
+        let j = k * step + i;
+        let d = words[j];
+        x31[k] = weigh31(d, j);
+        x61[k] = weigh61(d, j);
+    }}{sums}",
+    )
+}
+
+/// [`Stage::Dft3`]: the inverse 3-point DFT across the rows of the field vectors ([`load_body`] has
+/// the forward one), in place, a word of a row an invocation: the first `2 R` in GF(M31^2), the rest
+/// in GF(M61^2). It reads the three rows' words `x[k]` at the same place and writes the three
+/// outputs, row `i` being, with `t = (R i + r) mod 3`: `t = 0`: `(x[0] + x[1] + x[2]) / 3`; `t = 1`:
+/// `((x[0] - x[1]) + c (x[2] - x[1])) / 3`; `t = 2`: `((x[0] - x[2]) + c (x[1] - x[2])) / 3`
+/// (`c^2 = -1 - c`; the `bw` weights have the `1/3`).
+fn dft3(mode: Int64Mode) -> (String, String) {
+    let ty = word61(mode);
+    let mut decls = format!(
+        "@group(0) @binding(1) var<storage, read_write> f31: array<u32>;
+@group(0) @binding(2) var<storage, read_write> f61: array<{ty}>;
+"
+    );
+    for q in ["31", "61"] {
+        decls.push_str(&format!(
+            "
+// Word w of the rows of field {q}.
+fn dft3_{q}(w: u32) {{
+    let step = 2u << prm.lp;
+    let t0 = (1u << prm.lp) % 3u;
+    let r = (w >> 1u) % 3u;
+    let x0 = f{q}[w];
+    let x1 = f{q}[step + w];
+    let x2 = f{q}[2u * step + w];
+    for (var o = 0u; o < 3u; o = o + 1u) {{
+        let t = (t0 * o + r) % 3u;
+        var out = mul{q}(add{q}(add{q}(x0, x1), x2), bw{q}(0u));
+        if (t != 0u) {{
+            var a = sub{q}(x0, x1);
+            var b = sub{q}(x2, x1);
+            if (t == 2u) {{ a = sub{q}(x0, x2); b = sub{q}(x1, x2); }}
+            out = add{q}(mul{q}(a, bw{q}(0u)), mul{q}(b, bw{q}(1u)));
+        }}
+        f{q}[o * step + w] = out;
+    }}
+}}
+"
+        ));
+    }
+    (
+        decls,
+        "    let words = 2u << prm.lp;
+    if (i < words) { dft3_31(i); } else { dft3_61(i - words); }"
+            .to_string(),
+    )
+}
+
 /// [`Stage::Carry2`]: the carry out of the previous chunk settles into this chunk's first words. It
 /// also zeroes that carry (only this invocation reads it), so a [`Stage::DifLoad`] after it adds
 /// nothing twice.
@@ -964,6 +1147,125 @@ fn carry2(w: &Words) -> (String, String) {
             nonzero = w.nonzero("carry"),
             carried = w.carried("words[j]", "j"),
         ),
+    )
+}
+
+/// The declarations and body of [`Stage::Carry1`] for narrow (`i32`) words.
+fn carry1(mode: Int64Mode) -> (String, String) {
+    let emulated = mode == Int64Mode::Emulated;
+    let (f61, carry, zero, add, split) = if emulated {
+        ("W", "W", "W(0u, 0u)", "wadd(v.lo, carry)", "split")
+    } else {
+        ("u64", "i64", "i64(0)", "v.lo + carry", "split")
+    };
+    (
+        format!(
+            "@group(0) @binding(1) var<storage, read> f31: array<u32>;
+@group(0) @binding(2) var<storage, read> f61: array<{f61}>;
+@group(0) @binding(3) var<storage, read_write> words: array<i32>;
+@group(0) @binding(4) var<storage, read_write> carries: array<{carry}>;"
+        ),
+        format!(
+            "    let j0 = i * {CARRY_CHUNK}u;
+    let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
+    var carry = {zero};
+    for (var j = j0; j < j1; j = j + 1u) {{
+        let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
+        let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
+        let v = crt(r31, r61);
+        let sp = {split}(v.hi, {add}, bits(j));
+        words[j] = sp.d;
+        carry = sp.carry;
+    }}
+    carries[i] = carry;"
+        ),
+    )
+}
+
+/// Words of each row a workgroup of [`Stage::Dft3Carry`] takes.
+pub const DFT3_CARRY_WORDS: u32 = 256;
+
+/// Invocations a workgroup of [`Stage::Dft3Carry`] has, [`WORKGROUP`] like most stages: one a word of
+/// the DFT and, of those, one a chunk of the `3 * DFT3_CARRY_WORDS` words it holds (48) for the carry.
+pub const DFT3_CARRY_WORKGROUP: u32 = 256;
+
+/// [`Stage::Dft3Carry`]: the inverse 3-point DFT ([`dft3`]) of [`DFT3_CARRY_WORDS`] words of each
+/// row at the same place, into workgroup memory, and carry pass 1 ([`carry1`] or [`wide_carry1`]) of
+/// each chunk of them from there. Each chunk of 16 words sits in 17 slots (one spare, so the
+/// invocations, a chunk apart, fall in different banks).
+fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
+    let ty61 = word61(mode);
+    let (decls, body) = if wide {
+        wide_carry1(mode)
+    } else {
+        carry1(mode)
+    };
+    let l = DFT3_CARRY_WORDS;
+    let chunk = CARRY_CHUNK as u32;
+    let chunks = 3 * l / chunk;
+    let slots = chunks * (chunk + 1);
+    let body = body
+        .replace("f31[j]", "s31[lj0 + j - j0]")
+        .replace("f61[j]", "s61[lj0 + j - j0]");
+    let mut fill = String::new();
+    for q in ["31", "61"] {
+        fill.push_str(&format!(
+            "
+// Word w of the rows of field {q}, inverse DFT'd into the tile (see `dft3_{q}`'s twin in Stage::Dft3).
+fn dft3_tile_{q}(w: u32, e: u32) {{
+    let step = 2u << prm.lp;
+    let t0 = (1u << prm.lp) % 3u;
+    let r = (w >> 1u) % 3u;
+    let x0 = f{q}[w];
+    let x1 = f{q}[step + w];
+    let x2 = f{q}[2u * step + w];
+    for (var o = 0u; o < 3u; o = o + 1u) {{
+        let t = (t0 * o + r) % 3u;
+        var out = mul{q}(add{q}(add{q}(x0, x1), x2), bw{q}(0u));
+        if (t != 0u) {{
+            var a = sub{q}(x0, x1);
+            var b = sub{q}(x2, x1);
+            if (t == 2u) {{ a = sub{q}(x0, x2); b = sub{q}(x1, x2); }}
+            out = add{q}(mul{q}(a, bw{q}(0u)), mul{q}(b, bw{q}(1u)));
+        }}
+        s{q}[slot_of(o, e)] = out;
+    }}
+}}
+"
+        ));
+    }
+    format!(
+        "{prefix}{decls}
+var<workgroup> s31: array<u32, {slots}>;
+var<workgroup> s61: array<{ty61}, {slots}>;
+
+// Where word `e` of row `o` of the group's words sits in the tile: chunk `16 o + e / 16`, 17 slots each.
+fn slot_of(o: u32, e: u32) -> u32 {{ return (o * {per_row}u + (e >> 4u)) * {stride}u + (e & 15u); }}
+{fill}
+@compute @workgroup_size({DFT3_CARRY_WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= prm.count) {{ return; }}
+    let step = 2u << prm.lp;
+    let w0 = g * {l}u;
+    // The DFT of the group's words: the first 2R words are field 31's, the rest field 61's, as in Dft3.
+    for (var e = lid; e < {l}u; e = e + {DFT3_CARRY_WORKGROUP}u) {{
+        dft3_tile_31(w0 + e, e);
+        dft3_tile_61(w0 + e, e);
+    }}
+    workgroupBarrier();
+    if (lid < {chunks}u) {{
+        let o = lid / {per_row}u;
+        let lj0 = lid * {stride}u;
+        let i = (o * step + w0 + (lid % {per_row}u) * {CARRY_CHUNK}u) / {CARRY_CHUNK}u;
+{body}
+    }}
+}}
+",
+        prefix = prefix(mode),
+        per_row = l / chunk,
+        stride = chunk + 1,
     )
 }
 
@@ -1107,7 +1409,7 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
             ok = false;
         }}
         if (ok) {{
-            let w = tw{q}(j);
+            let w = rscale{q}(row, tw{q}(j));
             let r = {step};
             put{q}(pa, r.lo);
             put{q}(pb, r.hi);
@@ -1220,6 +1522,14 @@ fn ftw{q}(i: u32) -> C{q} {{
     return C{q}(fwd{q}[2u * t], fwd{q}[2u * t + 1u]);
 }}
 
+// The pointwise twiddle of row `row` of three (ROWS): c^row times the row's table entry, a real constant
+// (c is in GF(M)); the other rows and the one-row transform use the entry as it is.
+fn rscale{q}(row: u32, w: C{q}) -> C{q} {{
+    if (ROWS != 3u || row == 0u) {{ return w; }}
+    let k = fw{q}(row);
+    return C{q}(mul{q}(w.re, k), mul{q}(w.im, k));
+}}
+
 // w^j for any j < 2^lp, from the table of w^j, j < 2^(lp - 1): w^(j + 2^(lp - 1)) = -w^j.
 fn tw{q}(j: u32) -> C{q} {{
     let half = 1u << (prm.lp - 1u);
@@ -1234,16 +1544,29 @@ fn tw{q}(j: u32) -> C{q} {{
 // b..2b; with one block (lnb = 0) only the first. Block g holds r = bitrev(g), so block A is
 // bitrev(g) and block B bitrev(nb - g). The same butterflies, twiddles and order as the Dif and Dit
 // stages would apply to each block.
-fn tail{q}(g: u32, lid: u32) {{
+fn tail{q}(gw: u32, lid: u32) {{
     let lb = prm.log2h;
     let b = 1u << lb;
     let lnb = prm.lp - lb;
     let nb = 1u << lnb;
+    // With three rows (ROWS) the workgroups are those of row 0, then row 1, then row 2, each
+    // max(nb / 2, 1) of them: g is the one within its row, and the blocks are at row nb + block.
+    var g = gw;
+    var row = 0u;
+    if (ROWS == 3u) {{
+        let per_row = max(nb / 2u, 1u);
+        row = gw / per_row;
+        g = gw % per_row;
+    }}
     var ga = 0u;
     var gb = 0u;
     if (lnb > 0u) {{
         ga = reverseBits(g) >> (32u - lnb);
         gb = reverseBits(select(nb - g, nb / 2u, g == 0u)) >> (32u - lnb);
+    }}
+    if (ROWS == 3u) {{
+        ga = ga + row * nb;
+        gb = gb + row * nb;
     }}
     let size = select(b, 2u * b, lnb > 0u);
     for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
@@ -1479,11 +1802,11 @@ pub const HEAD_RADIX_LOG2: u32 = 2;
 /// the table index `t` from `jr`, `x`, `hr` and the stage `st`. The two-stage group is not made
 /// from this loop: [`radix4_group`] writes it as one radix-4 butterfly with three products, so the
 /// generic code below runs for one stage and for three.
-fn head_groups(q: &str, dit: bool, index: &str, lane: &str) -> (String, String) {
+fn head_groups(q: &str, dit: bool, index: &str, lane: &str, powers: Powers) -> (String, String) {
     let mut funcs = String::new();
     for r in 1..=HEAD_RADIX_LOG2 {
         if r == 2 {
-            funcs.push_str(&radix4_group(q, dit, index));
+            funcs.push_str(&radix4_group(q, dit, index, powers));
             continue;
         }
         let n = 1u32 << r;
@@ -1571,6 +1894,25 @@ fn grp{q}_{r}(sl: u32, lid: u32, lo: u32, lw: u32, c0: u32, m: u32) {{
     (funcs, pick)
 }
 
+/// Where a first head pass's radix-4 group gets its twiddles `a^2` and `a^3` ([`radix4_group`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Powers {
+    /// From the table, as every other pass does.
+    Read,
+    /// By multiplying: two field products in place of two table reads. The first pass reads the
+    /// powers `2^(m - s)` entries apart, so a warp's read of one twiddle touches up to 32 sectors, and
+    /// the reads cost more than the products from 2^20 points.
+    Compute,
+    /// By multiplying when the pass's parameter block has `derive` nonzero ([`DERIVE_POWERS_MIN_LOG2M`]),
+    /// else from the table.
+    ByParam,
+}
+
+/// The smallest `log2` of the points of a transform whose inverse first pass multiplies out its
+/// twiddles `a^2` and `a^3` (by `prm.derive`) instead of reading them. The forward first pass
+/// ([`Stage::DifLoad24`]) always does.
+pub const DERIVE_POWERS_MIN_LOG2M: u32 = 21;
+
 /// The function `grp{q}_2` of [`head_groups`]: two stages as one radix-4 butterfly with three complex
 /// products where one stage at a time takes four, the same values (the field arithmetic is exact).
 ///
@@ -1586,11 +1928,16 @@ fn grp{q}_{r}(sl: u32, lid: u32, lo: u32, lw: u32, c0: u32, m: u32) {{
 /// taken by swapping the operands of the subtraction (`csel`), as the tail does. `index` makes the
 /// table index `t` from `jr`, `c0` and `x`, so reading entry `3 J` is `index` with those three
 /// replaced by the row, column and zero of the wrapped position.
-fn radix4_group(q: &str, dit: bool, index: &str) -> String {
-    let tw = |name: &str, st: &str, jr: &str| {
+fn radix4_group(q: &str, dit: bool, index: &str, powers: Powers) -> String {
+    let tw = |name: &str, st: &str, jr: &str, declare: bool| {
+        let decl = if declare {
+            format!("var {name}: C{q};")
+        } else {
+            String::new()
+        };
         format!(
             "
-        var {name}: C{q};
+        {decl}
         {{
             let st = {st};
             let hr = 1u << (st - 1u);
@@ -1600,22 +1947,20 @@ fn radix4_group(q: &str, dit: bool, index: &str) -> String {
         }}"
         )
     };
-    let mut code = String::new();
-    for i in 0..4 {
-        code.push_str(&format!(
-            "
-        var p{i} = get{q}(eb + {i}u * es);"
-        ));
-    }
-    code.push_str(&tw("wa", "sl + 1u", "jl"));
-    code.push_str(&tw("wb", "sl", "jl"));
-    code.push_str(&format!(
-        "
+    // `a^2` and `a^3` read from the table (the entry at `3 J` for `a^3`, up to its sign `neg`).
+    let read = |declare: bool| {
+        let (wc_decl, neg_decl) = if declare {
+            (format!("var wc: C{q};"), "let ")
+        } else {
+            (String::new(), "")
+        };
+        format!(
+            "{}
         let hh = 1u << (sl + lo);
         let j3 = 3u * ((jl << lo) + c0 + x);
-        let neg = j3 >= hh;
+        {neg_decl}neg = j3 >= hh;
         let j3w = j3 & (hh - 1u);
-        var wc: C{q};
+        {wc_decl}
         {{
             let st = sl + 1u;
             let hr = 1u << (st - 1u);
@@ -1624,8 +1969,43 @@ fn radix4_group(q: &str, dit: bool, index: &str) -> String {
             let x = 0u;
             {index}
             wc = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
-        }}"
-    ));
+        }}",
+            tw("wb", "sl", "jl", declare)
+        )
+    };
+    // `a^2` and `a^3` by multiplication: exactly `a a` and `a (a a)`, with no sign to take.
+    let compute = format!(
+        "
+        wb = cmul{q}(wa, wa);
+        wc = cmul{q}(wa, wb);"
+    );
+    let mut code = String::new();
+    for i in 0..4 {
+        code.push_str(&format!(
+            "
+        var p{i} = get{q}(eb + {i}u * es);"
+        ));
+    }
+    code.push_str(&tw("wa", "sl + 1u", "jl", true));
+    match powers {
+        Powers::Read => code.push_str(&read(true)),
+        Powers::Compute => code.push_str(&format!(
+            "
+        var wb: C{q};
+        var wc: C{q};
+        let neg = false;{compute}"
+        )),
+        Powers::ByParam => code.push_str(&format!(
+            "
+        var wb: C{q};
+        var wc: C{q};
+        var neg = false;
+        if (prm.derive != 0u) {{{compute}
+        }} else {{{}
+        }}",
+            read(false)
+        )),
+    }
     if dit {
         code.push_str(&format!(
             "
@@ -1744,7 +2124,7 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
     }
     for (q, word, b0) in [("31", "u32", 1), ("61", word61(mode), 3)] {
         let b0 = if load { b0 + 3 } else { b0 };
-        let (group_fns, pick) = head_groups(q, dit, index, "lid");
+        let (group_fns, pick) = head_groups(q, dit, index, "lid", Powers::Read);
         let run = head_run(dit, &pick);
         let order = if dit {
             "half-size 2^lo up to 2^(lo + m - 1)"
@@ -1982,8 +2362,8 @@ var<workgroup> t61: array<u32, {w61}>;{access}",
     let carry1 = parallel_carry(w);
     // Only ever the first pass: the powers, as in Stage::Dit.
     let index = "let t = ((jr << lo) + c0 + x) << (m - st);";
-    let (fns31, pick31) = head_groups("31", true, index, "l");
-    let (fns61, pick61) = head_groups("61", true, index, "l");
+    let (fns31, pick31) = head_groups("31", true, index, "l", Powers::ByParam);
+    let (fns61, pick61) = head_groups("61", true, index, "l", Powers::ByParam);
     let run = head_run(
         true,
         &format!("if (in61) {{ {pick61} }} else {{ {pick31} }}"),
@@ -2049,8 +2429,8 @@ var<workgroup> t61: array<u32, {w61n}>;{access}",
     );
     // Only ever the first pass: the powers, as in Stage::DifLoad.
     let index = "let t = ((jr << lo) + c0 + x) << (m - st);";
-    let (fns31, pick31) = head_groups("31", false, index, "l");
-    let (fns61, pick61) = head_groups("61", false, index, "l");
+    let (fns31, pick31) = head_groups("31", false, index, "l", Powers::Compute);
+    let (fns61, pick61) = head_groups("61", false, index, "l", Powers::Compute);
     let run = head_run(
         false,
         &format!("if (in61) {{ {pick61} }} else {{ {pick31} }}"),
@@ -2588,6 +2968,33 @@ mod tests {
     }
 
     #[test]
+    fn three_rows_change_only_the_word_layout() {
+        for (stage, w) in stages_and_widths() {
+            for mode in Int64Mode::ALL {
+                let one = stage.source(mode, w);
+                assert_eq!(one, stage.source_rows(mode, w, 1), "{}", stage.name());
+                let three = stage.source_rows(mode, w, 3);
+                assert_eq!(
+                    one.replace("const ROWS: u32 = 1u;", "const ROWS: u32 = 3u;"),
+                    three,
+                    "{} {w:?} {}",
+                    stage.name(),
+                    mode.name()
+                );
+                assert_eq!(three.matches("const ROWS: u32 = 3u;").count(), 1);
+                validates(&three, mode == N)
+                    .unwrap_or_else(|e| panic!("{} {w:?} {}: {e}", stage.name(), mode.name()));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "2 rows")]
+    fn two_rows_are_refused() {
+        let _ = Stage::Load.source_rows(N, NARROW, 2);
+    }
+
+    #[test]
     fn every_stage_binds_what_it_declares() {
         for (stage, mode, w) in stages_and_widths()
             .into_iter()
@@ -2779,6 +3186,30 @@ mod tests {
     }
 
     #[test]
+    fn only_the_two_field_first_passes_multiply_out_their_twiddle_powers() {
+        // `a^3` is read as the entry at `3 J` of the table (`j3w`) or computed as `a (a a)`.
+        for mode in [Int64Mode::Native, Int64Mode::Emulated] {
+            let read = |stage: Stage| stage.source(mode, NARROW).contains("j3w");
+            let product = |stage: Stage| stage.source(mode, NARROW).contains("wc = cmul31(wa, wb)");
+            // The forward first pass always computes them; the inverse one has both, by `derive`.
+            assert!(
+                !read(Stage::DifLoad24) && product(Stage::DifLoad24),
+                "{mode:?}"
+            );
+            let carry = Stage::DitCarry24.source(mode, NARROW);
+            assert!(
+                read(Stage::DitCarry24) && product(Stage::DitCarry24),
+                "{mode:?}"
+            );
+            assert!(carry.contains("prm.derive != 0u"), "{mode:?}");
+            // Every other head pass reads them.
+            for stage in [Stage::Dif, Stage::Dit, Stage::DifLoad, Stage::DitCarry] {
+                assert!(read(stage) && !product(stage), "{}", stage.name());
+            }
+        }
+    }
+
+    #[test]
     fn the_tail_fits_the_default_workgroup_memory() {
         let words = 4u64 << TAIL_LOG2B;
         assert!(4 * words <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
@@ -2787,6 +3218,36 @@ mod tests {
                 .source(N, NARROW)
                 .contains(&format!("array<u32, {words}>"))
         );
+    }
+
+    #[test]
+    fn the_dft3_carry_tile_fits_the_default_workgroup_memory() {
+        // 3 DFT3_CARRY_WORDS words a field, in chunks of CARRY_CHUNK words with one spare slot each.
+        let chunks = 3 * u64::from(DFT3_CARRY_WORDS) / CARRY_CHUNK as u64;
+        let slots = chunks * (CARRY_CHUNK as u64 + 1);
+        assert!(
+            12 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size)
+        );
+        assert!(chunks <= u64::from(DFT3_CARRY_WORKGROUP));
+        for mode in Int64Mode::ALL {
+            // The carry reads the tile, not the field vectors (its text comes from Carry1's).
+            for width in [NARROW, WordWidth::Wide] {
+                let src = Stage::Dft3Carry.source_rows(mode, width, 3);
+                assert!(src.contains("s31[lj0 + j - j0]") && src.contains("s61[lj0 + j - j0]"));
+                assert!(!src.contains("f31[j]") && !src.contains("f61[j]"));
+            }
+            let src = Stage::Dft3Carry.source_rows(mode, NARROW, 3);
+            assert!(
+                src.contains(&format!("array<u32, {slots}>")),
+                "{}",
+                mode.name()
+            );
+            assert!(
+                src.contains(&format!("@workgroup_size({DFT3_CARRY_WORKGROUP})")),
+                "{}",
+                mode.name()
+            );
+        }
     }
 
     #[test]
@@ -2807,6 +3268,7 @@ mod tests {
                     | Stage::DitCarry
                     | Stage::DitCarry24
                     | Stage::Carry1
+                    | Stage::Dft3Carry
                     | Stage::Carry2
             );
             assert_eq!(
@@ -2825,6 +3287,7 @@ mod tests {
                     | Stage::DitCarry
                     | Stage::DitCarry24
                     | Stage::Carry1
+                    | Stage::Dft3Carry
                     | Stage::Carry2
             ) {
                 assert!(wide.contains("splitw"));
