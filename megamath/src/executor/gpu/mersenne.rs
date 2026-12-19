@@ -565,6 +565,16 @@ impl MersenneEngine {
 
     async fn build(gpu: &Gpu, t: Ibdwt, mode: Int64Mode) -> Result<MersenneEngine, String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
+        // The word stages ([`Stage::Load`], `Carry1`, `Carry2`) can lay out three rows
+        // ([`Stage::source_rows`]), but the transform stages do not yet: they would run one
+        // transform of `3 * 2^lp` points.
+        if t.rows() != 1 {
+            return Err(format!(
+                "the engine's transform stages run one row: {} * 2^{} words is not supported",
+                t.rows(),
+                t.log2n()
+            ));
+        }
         let (n, log2n, log2m) = (t.n(), t.log2n(), t.log2_points());
         let points = t.points();
         let chunks = n.div_ceil(CARRY_CHUNK);
