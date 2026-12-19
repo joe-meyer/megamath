@@ -27,6 +27,11 @@ use crate::scheme::Caps;
 /// Invocations per workgroup in every stage but [`Stage::DitCarry24`] ([`TWO_FIELD_WORKGROUP`]).
 pub const WORKGROUP: u32 = 256;
 
+/// Invocations per workgroup of the tails: one a radix-8 butterfly of the [`TAIL_LOG2B`] tile, so
+/// none idles in those passes, and fewer registers a workgroup (the eight points of a butterfly
+/// take many), so more workgroups fit on a core.
+pub const TAIL_WORKGROUP: u32 = 1 << (TAIL_LOG2B - 3);
+
 /// The workgroup tile holds `2^TAIL_LOG2B` points: 1,024 GF(M61^2) points are 16 KiB, the default
 /// `max_compute_workgroup_storage_size`, so every adapter can run a stage with one tile
 /// ([`Stage::DitCarry24`] has two, [`TWO_FIELD_TILE_BYTES`]). The tails pair blocks, so a
@@ -170,7 +175,7 @@ fn red61(s: u64) -> u64 { let m = m61(); let t = (s & m) + (s >> 61u); return se
 // add61 takes reduced values (every helper here returns them): a + b < 2 M61, one conditional subtraction.
 fn add61(a: u64, b: u64) -> u64 { let s = a + b; return select(s, s - m61(), s >= m61()); }
 fn sub61(a: u64, b: u64) -> u64 { return select(a - b, a + m61() - b, a < b); }
-// The lazy forms the radix-4 butterflies use (see BUTTERFLY_WGSL): no reduction, so each caller states
+// The lazy forms the radix-4 and radix-8 butterflies use (see BUTTERFLY_WGSL): no reduction, so each caller states
 // the bound of what it passes and gets. ladd61: a + b. lsubm61: a + M - b, for b <= M. lsub2m61:
 // a + 2 M - b, for b <= 2 M. lneg2m61: 2 M - a, for a <= 2 M. lfold61: any u64 to at most M + 7, the
 // same value mod M. Every result below 2^64 when the operands are below the bounds the callers state.
@@ -179,6 +184,10 @@ fn lsubm61(a: u64, b: u64) -> u64 { return a + m61() - b; }
 fn lsub2m61(a: u64, b: u64) -> u64 { return a + m61() + m61() - b; }
 fn lneg2m61(a: u64) -> u64 { return m61() + m61() - a; }
 fn lfold61(a: u64) -> u64 { return (a & m61()) + (a >> 61u); }
+// The radix-8 butterflies' wider forms: lsub4m61, a + 4 M - b for b <= 4 M; lneg4m61, 4 M - a for
+// a <= 4 M (4 M = 2^63 - 4).
+fn lsub4m61(a: u64, b: u64) -> u64 { return a + ((u64(1u) << 63u) - u64(4u)) - b; }
+fn lneg4m61(a: u64) -> u64 { return ((u64(1u) << 63u) - u64(4u)) - a; }
 fn mul61(a: u64, b: u64) -> u64 {
     let low = u64(0xffffffffu);
     let a0 = a & low;
@@ -369,6 +378,8 @@ fn lsubm61(a: W, b: W) -> W { return wsub(wadd(a, m61()), b); }
 fn lsub2m61(a: W, b: W) -> W { return wsub(wadd(wadd(a, m61()), m61()), b); }
 fn lneg2m61(a: W) -> W { return wsub(wadd(m61(), m61()), a); }
 fn lfold61(a: W) -> W { return wadd(a & m61(), W(a.y >> 29u, 0u)); }
+fn lsub4m61(a: W, b: W) -> W { return wsub(wadd(a, W(0xfffffffcu, 0x7fffffffu)), b); }
+fn lneg4m61(a: W) -> W { return wsub(W(0xfffffffcu, 0x7fffffffu), a); }
 fn mul61(a: W, b: W) -> W {
     let p00 = wmul(a.x, b.x);
     let mid = wadd(wadd(wmul(a.x, b.y), wmul(a.y, b.x)), W(p00.y, 0u));
@@ -405,9 +416,9 @@ fn cconj61(a: C61) -> C61 { return C61(a.re, sub61(W(0u, 0u), a.im)); }
 fn cneg61(a: C61) -> C61 { return C61(sub61(W(0u, 0u), a.re), sub61(W(0u, 0u), a.im)); }
 ";
 
-/// The radix-4 butterflies of the head passes' two-stage groups and of the tails' general quads, a
-/// pair of functions and a product for each field, in both [`Int64Mode`]s: they use only the helpers
-/// of [`FIELD_WGSL`] and [`FIELD_WGSL_EMULATED`].
+/// The radix-4 butterflies of the head passes' two-stage groups and the radix-8 ones of the tails'
+/// three-stage groups, a pair of each and a product for each field, in both [`Int64Mode`]s: they use
+/// only the helpers of [`FIELD_WGSL`] and [`FIELD_WGSL_EMULATED`].
 ///
 /// `dif4_{q}(p0, p1, p2, p3, neg)` is the forward butterfly (outputs `y0 + y1`, `(y0 - y1)`, `(d + e)`
 /// and `(d - e)` before their twiddles, with `y0 = p0 + p2`, `d = p0 - p2`, `y1 = p1 + p3`,
@@ -415,6 +426,10 @@ fn cneg61(a: C61) -> C61 { return C61(sub61(W(0u, 0u), a.re), sub61(W(0u, 0u), a
 /// `b`, `c`, `d` the operands of the three products, to be multiplied with `lcmul_{q}`.
 /// `dit4_{q}(p0, bb, cc, dd, neg)` is the inverse one, from the products `bb = p1 w^2`, `cc = p2 w`,
 /// `dd = p3 w^3`: its four outputs `a`, `b`, `c`, `d` go to the places of `p0` to `p3`.
+/// `dif8_{q}(x0, .., x7)` is the forward eight-point butterfly of three stages with only the twiddles
+/// r (an eighth root: r^2 = i, `cmulr`), i and i r inside; output `pm` goes to the place of `xm`,
+/// after its product by `a^(0, 4, 2, 6, 1, 5, 3, 7)[m]` (none for `p0`). `dit8_{q}` is the inverse
+/// one, with -i and r^-1, from the eight products: its outputs go to the places of its operands.
 ///
 /// GF(M31) keeps every value reduced. GF(M61) does not: with `M` = 2^61 - 1 and every input reduced
 /// (below `M`), the sums and differences below stay unreduced, `ladd61` and `lsubm61` giving values below
@@ -432,6 +447,14 @@ fn cneg61(a: C61) -> C61 { return C61(sub61(W(0u, 0u), a.re), sub61(W(0u, 0u), a
 /// - `dit4_61` takes reduced `p0`, `bb`, `cc`, `dd`: `ab`, `amb`, `s1`, `s2` and so `cd` and the part of
 ///   `z` that is `zs.im` are below `2 M`, `z.im = 2 M - zs.re` is at most `2 M`; every output is
 ///   `red61` of a value below `4 M`, so reduced.
+/// - `dif8_61` takes reduced values: its first stage's sums are below `2 M` and its differences
+///   reduced (`csub61`, then the reduced `cmulr61` and `cmuli61`); the second stage's sums and
+///   differences of those are below `4 M` and `2 M`; `p0` is `red61` of a sum below `8 M`, `p1` to `p3`
+///   `lfold61` of values below `8 M` (`lsub4m61`: `a + 4 M - b`), at most `M + 7`, and `p4` to `p7` below
+///   `4 M`: all below 2^63, as `lcmul61` needs.
+/// - `dit8_61` takes reduced values: below `2 M` after its first stage (with `-i` folded into the
+///   difference), below `4 M` after its second; `r^-1` is applied to a `red61` of its operand, `-i` by
+///   `lneg4m61` (`4 M - a`), and every output is `red61` of a value below `8 M` < 2^64, so reduced.
 ///
 /// Reduced and unreduced values are the same mod `M`, and every output is reduced, so the words are
 /// the ones the one-step-at-a-time butterflies give (`the_lazy_butterflies_agree_with_the_reduced_ones`
@@ -468,6 +491,121 @@ fn dif4_61(p0: C61, p1: C61, p2: C61, p3: C61, neg: bool) -> Q61 {
         C61(lsub2m61(y0.re, y1.re), lsub2m61(y0.im, y1.im)),
         C61(ladd61(d.re, e.re), ladd61(d.im, e.im)),
         C61(lsub2m61(ds.re, es.re), lsub2m61(ds.im, es.im)));
+}
+
+struct E31 { p0: C31, p1: C31, p2: C31, p3: C31, p4: C31, p5: C31, p6: C31, p7: C31 }
+struct E61 { p0: C61, p1: C61, p2: C61, p3: C61, p4: C61, p5: C61, p6: C61, p7: C61 }
+
+fn cred31(a: C31) -> C31 { return a; }
+fn cred61(a: C61) -> C61 { return C61(red61(a.re), red61(a.im)); }
+
+fn dif8_31(x0: C31, x1: C31, x2: C31, x3: C31, x4: C31, x5: C31, x6: C31, x7: C31) -> E31 {
+    let y0 = cadd31(x0, x4);
+    let y1 = cadd31(x1, x5);
+    let y2 = cadd31(x2, x6);
+    let y3 = cadd31(x3, x7);
+    let z0 = csub31(x0, x4);
+    let z1 = cmulr31(csub31(x1, x5));
+    let z2 = cmuli31(csub31(x2, x6));
+    let z3 = cmuli31(cmulr31(csub31(x3, x7)));
+    let u0 = cadd31(y0, y2);
+    let u1 = cadd31(y1, y3);
+    let u2 = csub31(y0, y2);
+    let u3 = cmuli31(csub31(y1, y3));
+    let v0 = cadd31(z0, z2);
+    let v1 = cadd31(z1, z3);
+    let v2 = csub31(z0, z2);
+    let v3 = cmuli31(csub31(z1, z3));
+    return E31(cadd31(u0, u1), csub31(u0, u1), cadd31(u2, u3), csub31(u2, u3),
+               cadd31(v0, v1), csub31(v0, v1), cadd31(v2, v3), csub31(v2, v3));
+}
+fn dif8_61(x0: C61, x1: C61, x2: C61, x3: C61, x4: C61, x5: C61, x6: C61, x7: C61) -> E61 {
+    // Stage s: the y below 2 M, the z reduced (so that the last four outputs stay below 4 M, as
+    // lcmul61 needs).
+    let y0 = C61(ladd61(x0.re, x4.re), ladd61(x0.im, x4.im));
+    let y1 = C61(ladd61(x1.re, x5.re), ladd61(x1.im, x5.im));
+    let y2 = C61(ladd61(x2.re, x6.re), ladd61(x2.im, x6.im));
+    let y3 = C61(ladd61(x3.re, x7.re), ladd61(x3.im, x7.im));
+    let z0 = csub61(x0, x4);
+    let z1 = cmulr61(csub61(x1, x5));
+    let z2 = cmuli61(csub61(x2, x6));
+    let z3 = cmuli61(cmulr61(csub61(x3, x7)));
+    // Stage s - 1: the u below 4 M, the v below 2 M.
+    let u0 = C61(ladd61(y0.re, y2.re), ladd61(y0.im, y2.im));
+    let u1 = C61(ladd61(y1.re, y3.re), ladd61(y1.im, y3.im));
+    let u2 = C61(lsub2m61(y0.re, y2.re), lsub2m61(y0.im, y2.im));
+    // i (y1 - y3) = (y3.im - y1.im) + (y1.re - y3.re) i.
+    let u3 = C61(lsub2m61(y3.im, y1.im), lsub2m61(y1.re, y3.re));
+    let v0 = C61(ladd61(z0.re, z2.re), ladd61(z0.im, z2.im));
+    let v1 = C61(ladd61(z1.re, z3.re), ladd61(z1.im, z3.im));
+    let v2 = C61(lsubm61(z0.re, z2.re), lsubm61(z0.im, z2.im));
+    let v3 = C61(lsubm61(z3.im, z1.im), lsubm61(z1.re, z3.re));
+    // Stage s - 2: the first reduced, the next three (below 8 M) folded to at most M + 7, the last
+    // four below 4 M.
+    return E61(
+        C61(red61(ladd61(u0.re, u1.re)), red61(ladd61(u0.im, u1.im))),
+        C61(lfold61(lsub4m61(u0.re, u1.re)), lfold61(lsub4m61(u0.im, u1.im))),
+        C61(lfold61(ladd61(u2.re, u3.re)), lfold61(ladd61(u2.im, u3.im))),
+        C61(lfold61(lsub4m61(u2.re, u3.re)), lfold61(lsub4m61(u2.im, u3.im))),
+        C61(ladd61(v0.re, v1.re), ladd61(v0.im, v1.im)),
+        C61(lsub2m61(v0.re, v1.re), lsub2m61(v0.im, v1.im)),
+        C61(ladd61(v2.re, v3.re), ladd61(v2.im, v3.im)),
+        C61(lsub2m61(v2.re, v3.re), lsub2m61(v2.im, v3.im)));
+}
+
+fn dit8_31(x0: C31, x1: C31, x2: C31, x3: C31, x4: C31, x5: C31, x6: C31, x7: C31) -> E31 {
+    let c0 = cadd31(x0, x1);
+    let c1 = csub31(x0, x1);
+    let c2 = cadd31(x2, x3);
+    let c3 = cmulni31(csub31(x2, x3));
+    let c4 = cadd31(x4, x5);
+    let c5 = csub31(x4, x5);
+    let c6 = cadd31(x6, x7);
+    let c7 = cmulni31(csub31(x6, x7));
+    let d0 = cadd31(c0, c2);
+    let d1 = cadd31(c1, c3);
+    let d2 = csub31(c0, c2);
+    let d3 = csub31(c1, c3);
+    let g0 = cadd31(c4, c6);
+    let g1 = cmulnr31(cadd31(c5, c7));
+    let g2 = cmulni31(csub31(c4, c6));
+    let g3 = cmulni31(cmulnr31(csub31(c5, c7)));
+    return E31(cadd31(d0, g0), cadd31(d1, g1), cadd31(d2, g2), cadd31(d3, g3),
+               csub31(d0, g0), csub31(d1, g1), csub31(d2, g2), csub31(d3, g3));
+}
+fn dit8_61(x0: C61, x1: C61, x2: C61, x3: C61, x4: C61, x5: C61, x6: C61, x7: C61) -> E61 {
+    // Stage s - 2: below 2 M; -i c = c.im - c.re i, parts at most 2 M.
+    let c0 = C61(ladd61(x0.re, x1.re), ladd61(x0.im, x1.im));
+    let c1 = C61(lsubm61(x0.re, x1.re), lsubm61(x0.im, x1.im));
+    let c2 = C61(ladd61(x2.re, x3.re), ladd61(x2.im, x3.im));
+    let c3 = C61(lsubm61(x2.im, x3.im), lsubm61(x3.re, x2.re));
+    let c4 = C61(ladd61(x4.re, x5.re), ladd61(x4.im, x5.im));
+    let c5 = C61(lsubm61(x4.re, x5.re), lsubm61(x4.im, x5.im));
+    let c6 = C61(ladd61(x6.re, x7.re), ladd61(x6.im, x7.im));
+    let c7 = C61(lsubm61(x6.im, x7.im), lsubm61(x7.re, x6.re));
+    // Stage s - 1: below 4 M.
+    let d0 = C61(ladd61(c0.re, c2.re), ladd61(c0.im, c2.im));
+    let d1 = C61(ladd61(c1.re, c3.re), ladd61(c1.im, c3.im));
+    let d2 = C61(lsub2m61(c0.re, c2.re), lsub2m61(c0.im, c2.im));
+    let d3 = C61(lsub2m61(c1.re, c3.re), lsub2m61(c1.im, c3.im));
+    let h4 = C61(ladd61(c4.re, c6.re), ladd61(c4.im, c6.im));
+    let h5 = C61(ladd61(c5.re, c7.re), ladd61(c5.im, c7.im));
+    let h6 = C61(lsub2m61(c4.re, c6.re), lsub2m61(c4.im, c6.im));
+    let h7 = C61(lsub2m61(c5.re, c7.re), lsub2m61(c5.im, c7.im));
+    // Stage s: g0 below 4 M, g2 = -i h6 with parts at most 4 M, g1 and g3 reduced; every output
+    // red61 of a value below 8 M.
+    let g1 = cmulnr61(cred61(h5));
+    let g2 = C61(h6.im, lneg4m61(h6.re));
+    let g3 = cmulni61(cmulnr61(cred61(h7)));
+    return E61(
+        cred61(C61(ladd61(d0.re, h4.re), ladd61(d0.im, h4.im))),
+        cred61(C61(ladd61(d1.re, g1.re), ladd61(d1.im, g1.im))),
+        cred61(C61(ladd61(d2.re, g2.re), ladd61(d2.im, g2.im))),
+        cred61(C61(ladd61(d3.re, g3.re), ladd61(d3.im, g3.im))),
+        cred61(C61(lsub4m61(d0.re, h4.re), lsub4m61(d0.im, h4.im))),
+        cred61(C61(lsubm61(d1.re, g1.re), lsubm61(d1.im, g1.im))),
+        cred61(C61(lsub4m61(d2.re, g2.re), lsub4m61(d2.im, g2.im))),
+        cred61(C61(lsubm61(d3.re, g3.re), lsubm61(d3.im, g3.im))));
 }
 
 fn dit4_31(p0: C31, bb: C31, cc: C31, dd: C31, neg: bool) -> Q31 {
@@ -1382,6 +1520,12 @@ fn tail(middle: Middle, mode: Int64Mode) -> String {
 fn itw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
     return ld{q}(inv{q}[t]);
+}}
+// `itw{q}` entry t for any t < b: v^(t + b/2) = -v^t.
+fn itwn{q}(t: u32, b: u32) -> C{q} {{
+    let h = b / 2u;
+    let w = itw{q}(t & (h - 1u));
+    return csel{q}(w, cneg{q}(w), t >= h);
 }}",
                     b1 = b0 + 1,
                     b2 = b0 + 2
@@ -1415,7 +1559,7 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
     // frequencies nb k and nb (b - k) of block A (k = 0 and b/2 with themselves); slots k > b/2 pair
     // the frequencies nb/2 + nb t and nb/2 + nb (b - 1 - t) of block B, t = k - b/2 - 1 < b/2.
     // Every point is in exactly one pair, so the slots touch disjoint elements.
-    for (var k = lid; k <= b; k = k + {WORKGROUP}u) {{
+    for (var k = lid; k <= b; k = k + {TAIL_WORKGROUP}u) {{
         var pa = 0u;
         var pb = 0u;
         var j = 0u;
@@ -1448,19 +1592,17 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
         }}
     }}
     workgroupBarrier();
-    // Decimation in time on each block, half-size 2^(s - 1) for s = 1 up to lb: stage 1 alone when
-    // lb is odd, then two stages s and s + 1 between barriers, as the forward stages pair them (`s`
-    // is theirs, reused). The pair is one radix-4 butterfly: with a = v^j (v the inverse root of
-    // stage s + 1, `itw` entry j 2^(lb - s - 1)), stage s's twiddle is a^2 and stage s + 1's are a and
-    // a (-i) (v^(2^(s - 1)) = -i), so with t = x1 a^2, p = x2 a and q = x3 a^3, the outputs are
-    // x0 + t +- (p + q) and x0 - t +- (-i)(p - q): three products where one stage at a time takes
-    // four, the same values. a^3 = v^(3j) may lie past the table's half turn, v^(t + b/2) = -v^t: then
-    // the entry gives -q, and p + q and p - q swap. Stage 1's twiddle is 1; stages 2 and 3's twiddles
-    // are 1 and -i, r^-1 and -i r^-1 (`cmulni`, `cmulnr`; see `the_tails_cheap_twiddles_are_one_i_and_r`),
-    // with no products at all.
+    // Decimation in time on each block, half-size 2^(s - 1) for s = 1 up to lb, the forward stages'
+    // order reversed: stage 1 alone (radix 2) when lb = 1 mod 3, stages 1 and 2 (radix 4, twiddles 1,
+    // 1 and -i) when lb = 2 mod 3, then three stages s, s + 1 and s + 2 between barriers (`s` is the
+    // forward stages', reused). The three are one radix-8 butterfly, the forward one mirrored: with
+    // a = v^j (v the inverse root of stage s + 2, `itw` entry j 2^(lb - s - 2)), point m of the eight
+    // at i0 + m q8 (q8 = 2^(s - 1)) is first multiplied by a^(0, 4, 2, 6, 1, 5, 3, 7)[m], then `dit8`
+    // runs the stages with -i and r^-1 (`cmulni`, `cmulnr`). a^k may lie past the table's half turn
+    // (`itwn`). Stages 1, 2 and 3 have j = 0, no products at all.
     s = 1u;
-    if ((lb & 1u) == 1u) {{
-        for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
+    if (lb % 3u == 1u) {{
+        for (var k = lid; k < size / 2u; k = k + {TAIL_WORKGROUP}u) {{
             let u = get{q}(2u * k);
             let v = get{q}(2u * k + 1u);
             put{q}(2u * k, cadd{q}(u, v));
@@ -1468,72 +1610,65 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
         }}
         workgroupBarrier();
         s = 2u;
+    }} else if (lb % 3u == 2u) {{
+        // Stages 1 and 2: twiddles 1, 1 and (stage 2, j = 1) -i.
+        for (var k = lid; k < size / 4u; k = k + {TAIL_WORKGROUP}u) {{
+            let i0 = 4u * k;
+            let x0 = get{q}(i0);
+            let x1 = get{q}(i0 + 1u);
+            let x2 = get{q}(i0 + 2u);
+            let x3 = get{q}(i0 + 3u);
+            let y0 = cadd{q}(x0, x1);
+            let y1 = csub{q}(x0, x1);
+            let y2 = cadd{q}(x2, x3);
+            let y3 = csub{q}(x2, x3);
+            put{q}(i0, cadd{q}(y0, y2));
+            put{q}(i0 + 2u, csub{q}(y0, y2));
+            let vb = cmulni{q}(y3);
+            put{q}(i0 + 1u, cadd{q}(y1, vb));
+            put{q}(i0 + 3u, csub{q}(y1, vb));
+        }}
+        workgroupBarrier();
+        s = 3u;
     }}
-    for (; s < lb; s = s + 2u) {{
-        // Groups of 2^(s + 1) points: stage s (half-size hq) on each half, then stage s + 1 (half-size
-        // h) across them, the butterflies and twiddles of the two stages done one at a time.
-        let hq = 1u << (s - 1u);
-        let h = 2u * hq;
+    for (; s < lb; s = s + 3u) {{
         if (s == 1u) {{
-            // Stages 1 and 2: twiddles 1, 1 and (stage 2, j = 1) -i.
-            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
-                let i0 = 4u * k;
-                let x0 = get{q}(i0);
-                let x1 = get{q}(i0 + 1u);
-                let x2 = get{q}(i0 + 2u);
-                let x3 = get{q}(i0 + 3u);
-                let y0 = cadd{q}(x0, x1);
-                let y1 = csub{q}(x0, x1);
-                let y2 = cadd{q}(x2, x3);
-                let y3 = csub{q}(x2, x3);
-                put{q}(i0, cadd{q}(y0, y2));
-                put{q}(i0 + 2u, csub{q}(y0, y2));
-                let vb = cmulni{q}(y3);
-                put{q}(i0 + 1u, cadd{q}(y1, vb));
-                put{q}(i0 + 3u, csub{q}(y1, vb));
-            }}
-        }} else if (s == 2u) {{
-            // Stages 2 and 3: a = (r^-1)^j, a^2 = (-i)^j, a^3 = (-i r^-1)^j for j in {{0, 1}}.
-            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
-                let kk = k & (b / 4u - 1u);
-                let j = kk & 1u;
-                let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> 1u) << 3u) + j;
-                let f = j == 1u;
-                let x0 = get{q}(i0);
-                let x1 = get{q}(i0 + 2u);
-                let x2 = get{q}(i0 + 4u);
-                let x3 = get{q}(i0 + 6u);
-                let t = csel{q}(x1, cmulni{q}(x1), f);
-                let p = csel{q}(x2, cmulnr{q}(x2), f);
-                let pq = csel{q}(x3, cmulni{q}(cmulnr{q}(x3)), f);
-                let y0 = cadd{q}(x0, t);
-                let y1 = csub{q}(x0, t);
-                let va = cadd{q}(p, pq);
-                let vb = cmulni{q}(csub{q}(p, pq));
-                put{q}(i0, cadd{q}(y0, va));
-                put{q}(i0 + 4u, csub{q}(y0, va));
-                put{q}(i0 + 2u, cadd{q}(y1, vb));
-                put{q}(i0 + 6u, csub{q}(y1, vb));
+            for (var k = lid; k < size / 8u; k = k + {TAIL_WORKGROUP}u) {{
+                let i0 = 8u * k;
+                let o = dit8_{q}(get{q}(i0), get{q}(i0 + 1u), get{q}(i0 + 2u), get{q}(i0 + 3u),
+                                get{q}(i0 + 4u), get{q}(i0 + 5u), get{q}(i0 + 6u), get{q}(i0 + 7u));
+                put{q}(i0, o.p0);
+                put{q}(i0 + 1u, o.p1);
+                put{q}(i0 + 2u, o.p2);
+                put{q}(i0 + 3u, o.p3);
+                put{q}(i0 + 4u, o.p4);
+                put{q}(i0 + 5u, o.p5);
+                put{q}(i0 + 6u, o.p6);
+                put{q}(i0 + 7u, o.p7);
             }}
         }} else {{
-            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
-                let kk = k & (b / 4u - 1u);
-                let j = kk & (hq - 1u);
-                let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> (s - 1u)) << (s + 1u)) + j;
-                let t3 = (3u * j) << (lb - s - 1u);
-                let neg = t3 >= b / 2u;
-                let a = itw{q}(j << (lb - s - 1u));
-                let a2 = itw{q}(j << (lb - s));
-                let a3 = itw{q}(t3 & (b / 2u - 1u));
-                let x0 = get{q}(i0);
-                let x1 = get{q}(i0 + hq);
-                let x2 = get{q}(i0 + h);
-                let x3 = get{q}(i0 + h + hq);
-                let o = dit4_{q}(x0, cmul{q}(x1, a2), cmul{q}(x2, a), cmul{q}(x3, a3), neg);
-                put{q}(i0, o.a);
-                put{q}(i0 + hq, o.b);
-                put{q}(i0 + h, o.c);
-                put{q}(i0 + h + hq, o.d);
+            let q8 = 1u << (s - 1u);
+            for (var k = lid; k < size / 8u; k = k + {TAIL_WORKGROUP}u) {{
+                let kk = k & (b / 8u - 1u);
+                let j = kk & (q8 - 1u);
+                let i0 = ((k >> (lb - 3u)) << lb) + ((kk >> (s - 1u)) << (s + 2u)) + j;
+                let t = j << (lb - s - 2u);
+                let o = dit8_{q}(get{q}(i0),
+                                lcmul{q}(get{q}(i0 + q8), itwn{q}(4u * t, b)),
+                                lcmul{q}(get{q}(i0 + 2u * q8), itwn{q}(2u * t, b)),
+                                lcmul{q}(get{q}(i0 + 3u * q8), itwn{q}(6u * t, b)),
+                                lcmul{q}(get{q}(i0 + 4u * q8), itwn{q}(t, b)),
+                                lcmul{q}(get{q}(i0 + 5u * q8), itwn{q}(5u * t, b)),
+                                lcmul{q}(get{q}(i0 + 6u * q8), itwn{q}(3u * t, b)),
+                                lcmul{q}(get{q}(i0 + 7u * q8), itwn{q}(7u * t, b)));
+                put{q}(i0, o.p0);
+                put{q}(i0 + q8, o.p1);
+                put{q}(i0 + 2u * q8, o.p2);
+                put{q}(i0 + 3u * q8, o.p3);
+                put{q}(i0 + 4u * q8, o.p4);
+                put{q}(i0 + 5u * q8, o.p5);
+                put{q}(i0 + 6u * q8, o.p6);
+                put{q}(i0 + 7u * q8, o.p7);
             }}
         }}
         workgroupBarrier();
@@ -1552,6 +1687,12 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
 fn ftw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
     return ld{q}(fwd{q}[t]);
+}}
+// `ftw{q}` entry t for any t < b: w^(t + b/2) = -w^t.
+fn ftwn{q}(t: u32, b: u32) -> C{q} {{
+    let h = b / 2u;
+    let w = ftw{q}(t & (h - 1u));
+    return csel{q}(w, cneg{q}(w), t >= h);
 }}
 
 // The pointwise twiddle of row `row` of three (ROWS): c^row times the row's table entry, a real constant
@@ -1601,91 +1742,80 @@ fn tail{q}(gw: u32, lid: u32) {{
         gb = gb + row * nb;
     }}
     let size = select(b, 2u * b, lnb > 0u);
-    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+    for (var e = lid; e < size; e = e + {TAIL_WORKGROUP}u) {{
         let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
         put{q}(e, ld{q}(data{q}[i]));
     }}
     workgroupBarrier();
-    // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1, two stages
-    // between barriers (radix 4): each invocation takes the four points x0..x3 at i0, i0 + hq, i0 + h,
-    // i0 + h + hq of a group of 2^s, runs stage s's butterflies (x0, x2) and (x1, x3), then stage
-    // s - 1's (y0, y1) and (y2, y3); half the barriers and tile round trips. Stage 1 alone when lb is
-    // odd. The pair is one radix-4 butterfly: with a = w^j (w the root of stage s, `ftw` entry
-    // j 2^(lb - s)), stage s's twiddles are a and a i (w^(2^(s - 2)) = i) and stage s - 1's is a^2, so
-    // with d = x0 - x2 and e = i (x1 - x3) the outputs are y0 + y1, (y0 - y1) a^2, (d + e) a and
-    // (d - e) a^3: three products where one stage at a time takes four, the same values. a^3 = w^(3j)
-    // may lie past the table's half turn, w^(t + b/2) = -w^t: then the entry is -a^3, and d - e is
-    // taken as e - d. Stage 1's twiddle is 1; stages 2 and 3's twiddles are 1 and i, r and i r
-    // (`cmuli`, `cmulr`; see `the_tails_cheap_twiddles_are_one_i_and_r`), with no products at all.
+    // Decimation in frequency on each block, half-size 2^(s - 1) for s = lb down to 1, three stages
+    // between barriers (radix 8): each invocation takes the eight points x0..x7 at i0 + m q8
+    // (q8 = 2^(s - 3)) of a group of 2^s and runs stages s, s - 1 and s - 2 on them. With a = w^j (w
+    // the root of stage s, `ftw` entry j 2^(lb - s)), stage s's twiddles are a r^m (r = w^q8, the
+    // eighth root `cmulr` multiplies by), stage s - 1's a^2 i^m and stage s - 2's a^4: the eight-point
+    // butterfly with only r, i and i r (`dif8`), then output m times a^(0, 4, 2, 6, 1, 5, 3, 7)[m]:
+    // seven products for eight points and three stages, where radix 4 takes nine (three for four
+    // points and two stages), and a full tile's nine stages in three passes, barriers and tile round
+    // trips where radix 4 takes five. a^k = w^(k j) may lie past the table's half turn (`ftwn`). Stages 3, 2 and 1 have j = 0, no products at all. When 3 does not divide lb, the
+    // last stage or two are the radix-4 (stages 2 and 1) or radix-2 (stage 1) steps below.
     var s = lb;
-    for (; s >= 2u; s = s - 2u) {{
-        let h = 1u << (s - 1u);
-        let hq = h / 2u;
-        if (s == 2u) {{
-            // Stages 2 and 1: twiddles 1, (stage 2, j = 1) i, and 1.
-            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
-                let i0 = 4u * k;
-                let x0 = get{q}(i0);
-                let x1 = get{q}(i0 + 1u);
-                let x2 = get{q}(i0 + 2u);
-                let x3 = get{q}(i0 + 3u);
-                let y0 = cadd{q}(x0, x2);
-                let y2 = csub{q}(x0, x2);
-                let y1 = cadd{q}(x1, x3);
-                let y3 = cmuli{q}(csub{q}(x1, x3));
-                put{q}(i0, cadd{q}(y0, y1));
-                put{q}(i0 + 1u, csub{q}(y0, y1));
-                put{q}(i0 + 2u, cadd{q}(y2, y3));
-                put{q}(i0 + 3u, csub{q}(y2, y3));
-            }}
-        }} else if (s == 3u) {{
-            // Stages 3 and 2: a = r^j, a^2 = i^j, a^3 = (i r)^j for j in {{0, 1}}.
-            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
-                let kk = k & (b / 4u - 1u);
-                let j = kk & 1u;
-                let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> 1u) << 3u) + j;
-                let f = j == 1u;
-                let x0 = get{q}(i0);
-                let x1 = get{q}(i0 + 2u);
-                let x2 = get{q}(i0 + 4u);
-                let x3 = get{q}(i0 + 6u);
-                let y0 = cadd{q}(x0, x2);
-                let d = csub{q}(x0, x2);
-                let y1 = cadd{q}(x1, x3);
-                let e = cmuli{q}(csub{q}(x1, x3));
-                let z = csub{q}(y0, y1);
-                let u = cadd{q}(d, e);
-                let v = csub{q}(d, e);
-                put{q}(i0, cadd{q}(y0, y1));
-                put{q}(i0 + 2u, csel{q}(z, cmuli{q}(z), f));
-                put{q}(i0 + 4u, csel{q}(u, cmulr{q}(u), f));
-                put{q}(i0 + 6u, csel{q}(v, cmuli{q}(cmulr{q}(v)), f));
+    for (; s >= 3u; s = s - 3u) {{
+        if (s == 3u) {{
+            for (var k = lid; k < size / 8u; k = k + {TAIL_WORKGROUP}u) {{
+                let i0 = 8u * k;
+                let o = dif8_{q}(get{q}(i0), get{q}(i0 + 1u), get{q}(i0 + 2u), get{q}(i0 + 3u),
+                                get{q}(i0 + 4u), get{q}(i0 + 5u), get{q}(i0 + 6u), get{q}(i0 + 7u));
+                put{q}(i0, o.p0);
+                put{q}(i0 + 1u, cred{q}(o.p1));
+                put{q}(i0 + 2u, cred{q}(o.p2));
+                put{q}(i0 + 3u, cred{q}(o.p3));
+                put{q}(i0 + 4u, cred{q}(o.p4));
+                put{q}(i0 + 5u, cred{q}(o.p5));
+                put{q}(i0 + 6u, cred{q}(o.p6));
+                put{q}(i0 + 7u, cred{q}(o.p7));
             }}
         }} else {{
-            for (var k = lid; k < size / 4u; k = k + {WORKGROUP}u) {{
-                let kk = k & (b / 4u - 1u);
-                let j = kk & (hq - 1u);
-                let i0 = ((k >> (lb - 2u)) << lb) + ((kk >> (s - 2u)) << s) + j;
-                let t3 = (3u * j) << (lb - s);
-                let neg = t3 >= b / 2u;
-                let a = ftw{q}(j << (lb - s));
-                let a2 = ftw{q}(j << (lb - s + 1u));
-                let a3 = ftw{q}(t3 & (b / 2u - 1u));
-                let x0 = get{q}(i0);
-                let x1 = get{q}(i0 + hq);
-                let x2 = get{q}(i0 + h);
-                let x3 = get{q}(i0 + h + hq);
-                let o = dif4_{q}(x0, x1, x2, x3, neg);
-                put{q}(i0, o.a);
-                put{q}(i0 + hq, lcmul{q}(o.b, a2));
-                put{q}(i0 + h, lcmul{q}(o.c, a));
-                put{q}(i0 + h + hq, lcmul{q}(o.d, a3));
+            let q8 = 1u << (s - 3u);
+            for (var k = lid; k < size / 8u; k = k + {TAIL_WORKGROUP}u) {{
+                let kk = k & (b / 8u - 1u);
+                let j = kk & (q8 - 1u);
+                let i0 = ((k >> (lb - 3u)) << lb) + ((kk >> (s - 3u)) << s) + j;
+                let o = dif8_{q}(get{q}(i0), get{q}(i0 + q8), get{q}(i0 + 2u * q8), get{q}(i0 + 3u * q8),
+                                get{q}(i0 + 4u * q8), get{q}(i0 + 5u * q8), get{q}(i0 + 6u * q8),
+                                get{q}(i0 + 7u * q8));
+                let t = j << (lb - s);
+                put{q}(i0, o.p0);
+                put{q}(i0 + q8, lcmul{q}(o.p1, ftwn{q}(4u * t, b)));
+                put{q}(i0 + 2u * q8, lcmul{q}(o.p2, ftwn{q}(2u * t, b)));
+                put{q}(i0 + 3u * q8, lcmul{q}(o.p3, ftwn{q}(6u * t, b)));
+                put{q}(i0 + 4u * q8, lcmul{q}(o.p4, ftwn{q}(t, b)));
+                put{q}(i0 + 5u * q8, lcmul{q}(o.p5, ftwn{q}(5u * t, b)));
+                put{q}(i0 + 6u * q8, lcmul{q}(o.p6, ftwn{q}(3u * t, b)));
+                put{q}(i0 + 7u * q8, lcmul{q}(o.p7, ftwn{q}(7u * t, b)));
             }}
         }}
         workgroupBarrier();
     }}
+    if (s == 2u) {{
+        // Stages 2 and 1: twiddles 1, (stage 2, j = 1) i, and 1.
+        for (var k = lid; k < size / 4u; k = k + {TAIL_WORKGROUP}u) {{
+            let i0 = 4u * k;
+            let x0 = get{q}(i0);
+            let x1 = get{q}(i0 + 1u);
+            let x2 = get{q}(i0 + 2u);
+            let x3 = get{q}(i0 + 3u);
+            let y0 = cadd{q}(x0, x2);
+            let y2 = csub{q}(x0, x2);
+            let y1 = cadd{q}(x1, x3);
+            let y3 = cmuli{q}(csub{q}(x1, x3));
+            put{q}(i0, cadd{q}(y0, y1));
+            put{q}(i0 + 1u, csub{q}(y0, y1));
+            put{q}(i0 + 2u, cadd{q}(y2, y3));
+            put{q}(i0 + 3u, csub{q}(y2, y3));
+        }}
+        workgroupBarrier();
+    }}
     if (s == 1u) {{
-        for (var k = lid; k < size / 2u; k = k + {WORKGROUP}u) {{
+        for (var k = lid; k < size / 2u; k = k + {TAIL_WORKGROUP}u) {{
             let u = get{q}(2u * k);
             let v = get{q}(2u * k + 1u);
             put{q}(2u * k, cadd{q}(u, v));
@@ -1693,7 +1823,7 @@ fn tail{q}(gw: u32, lid: u32) {{
         }}
         workgroupBarrier();
     }}{inner}
-    for (var e = lid; e < size; e = e + {WORKGROUP}u) {{
+    for (var e = lid; e < size; e = e + {TAIL_WORKGROUP}u) {{
         let i = select(ga, gb, e >= b) * b + (e & (b - 1u));
         let c = get{q}(e);
         data{q}[i] = st{q}(c);
@@ -1706,7 +1836,7 @@ fn tail{q}(gw: u32, lid: u32) {{
         "{prefix}{tile}{fields}{main}",
         prefix = prefix(mode),
         tile = tile_wgsl(mode),
-        main = by_workgroup("tail"),
+        main = by_workgroup("tail", TAIL_WORKGROUP),
     )
 }
 
@@ -1774,10 +1904,10 @@ fn put61(e: u32, c: C61) {{
 /// GF(M31^2) (`{f}31`), `count <= g < 2 count` on tile `g - count` of GF(M61^2), the rest (grid
 /// rounding) on nothing. `g` depends only on the workgroup, so the branch is uniform and every
 /// barrier is reached by the whole workgroup.
-fn by_workgroup(f: &str) -> String {
+fn by_workgroup(f: &str, size: u32) -> String {
     format!(
         "
-@compute @workgroup_size({WORKGROUP})
+@compute @workgroup_size({size})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {{
     let g = wid.y * nwg.x + wid.x;
@@ -2277,7 +2407,7 @@ fn head{q}(g: u32, lid: u32) {{
         "{prefix}{tile}{fields}{main}",
         prefix = prefix(mode),
         tile = tile_wgsl(mode),
-        main = by_workgroup("head"),
+        main = by_workgroup("head", WORKGROUP),
     )
 }
 
@@ -2718,7 +2848,7 @@ mod tests {
             .collect()
     }
 
-    /// Rust models of the GF(M61) helpers and the lazy radix-4 butterflies of [`BUTTERFLY_WGSL`],
+    /// Rust models of the GF(M61) helpers and the lazy radix-4 and radix-8 butterflies of [`BUTTERFLY_WGSL`],
     /// expression for expression, in checked `u64` arithmetic: an overflow or an underflow panics, so a
     /// bound the WGSL relies on that fails shows here. Reference values are exact (`u128`).
     mod lazy {
@@ -2812,6 +2942,104 @@ mod tests {
                 r(cc(ladd, amb, z)),
                 r(cc(lsub2m, ab, cd)),
                 r(cc(lsub2m, amb, z)),
+            ]
+        }
+        const M4: u64 = (1 << 63) - 4;
+        fn lsub4m(a: u64, b: u64) -> u64 {
+            assert!(b <= M4);
+            sub(add(a, M4), b)
+        }
+        fn lneg4m(a: u64) -> u64 {
+            assert!(a <= M4);
+            M4 - a
+        }
+        fn red(a: C) -> C {
+            (red61(a.0), red61(a.1))
+        }
+        fn rot30(a: u64) -> u64 {
+            ((u128::from(a) << 30) % u128::from(M)) as u64
+        }
+        /// The reduced helpers the butterflies call on reduced values: `csub61`, `cmuli61`,
+        /// `cmulr61` (times r = 2^30 (1 + i)) and `cmulnr61` (times r^-1 = 2^30 (1 - i)).
+        fn rcsub(a: C, b: C) -> C {
+            assert!(a.0 < M && a.1 < M && b.0 < M && b.1 < M);
+            (sub61(a.0, b.0), sub61(a.1, b.1))
+        }
+        fn rcmuli(a: C) -> C {
+            assert!(a.0 < M && a.1 < M);
+            (sub61(0, a.1), a.0)
+        }
+        fn rcmulni(a: C) -> C {
+            assert!(a.0 < M && a.1 < M);
+            (a.1, sub61(0, a.0))
+        }
+        fn rcmulr(a: C) -> C {
+            assert!(a.0 < M && a.1 < M);
+            (rot30(sub61(a.0, a.1)), rot30((a.0 + a.1) % M))
+        }
+        fn rcmulnr(a: C) -> C {
+            assert!(a.0 < M && a.1 < M);
+            (rot30((a.0 + a.1) % M), rot30(sub61(a.1, a.0)))
+        }
+        /// `dif8_61`: the eight outputs, before their twiddles.
+        pub fn dif8(x: [C; 8]) -> [C; 8] {
+            assert!(x.iter().all(|c| c.0 < M && c.1 < M));
+            let y: Vec<C> = (0..4).map(|m| cc(ladd, x[m], x[m + 4])).collect();
+            let z0 = rcsub(x[0], x[4]);
+            let z1 = rcmulr(rcsub(x[1], x[5]));
+            let z2 = rcmuli(rcsub(x[2], x[6]));
+            let z3 = rcmuli(rcmulr(rcsub(x[3], x[7])));
+            let u0 = cc(ladd, y[0], y[2]);
+            let u1 = cc(ladd, y[1], y[3]);
+            let u2 = cc(lsub2m, y[0], y[2]);
+            let u3 = (lsub2m(y[3].1, y[1].1), lsub2m(y[1].0, y[3].0));
+            let v0 = cc(ladd, z0, z2);
+            let v1 = cc(ladd, z1, z3);
+            let v2 = cc(lsubm, z0, z2);
+            let v3 = (lsubm(z3.1, z1.1), lsubm(z1.0, z3.0));
+            let f = |c: C| (lfold(c.0), lfold(c.1));
+            [
+                red(cc(ladd, u0, u1)),
+                f(cc(lsub4m, u0, u1)),
+                f(cc(ladd, u2, u3)),
+                f(cc(lsub4m, u2, u3)),
+                cc(ladd, v0, v1),
+                cc(lsub2m, v0, v1),
+                cc(ladd, v2, v3),
+                cc(lsub2m, v2, v3),
+            ]
+        }
+        /// `dit8_61`: from the eight products, reduced.
+        pub fn dit8(x: [C; 8]) -> [C; 8] {
+            assert!(x.iter().all(|c| c.0 < M && c.1 < M));
+            let c0 = cc(ladd, x[0], x[1]);
+            let c1 = cc(lsubm, x[0], x[1]);
+            let c2 = cc(ladd, x[2], x[3]);
+            let c3 = (lsubm(x[2].1, x[3].1), lsubm(x[3].0, x[2].0));
+            let c4 = cc(ladd, x[4], x[5]);
+            let c5 = cc(lsubm, x[4], x[5]);
+            let c6 = cc(ladd, x[6], x[7]);
+            let c7 = (lsubm(x[6].1, x[7].1), lsubm(x[7].0, x[6].0));
+            let d0 = cc(ladd, c0, c2);
+            let d1 = cc(ladd, c1, c3);
+            let d2 = cc(lsub2m, c0, c2);
+            let d3 = cc(lsub2m, c1, c3);
+            let h4 = cc(ladd, c4, c6);
+            let h5 = cc(ladd, c5, c7);
+            let h6 = cc(lsub2m, c4, c6);
+            let h7 = cc(lsub2m, c5, c7);
+            let g1 = rcmulnr(red(h5));
+            let g2 = (h6.1, lneg4m(h6.0));
+            let g3 = rcmulni(rcmulnr(red(h7)));
+            [
+                red(cc(ladd, d0, h4)),
+                red(cc(ladd, d1, g1)),
+                red(cc(ladd, d2, g2)),
+                red(cc(ladd, d3, g3)),
+                red(cc(lsub4m, d0, h4)),
+                red(cc(lsubm, d1, g1)),
+                red(cc(lsub4m, d2, g2)),
+                red(cc(lsubm, d3, g3)),
             ]
         }
     }
@@ -2926,6 +3154,87 @@ mod tests {
                 let want = [cadd(ab, cd), cadd(amb, z), csub(ab, cd), csub(amb, z)];
                 assert_eq!(lazy::dit4(p[0], bb, cc, dd, neg), want, "dit4 {p:?} {neg}");
             }
+        }
+    }
+
+    /// The radix-8 butterflies against three radix-2 stages one at a time, each with its own
+    /// twiddles (forward: a r^m, a^2 i^m, a^4; inverse: a^4, a^2 (-i)^m, a r^-m), for any `a`: the
+    /// lazy sums stay in range and the outputs, times their twiddles a^(0, 4, 2, 6, 1, 5, 3, 7), are
+    /// the reduced ones.
+    #[test]
+    fn the_radix_8_butterflies_agree_with_three_radix_2_stages() {
+        let m = lazy::M;
+        let vals = reduced_values();
+        let mut x = 0x5851_f42d_4c95_7f2du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            vals[(x % vals.len() as u64) as usize]
+        };
+        let r: lazy::C = (1 << 30, 1 << 30);
+        let rn: lazy::C = (1 << 30, m - (1 << 30));
+        let i: lazy::C = (0, 1);
+        let ni: lazy::C = (0, m - 1);
+        let one: lazy::C = (1, 0);
+        let pow = |a: lazy::C, k: usize| (0..k).fold(one, |p, _| cmul(p, a));
+        const E: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+        for round in 0..20_000 {
+            let ext = round % 3 == 0;
+            let mut pick = || {
+                let v = (next(), next());
+                if ext {
+                    let e = |a: u64| if a & 1 == 0 { 0 } else { m - 1 };
+                    (e(v.0), e(v.1))
+                } else {
+                    v
+                }
+            };
+            let p: [lazy::C; 8] = std::array::from_fn(|_| pick());
+            let a = (next(), next());
+            // Forward, one stage at a time: pairs (m, m + 4), (m, m + 2), (m, m + 1).
+            let mut f = p;
+            for (half, tw) in [
+                (4, [one, r, i, cmul(i, r)]),
+                (2, [one, i, one, i]),
+                (1, [one; 4]),
+            ] {
+                let a_k = pow(a, 4 / half);
+                let mut t = 0;
+                for base in (0..8).step_by(2 * half) {
+                    for j in base..base + half {
+                        let (u, v) = (f[j], f[j + half]);
+                        f[j] = cadd(u, v);
+                        f[j + half] = cmul(csub(u, v), cmul(a_k, tw[t % 4]));
+                        t += 1;
+                    }
+                }
+            }
+            let o = lazy::dif8(p);
+            assert_eq!(o[0], f[0], "dif8 out 0 {p:?}");
+            for k in 1..8 {
+                assert_eq!(lazy::lcmul(o[k], pow(a, E[k])), f[k], "dif8 out {k} {p:?}");
+            }
+            // Inverse: pairs (m, m + 1), (m, m + 2), (m, m + 4), the twiddle on the second.
+            let mut g = p;
+            for (half, tw) in [
+                (1, [one; 4]),
+                (2, [one, ni, one, ni]),
+                (4, [one, rn, ni, cmul(ni, rn)]),
+            ] {
+                let a_k = pow(a, 4 / half);
+                let mut t = 0;
+                for base in (0..8).step_by(2 * half) {
+                    for j in base..base + half {
+                        let (u, v) = (g[j], cmul(g[j + half], cmul(a_k, tw[t % 4])));
+                        g[j] = cadd(u, v);
+                        g[j + half] = csub(u, v);
+                        t += 1;
+                    }
+                }
+            }
+            let q: [lazy::C; 8] = std::array::from_fn(|k| cmul(p[k], pow(a, E[k])));
+            assert_eq!(lazy::dit8(q), g, "dit8 {p:?}");
         }
     }
 

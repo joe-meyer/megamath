@@ -894,6 +894,8 @@ impl MersenneEngine {
                 },
                 tiles: grid(((2 * points64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 tiles_once: grid((points64 >> TAIL_LOG2B) * u64::from(WORKGROUP)),
+                // One workgroup a tail group and field, whatever the tails' own size
+                // (`TAIL_WORKGROUP`): `grid` counts workgroups of `WORKGROUP`.
                 blocks: grid(2 * tail_groups as u64 * u64::from(WORKGROUP)),
                 per_chunk: grid(chunks as u64),
             },
