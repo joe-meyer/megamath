@@ -71,6 +71,13 @@ const DISPATCH_BUDGET: u64 = 1 << 14;
 /// device on 2,044 passes in one submission.
 const TIMED_PASSES: u64 = 512;
 
+/// Words (`n` a squaring) a submission of [`MersenneEngine::square_async`] covers at most. A squaring
+/// takes 0.5 to 0.8 ns a word on an RTX 4070 Laptop, so a submission runs tens of milliseconds. Each
+/// ends in a wait, during which the GPU idles for about a millisecond, and longer submissions
+/// amortize it: with 2^25 words instead of 2^23 a power-of-two squaring took 7 to 12% less from 5M
+/// to 150M (`docs/results/2026-12-19-mersenne-three-row-default.md`).
+const BATCH_WORDS: u64 = 1 << 25;
+
 /// Parameter blocks sit at this stride at least (the device's uniform alignment when larger).
 const SLOT_BYTES: u64 = 256;
 
@@ -989,8 +996,8 @@ impl MersenneEngine {
         Ok(())
     }
 
-    /// Squares the state `iterations` times. Submits batches of at most 2^23 / n squarings and at
-    /// most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring, and
+    /// Squares the state `iterations` times. Submits batches of at most `BATCH_WORDS` / n squarings
+    /// and at most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring, and
     /// waits after each, so no submission runs long and a failure surfaces promptly.
     pub async fn square_async(&mut self, gpu: &Gpu, iterations: u64) -> Result<(), String> {
         self.usable(gpu)?;
@@ -1009,7 +1016,7 @@ impl MersenneEngine {
             .await
     }
 
-    /// Replays `steps` `times` times: batches of at most 2^23 / n repetitions and
+    /// Replays `steps` `times` times: batches of at most `BATCH_WORDS` / n repetitions and
     /// [`DISPATCH_BUDGET`] dispatches (at least one repetition), each batch ending with `settle`,
     /// waiting after each. So the words are settled and the carries zero after every batch.
     async fn run_steps(
@@ -1020,7 +1027,7 @@ impl MersenneEngine {
         times: u64,
     ) -> Result<(), String> {
         let per = steps.len() as u64;
-        let batch = ((1u64 << 23) / self.t.n() as u64)
+        let batch = (BATCH_WORDS / self.t.n() as u64)
             .min(DISPATCH_BUDGET.saturating_sub(settle.len() as u64) / per)
             .max(1);
         let mut done = 0;

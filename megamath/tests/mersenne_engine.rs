@@ -1679,7 +1679,7 @@ fn three_row_runs_are_checked_like_one_row_runs() {
     }
 }
 
-/// `MersenneEngine::new_async` runs three rows where `Ibdwt::fastest` says they are faster (5M and up,
+/// `MersenneEngine::new_async` runs three rows where `Ibdwt::fastest` says they are faster (10M and up,
 /// words of at most 31 bits) and the power of two elsewhere, with the same words as the CPU twin of
 /// the transform it chose, in both forms of the stages.
 #[test]
@@ -1688,7 +1688,7 @@ fn the_default_engine_runs_three_rows_where_they_are_faster() {
         return;
     };
     let mut rng = XorShift64::new(31);
-    for (p, rows) in [(4_000_037u32, 1u32), (6_000_001, 3), (10_000_001, 3)] {
+    for (p, rows) in [(4_000_037u32, 1u32), (6_000_001, 1), (10_000_001, 3)] {
         for mode in Int64Mode::ALL {
             let mut engine =
                 pollster::block_on(MersenneEngine::new_in_async(&gpu, p, mode)).expect("engine");
