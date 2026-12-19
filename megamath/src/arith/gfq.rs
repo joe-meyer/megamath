@@ -130,6 +130,18 @@ impl Mersenne {
         r
     }
 
+    /// A primitive cube root of unity, always the same one: the first `x^((M - 1) / 3)`, for `x = 2,
+    /// 3, ...`, that is not 1. It is in GF(M), not on the norm-1 circle: `3` divides `M - 1` (q is odd,
+    /// so `2^(q - 1) = 1 (mod 3)`), and not `M + 1 = 2^q`. So it is its own conjugate, where the roots
+    /// of power-of-two order have their inverse for it.
+    pub fn cube_root_of_unity(self) -> u64 {
+        let e = (self.m() - 1) / 3;
+        (2u64..)
+            .map(|x| self.pow(x, e))
+            .find(|&c| c != 1)
+            .expect("two thirds of the nonzero elements are not cubes of one")
+    }
+
     /// A primitive `2^log2n`-th root of unity (`1 <= log2n <= q + 1`), always the same one: the first
     /// `z = a + i` (`a = 1, 2, ...`) whose `(M - 1) / 2`-th power has order exactly `2^(q + 1)`, squared
     /// `q + 1 - log2n` times.
@@ -209,6 +221,21 @@ mod tests {
                     f.q()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_cube_root_of_unity_has_order_three_and_is_its_own_conjugate() {
+        for f in fields() {
+            let c = f.cube_root_of_unity();
+            assert_ne!(c, 1, "q {}", f.q());
+            assert_eq!(f.mul(f.mul(c, c), c), 1, "q {}", f.q());
+            // 1 + c + c^2 = 0, so (1, c, c^2) are the three roots of x^3 - 1.
+            assert_eq!(f.add(f.add(1, c), f.mul(c, c)), 0, "q {}", f.q());
+            // In GF(M), so conj(c) = c, and c is not on the norm-1 circle (whose order is the power of
+            // two 2^q): the inverse of c is c^2, not its conjugate.
+            assert_ne!(f.mul(c, c), c);
+            assert_eq!(f.cpow((c, 0), u128::from(f.m()) + 1), (f.mul(c, c), 0));
         }
     }
 
