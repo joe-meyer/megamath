@@ -233,7 +233,11 @@ struct Plan {
     dit_carry: Option<Stage>,
     /// The first forward pass with the load and carry pass 2 folded in ([`dif_load_pass`]).
     dif_load: Stage,
+    /// 1, or 3 for a transform of three rows ([`Ibdwt::rows`]).
+    rows: u32,
     full_slot: (u64, u64),
+    /// The forward and inverse 3-point DFT across the rows ([`Stage::Dft3`]); three rows only.
+    dft_slots: [(u64, u64); 2],
     pass_slots: Vec<(u64, u64)>,
     tail_slot: (u64, u64),
     chunk_slot: (u64, u64),
@@ -243,6 +247,8 @@ struct Plan {
 #[derive(Clone, Copy)]
 struct Grids {
     full: (u32, u32),
+    /// [`Stage::Dft3`]: a thread a column in each field.
+    dft: (u32, u32),
     tiles: (u32, u32),
     /// One workgroup per tile, both fields in it ([`Stage::DitCarry`], [`Stage::DitCarry24`]).
     tiles_once: (u32, u32),
@@ -300,6 +306,50 @@ impl Plan {
         }
     }
 
+    /// The 3-point DFT across the three rows of the field vectors `v31`, `v61` ([`Stage::Dft3`]),
+    /// `back` for the inverse one.
+    fn dft3(
+        &self,
+        device: &wgpu::Device,
+        b: &Buffers,
+        v31: &wgpu::Buffer,
+        v61: &wgpu::Buffer,
+        back: bool,
+    ) -> Recorded {
+        self.rec(
+            device,
+            &b.params,
+            Stage::Dft3,
+            &[v31, v61],
+            self.dft_slots[usize::from(back)],
+            self.grids.dft,
+        )
+    }
+
+    /// [`Stage::Load`] of `src` into the field vectors `v31`, `v61`, and with three rows the forward
+    /// 3-point DFT across them.
+    fn load(
+        &self,
+        device: &wgpu::Device,
+        b: &Buffers,
+        src: &wgpu::Buffer,
+        v31: &wgpu::Buffer,
+        v61: &wgpu::Buffer,
+    ) -> Vec<Recorded> {
+        let mut steps = vec![self.rec(
+            device,
+            &b.params,
+            Stage::Load,
+            &[src, v31, v61],
+            self.full_slot,
+            self.grids.full,
+        )];
+        if self.rows == 3 {
+            steps.push(self.dft3(device, b, v31, v61, false));
+        }
+        steps
+    }
+
     /// The forward passes before the tail on the field vectors `v31`, `v61`.
     fn head(
         &self,
@@ -352,6 +402,9 @@ impl Plan {
             .rev()
             .map(dit)
             .collect();
+        if self.rows == 3 {
+            steps.push(self.dft3(device, b, &b.f31, &b.f61, true));
+        }
         steps.push(self.rec(
             device,
             &b.params,
@@ -397,7 +450,14 @@ impl Plan {
         words: &wgpu::Buffer,
     ) -> (Vec<Recorded>, Vec<Recorded>) {
         let mut steps = Vec::new();
-        if let Some((&first, rest)) = self.pass_slots.split_first() {
+        // One row folds the load into the first pass; three rows run the load, the 3-point DFT and
+        // every pass one at a time.
+        let folded = if self.rows == 1 {
+            self.pass_slots.split_first()
+        } else {
+            None
+        };
+        if let Some((&first, rest)) = folded {
             let grid = if self.dif_load == Stage::DifLoad24 {
                 self.grids.tiles_once
             } else {
@@ -424,14 +484,8 @@ impl Plan {
                 self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles)
             }));
         } else {
-            steps.push(self.rec(
-                device,
-                &b.params,
-                Stage::Load,
-                &[words, &b.f31, &b.f61],
-                self.full_slot,
-                self.grids.full,
-            ));
+            steps.extend(self.load(device, b, words, &b.f31, &b.f61));
+            steps.extend(self.head(device, b, &b.f31, &b.f61));
         }
         let tail = [
             &b.f31,
@@ -449,7 +503,7 @@ impl Plan {
             self.tail_slot,
             self.grids.blocks,
         ));
-        if self.pass_slots.is_empty() {
+        if self.pass_slots.is_empty() || self.rows == 3 {
             steps.extend(self.finish(device, b, words));
             (steps, Vec::new())
         } else {
@@ -470,14 +524,7 @@ impl Plan {
         g31: &wgpu::Buffer,
         g61: &wgpu::Buffer,
     ) -> Vec<Recorded> {
-        let mut steps = vec![self.rec(
-            device,
-            &b.params,
-            Stage::Load,
-            &[src, g31, g61],
-            self.full_slot,
-            self.grids.full,
-        )];
+        let mut steps = self.load(device, b, src, g31, g61);
         steps.extend(self.head(device, b, g31, g61));
         steps.push(self.rec(
             device,
@@ -487,14 +534,7 @@ impl Plan {
             self.tail_slot,
             self.grids.blocks,
         ));
-        steps.push(self.rec(
-            device,
-            &b.params,
-            Stage::Load,
-            &[dst, &b.f31, &b.f61],
-            self.full_slot,
-            self.grids.full,
-        ));
+        steps.extend(self.load(device, b, dst, &b.f31, &b.f61));
         steps.extend(self.head(device, b, &b.f31, &b.f61));
         let tail = [
             &b.f31,
@@ -552,7 +592,31 @@ impl MersenneEngine {
                 missing.join(" and ")
             ));
         }
-        let t = Ibdwt::new(p)?;
+        Self::with_ibdwt_in_async(gpu, Ibdwt::new(p)?, mode).await
+    }
+
+    /// An engine for the transform `t`, of one row (a power of two, as [`MersenneEngine::new_async`]
+    /// makes) or three (`3 * 2^k` words, [`Ibdwt::with_rows`], [`Ibdwt::shortest`]), in the stages' form
+    /// for the device ([`Int64Mode::for_caps`]).
+    pub async fn with_ibdwt_async(gpu: &Gpu, t: Ibdwt) -> Result<MersenneEngine, String> {
+        Self::with_ibdwt_in_async(gpu, t, Int64Mode::for_caps(gpu.caps())).await
+    }
+
+    /// [`MersenneEngine::with_ibdwt_async`] with the stages in `mode`. An error when the device cannot
+    /// run it, or has too small limits for `t`.
+    pub async fn with_ibdwt_in_async(
+        gpu: &Gpu,
+        t: Ibdwt,
+        mode: Int64Mode,
+    ) -> Result<MersenneEngine, String> {
+        let missing = gpu.caps().missing(requires(mode));
+        if !missing.is_empty() {
+            return Err(format!(
+                "the Mersenne engine in {} needs {}, which the adapter lacks",
+                mode.name(),
+                missing.join(" and ")
+            ));
+        }
         check_limits(&gpu.device.limits(), &t)?;
         gpu.check_health()?;
         Self::build(gpu, t, mode).await.map_err(|e| gpu.explain(e))
@@ -565,18 +629,11 @@ impl MersenneEngine {
 
     async fn build(gpu: &Gpu, t: Ibdwt, mode: Int64Mode) -> Result<MersenneEngine, String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
-        // The word stages ([`Stage::Load`], `Carry1`, `Carry2`) can lay out three rows
-        // ([`Stage::source_rows`]), but the transform stages do not yet: they would run one
-        // transform of `3 * 2^lp` points.
-        if t.rows() != 1 {
-            return Err(format!(
-                "the engine's transform stages run one row: {} * 2^{} words is not supported",
-                t.rows(),
-                t.log2n()
-            ));
-        }
+        let rows = t.rows();
         let (n, log2n, log2m) = (t.n(), t.log2n(), t.log2_points());
+        // `points` is all the rows' points, `2^log2m` in each ([`Ibdwt::row_points`]).
         let points = t.points();
+        let row_points = t.row_points();
         let chunks = n.div_ceil(CARRY_CHUNK);
         let passes = head_passes(log2m);
         // DifLoad settles whole chunks of the tile; every length with head passes is a multiple.
@@ -598,14 +655,18 @@ impl MersenneEngine {
                     | Stage::DitCarry24
             )
         };
-        let dit_carry = if passes.is_empty() {
+        // Three rows run the passes one at a time: the 3-point DFT is not folded into the first and
+        // last passes (`DifLoad`, `DitCarry`) yet.
+        let dit_carry = if passes.is_empty() || rows != 1 {
             None
         } else {
             two_field_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B)
         };
         let dif_load = dif_load_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B);
         let unused = |s: Stage| {
-            (passes.is_empty() && head_stage(s))
+            (s == Stage::Dft3 && rows == 1)
+                || (rows != 1 && matches!(s, Stage::DifLoad | Stage::DifLoad24))
+                || (passes.is_empty() && head_stage(s))
                 || (matches!(s, Stage::DifLoad | Stage::DifLoad24) && s != dif_load)
                 || (matches!(s, Stage::DitCarry | Stage::DitCarry24) && Some(s) != dit_carry)
         };
@@ -615,7 +676,7 @@ impl MersenneEngine {
                 Program::compile_with_async(
                     gpu,
                     stage.name(),
-                    stage.source(mode, t.word_width()),
+                    stage.source_rows(mode, t.word_width(), rows),
                     !stage.writes_workgroup_memory_first(),
                 )
                 .await?,
@@ -650,13 +711,17 @@ impl MersenneEngine {
             (offset, PARAM_BYTES)
         };
         let full_slot = slot(n, 0, 0);
+        // The 3-point DFT across the rows: a column of three points in each field, forward (m = 0)
+        // and inverse (m = 1).
+        let dft_slots = [slot(2 * row_points, 0, 0), slot(2 * row_points, 0, 1)];
         let pass_slots: Vec<(u64, u64)> = passes
             .iter()
             .map(|&(lo, m)| slot(points >> TAIL_LOG2B, lo, m))
             .collect();
         let log2b = tail_log2b(log2m);
         // One workgroup per block and its mirror; one for the single block when there is one.
-        let tail_groups = (points >> log2b).div_ceil(2);
+        // (and the same for each row)
+        let tail_groups = rows as usize * (row_points >> log2b).div_ceil(2);
         let tail_slot = slot(tail_groups, log2b, 0);
         let chunk_slot = slot(chunks, 0, 0);
 
@@ -770,14 +835,17 @@ impl MersenneEngine {
         // inside the tail.
         let plan = Plan {
             programs,
+            rows,
             dit_carry,
             dif_load,
             full_slot,
+            dft_slots,
             pass_slots,
             tail_slot,
             chunk_slot,
             grids: Grids {
                 full: grid(n64),
+                dft: grid(2 * row_points as u64),
                 tiles: grid(((2 * points64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 tiles_once: grid((points64 >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 blocks: grid(2 * tail_groups as u64 * u64::from(WORKGROUP)),
