@@ -1391,3 +1391,157 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
         eprintln!("p {p} rows {rows} 2^{log2n}: word stages match");
     }
 }
+
+/// The transforms of three rows (`3 * 2^k` words, `Ibdwt::with_rows`) on the GPU, against the CPU twin
+/// word for word, in both `Int64Mode` forms: squarings and products of random values and of the
+/// extreme words, from the shortest length (tail only, 3 * 2^2 words) through the head passes (rows of
+/// 2^11 points and more). Small `p` also against `num-bigint`. The CPU twin is slow at millions of
+/// words: `three_row_transforms_match_the_cpu_twin_at_millions_of_words` has those.
+#[test]
+fn three_row_transforms_match_the_cpu_twin() {
+    three_rows_against_the_twin(
+        "three rows",
+        &[
+            (127, 2),
+            (521, 4),
+            (4001, 5),
+            (4423, 6),
+            (9689, 8),
+            (86_243, 10),
+            (200_003, 11),
+            (400_009, 12),
+            (1_257_787, 14),
+            (4_000_037, 16),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "manual: the CPU twin takes minutes at millions of words"]
+fn three_row_transforms_match_the_cpu_twin_at_millions_of_words() {
+    three_rows_against_the_twin(
+        "three rows, millions of words",
+        &[(13_466_917, 19), (55_836_672, 19), (110_100_480, 20)],
+    );
+}
+
+fn three_rows_against_the_twin(what: &str, cases: &[(u32, u32)]) {
+    let Some(gpu) = open(what) else {
+        return;
+    };
+    let mut rng = XorShift64::new(97);
+    for &(p, log2n) in cases {
+        let t = Ibdwt::with_rows(p, 3, log2n).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let n = t.modulus();
+        let low: Vec<i64> = (0..t.n()).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+        let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
+        let random = |rng: &mut XorShift64| t.to_words(&random_below(rng, &n));
+        let big = p < 200_000;
+        // What the CPU twin gives, once for both forms.
+        let squares: Vec<(Vec<i64>, Vec<i64>)> = [random(&mut rng), low.clone(), high.clone()]
+            .into_iter()
+            .map(|x| {
+                let mut cpu = x.clone();
+                for _ in 0..3 {
+                    t.square(&mut cpu, &t31, &t61).unwrap();
+                }
+                (x, cpu)
+            })
+            .collect();
+        let products: Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> = [
+            (random(&mut rng), random(&mut rng)),
+            (low.clone(), low.clone()),
+            (high.clone(), low.clone()),
+        ]
+        .into_iter()
+        .map(|(d, x)| {
+            let mut cpu = d.clone();
+            t.mul(&mut cpu, &x, &t31, &t61).unwrap();
+            (d, x, cpu)
+        })
+        .collect();
+        for mode in Int64Mode::ALL {
+            let what = format!("p {p} 3 * 2^{log2n} {}", mode.name());
+            let mut engine =
+                pollster::block_on(MersenneEngine::with_ibdwt_in_async(&gpu, t.clone(), mode))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            pollster::block_on(engine.enable_check_async(&gpu)).expect("check state");
+            for (k, (x, cpu)) in squares.iter().enumerate() {
+                engine.set_words(&gpu, x).unwrap();
+                pollster::block_on(engine.square_async(&gpu, 3)).unwrap();
+                let got = pollster::block_on(engine.words_async(&gpu)).unwrap();
+                if let Some(j) = (0..t.n()).find(|&j| got[j] != cpu[j]) {
+                    panic!(
+                        "{what} square {k}: word {j} is {}, the CPU twin {}",
+                        got[j], cpu[j]
+                    );
+                }
+                if big && k == 0 {
+                    let want = t.value(x).modpow(&BigUint::from(8u32), &n);
+                    assert_eq!(t.value(&got), want, "{what}: against num-bigint");
+                }
+            }
+            for (k, (d, x, cpu)) in products.iter().enumerate() {
+                engine.set_words(&gpu, x).unwrap();
+                engine.set_check(&gpu, d).unwrap();
+                pollster::block_on(engine.mul_check_async(&gpu)).unwrap();
+                let got = pollster::block_on(engine.check_words_async(&gpu)).unwrap();
+                if let Some(j) = (0..t.n()).find(|&j| got[j] != cpu[j]) {
+                    panic!(
+                        "{what} product {k}: word {j} is {}, the CPU twin {}",
+                        got[j], cpu[j]
+                    );
+                }
+                if big {
+                    assert_eq!(
+                        t.value(&got),
+                        t.value(d) * t.value(x) % &n,
+                        "{what} product {k}: against num-bigint"
+                    );
+                }
+            }
+        }
+        eprintln!("p {p} 3 * 2^{log2n}: squarings and products match");
+    }
+}
+
+/// `3^(2^p) mod 2^p - 1` on the GPU through a transform of three rows: 9 for the Mersenne primes,
+/// the CPU value for composites.
+#[test]
+fn three_row_prp3_gives_the_known_answers_on_the_gpu() {
+    let Some(gpu) = open("three rows known answers") else {
+        return;
+    };
+    let run = |p: u32, mode: Int64Mode| {
+        let t = Ibdwt::with_rows(p, 3, 2)
+            .ok()
+            .or_else(|| (3..=20).find_map(|k| Ibdwt::with_rows(p, 3, k).ok()))
+            .unwrap();
+        let mut engine =
+            pollster::block_on(MersenneEngine::with_ibdwt_in_async(&gpu, t.clone(), mode))
+                .expect("engine");
+        engine
+            .set_words(&gpu, &t.to_words(&BigUint::from(3u32)))
+            .unwrap();
+        pollster::block_on(engine.square_async(&gpu, u64::from(p))).unwrap();
+        t.value(&pollster::block_on(engine.words_async(&gpu)).unwrap())
+    };
+    for mode in Int64Mode::ALL {
+        for p in [607u32, 1279, 2203, 2281, 3217, 4253, 4423, 9689] {
+            assert_eq!(
+                run(p, mode),
+                BigUint::from(9u32),
+                "M{p} is prime ({})",
+                mode.name()
+            );
+        }
+        for p in [1009u32, 9691] {
+            let n = (BigUint::from(1u32) << p) - 1u32;
+            let want = BigUint::from(3u32).modpow(&(BigUint::from(1u32) << p), &n);
+            let got = run(p, mode);
+            assert_eq!(got, want, "M{p} ({})", mode.name());
+            assert_ne!(got, BigUint::from(9u32), "M{p} is composite");
+        }
+    }
+}
