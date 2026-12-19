@@ -1379,10 +1379,16 @@ pub const HEAD_RADIX_LOG2: u32 = 2;
 /// apart in its set. The twiddle of the stage is that of the radix-2 pass: the pair's lower row `r`
 /// has `jr = r mod 2^(t - 1) = ((i mod d) hl) + jl`, `jl` the row within `hl`; so only `d` twiddles
 /// are read per stage, each used by all pairs that share `i mod d`. `index` is the WGSL that makes
-/// the table index `t` from `jr`, `x`, `hr` and the stage `st`.
+/// the table index `t` from `jr`, `x`, `hr` and the stage `st`. The two-stage group is not made
+/// from this loop: [`radix4_group`] writes it as one radix-4 butterfly with three products, so the
+/// generic code below runs for one stage and for three.
 fn head_groups(q: &str, dit: bool, index: &str, lane: &str) -> (String, String) {
     let mut funcs = String::new();
     for r in 1..=HEAD_RADIX_LOG2 {
+        if r == 2 {
+            funcs.push_str(&radix4_group(q, dit, index));
+            continue;
+        }
         let n = 1u32 << r;
         let mut code = String::new();
         for i in 0..n {
@@ -1466,6 +1472,115 @@ fn grp{q}_{r}(sl: u32, lid: u32, lo: u32, lw: u32, c0: u32, m: u32) {{
         ));
     }
     (funcs, pick)
+}
+
+/// The function `grp{q}_2` of [`head_groups`]: two stages as one radix-4 butterfly with three complex
+/// products where one stage at a time takes four, the same values (the field arithmetic is exact).
+///
+/// The group's first top-stage twiddle is `a = w0`, the entry at `jr = jl`; the second pair's is
+/// `a` times a quarter turn (`i` going forward, `-i` coming back: `cmuli`, `cmulni`), and the low
+/// stage's is `a^2`. Going forward, with `d = x0 - x2` and `e = i (x1 - x3)`, the outputs are
+/// `y0 + y1`, `(y0 - y1) a^2`, `(d + e) a` and `(d - e) a^3`, with `y0 = x0 + x2`, `y1 = x1 + x3`;
+/// going back, with `b = a^2 x1`, `c = a x2` and `dd = a^3 x3`, they are `(x0 + b) + (c + dd)`,
+/// `(x0 - b) - i (c - dd)`, `(x0 + b) - (c + dd)` and `(x0 - b) + i (c - dd)`. `a^3` is not read
+/// from a table of its own: it is the entry at `3 J` of the same stage, `J = (jl 2^lo) + c0 + x`
+/// the position of `a`, and `J < H / 2` (`H` the half-length of the stage in points, a power of two),
+/// so `3 J < 3 H / 2` wraps at most once; past the half turn the entry is `-a^3`, and the sign is
+/// taken by swapping the operands of the subtraction (`csel`), as the tail does. `index` makes the
+/// table index `t` from `jr`, `c0` and `x`, so reading entry `3 J` is `index` with those three
+/// replaced by the row, column and zero of the wrapped position.
+fn radix4_group(q: &str, dit: bool, index: &str) -> String {
+    let tw = |name: &str, st: &str, jr: &str| {
+        format!(
+            "
+        var {name}: C{q};
+        {{
+            let st = {st};
+            let hr = 1u << (st - 1u);
+            let jr = {jr};
+            {index}
+            {name} = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+        }}"
+        )
+    };
+    let mut code = String::new();
+    for i in 0..4 {
+        code.push_str(&format!(
+            "
+        var p{i} = get{q}(eb + {i}u * es);"
+        ));
+    }
+    code.push_str(&tw("wa", "sl + 1u", "jl"));
+    code.push_str(&tw("wb", "sl", "jl"));
+    code.push_str(&format!(
+        "
+        let hh = 1u << (sl + lo);
+        let j3 = 3u * ((jl << lo) + c0 + x);
+        let neg = j3 >= hh;
+        let j3w = j3 & (hh - 1u);
+        var wc: C{q};
+        {{
+            let st = sl + 1u;
+            let hr = 1u << (st - 1u);
+            let jr = j3w >> lo;
+            let c0 = j3w & ((1u << lo) - 1u);
+            let x = 0u;
+            {index}
+            wc = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
+        }}"
+    ));
+    if dit {
+        code.push_str(&format!(
+            "
+        let bb = cmul{q}(p1, wb);
+        let cc = cmul{q}(p2, wa);
+        let dd = cmul{q}(p3, wc);
+        let ab = cadd{q}(p0, bb);
+        let amb = csub{q}(p0, bb);
+        let s1 = cadd{q}(cc, dd);
+        let s2 = csub{q}(cc, dd);
+        let cd = csel{q}(s1, s2, neg);
+        let z = cmulni{q}(csel{q}(s2, s1, neg));
+        p0 = cadd{q}(ab, cd);
+        p2 = csub{q}(ab, cd);
+        p1 = cadd{q}(amb, z);
+        p3 = csub{q}(amb, z);"
+        ));
+    } else {
+        code.push_str(&format!(
+            "
+        let y0 = cadd{q}(p0, p2);
+        let d = csub{q}(p0, p2);
+        let y1 = cadd{q}(p1, p3);
+        let e = cmuli{q}(csub{q}(p1, p3));
+        p0 = cadd{q}(y0, y1);
+        p1 = cmul{q}(csub{q}(y0, y1), wb);
+        p2 = cmul{q}(cadd{q}(d, e), wa);
+        p3 = cmul{q}(csub{q}(csel{q}(d, e, neg), csel{q}(e, d, neg)), wc);"
+        ));
+    }
+    for i in 0..4 {
+        code.push_str(&format!(
+            "
+        put{q}(eb + {i}u * es, p{i});"
+        ));
+    }
+    format!(
+        "
+fn grp{q}_2(sl: u32, lid: u32, lo: u32, lw: u32, c0: u32, m: u32) {{
+    let s = sl + 1u;
+    let hl = 1u << (sl - 1u);
+    let es = hl << lw;
+    for (var k = lid; k < {items}u; k = k + {WORKGROUP}u) {{
+        let x = k & ((1u << lw) - 1u);
+        let rk = k >> lw;
+        let jl = rk & (hl - 1u);
+        let eb = ((((rk >> (sl - 1u)) << s) + jl) << lw) + x;{code}
+    }}
+}}
+",
+        items = (1u32 << TAIL_LOG2B) >> 2,
+    )
 }
 
 /// The loop that runs a head pass's stages, [`HEAD_RADIX_LOG2`] at a time, calling `pick` (from
