@@ -677,12 +677,12 @@ pub enum Stage {
     /// chunk. Needs those device limits, above WebGPU's defaults. Grid, parameters and bindings as
     /// `DitCarry`.
     DitCarry24,
-    /// The 3-point DFT across the three rows of a transform of `3 * 2^lp` points ([`Stage::source_rows`]
-    /// with 3 rows), both fields, in place on `f31` and `f61`: column `r` is the points `r`, `r + R`,
-    /// `r + 2 R` (`R = 2^lp`, in `lp`), whose index mod 3 is `(R i + r) mod 3`, and output `j3` goes
-    /// to row `j3` (`Ibdwt::dft3`). The forward one, after [`Stage::Load`], is `m = 0`; the inverse one,
-    /// before [`Stage::Carry1`], is `m = 1` and includes the `1/3` of the scale. `count = 2 R`
-    /// invocations, the first `R` in GF(M31^2). Bindings: `f31`, `f61`.
+    /// The inverse 3-point DFT across the three rows of a transform of `3 * 2^lp` points
+    /// ([`Stage::source_rows`] with 3 rows), both fields, in place on `f31` and `f61`: the output of
+    /// row `i` from the three rows' words at the same place, with the weights of the column's
+    /// points (their index mod 3 is `(R i + r) mod 3`, `R = 2^lp`) and the `1/3` of the scale. The
+    /// forward one is in [`Stage::Load`]. `count = 2 * 2R` invocations, a word of a row each, the first
+    /// `2R` in GF(M31^2). Bindings: `f31`, `f61`.
     Dft3,
     /// Carry pass 2, per chunk; sets `flag[0]` when a carry runs past its chunk, and zeroes the carry
     /// it took, so the words are settled and the carries all zero after it. `count = chunks`.
@@ -808,10 +808,7 @@ impl Stage {
                     word = forms.word,
                     weigh = forms.weigh(),
                 ),
-                "    let d = words[i];
-    f31[i] = weigh31(d, i);
-    f61[i] = weigh61(d, i);"
-                    .to_string(),
+                load_body(mode),
             ),
             Stage::Carry2 => carry2(&forms),
             Stage::Dft3 => dft3(mode),
@@ -1036,43 +1033,104 @@ fn residue61(d: W) -> W {
     }
 }
 
-/// [`Stage::Dft3`]: one invocation a column of three points of one field (`R` columns each).
+/// The three-row forms of [`Stage::Load`] and [`Stage::Dft3`] ([`Stage::source_rows`]): the 3-point DFT
+/// across the rows is done by them, a word at a time (its weights are real constants, so the real
+/// and imaginary parts of a point never mix and the word is the unit). Word `w` of a row is at
+/// `row 2^(lp + 1) + w`, in the point `r = w / 2` of the row, whose index mod 3 is `(R i + r) mod 3`
+/// for row `i` (`R = 2^lp`): the root of output row `j3` from input row `i` is `c^(j3 t)` with
+/// `t = (R i + r) mod 3` forward, and `c^-(i t') / 3` inverse (`t' = (R j3 + r) mod 3`, `j3` the input
+/// row, `i` the output row). `c^2 = -1 - c`, so each output is a sum of differences of the three
+/// words and at most one product by `c` (`c / 3`, with the `1/3`, in the inverse):
+///
+/// - forward, with `x[m]` the word of the row whose `t` is `m` (`t` runs through 0, 1, 2 over the
+///   rows, as `R` is a unit mod 3): output row 0 is `x[0] + x[1] + x[2]`, row 1 is
+///   `(x[0] - x[2]) + c (x[1] - x[2])`, row 2 is `(x[0] - x[1]) + c (x[2] - x[1])`;
+/// - inverse, with `x[k]` the word of row `k`, and output row `i`'s `t'` as above: `t' = 0` gives
+///   `(x[0] + x[1] + x[2]) / 3`, `t' = 1` gives `((x[0] - x[1]) + c (x[2] - x[1])) / 3` and `t' = 2`
+///   gives `((x[0] - x[2]) + c (x[1] - x[2])) / 3`.
+///
+/// This is the body of [`Stage::Load`]: one invocation a column word `w < 2 R`, loading the word of
+/// each row, weighing it and writing the three outputs. With one row it is the plain
+/// `f[i] = weigh(words[i], i)`, one invocation a word.
+fn load_body(mode: Int64Mode) -> String {
+    let ty61 = if mode == Int64Mode::Emulated {
+        "W"
+    } else {
+        "u64"
+    };
+    // The outputs of one field: rows 0, 1 and 2 from the words `x{q}` (`kk` orders them by t).
+    let mut sums = String::new();
+    for q in ["31", "61"] {
+        sums.push_str(&format!(
+            "
+    {{
+        let a = add{q}(add{q}(x{q}[0], x{q}[1]), x{q}[2]);
+        let b = add{q}(sub{q}(x{q}[kk[0]], x{q}[kk[2]]), mul{q}(sub{q}(x{q}[kk[1]], x{q}[kk[2]]), fw{q}(1u)));
+        let c = add{q}(sub{q}(x{q}[kk[0]], x{q}[kk[1]]), mul{q}(sub{q}(x{q}[kk[2]], x{q}[kk[1]]), fw{q}(1u)));
+        f{q}[i] = a;
+        f{q}[step + i] = b;
+        f{q}[2u * step + i] = c;
+    }}"
+        ));
+    }
+    format!(
+        "    if (ROWS != 3u) {{
+        let d = words[i];
+        f31[i] = weigh31(d, i);
+        f61[i] = weigh61(d, i);
+        return;
+    }}
+    let step = 2u << prm.lp;
+    let t0 = ((1u << prm.lp) % 3u);
+    let r = (i >> 1u) % 3u;
+    // kk[m]: the row whose t is m (t = (t0 k + r) mod 3, and t0 is its own inverse mod 3).
+    var kk: array<u32, 3>;
+    for (var m = 0u; m < 3u; m = m + 1u) {{ kk[m] = ((m + 3u - r) % 3u * t0) % 3u; }}
+    var x31: array<u32, 3>;
+    var x61: array<{ty61}, 3>;
+    for (var k = 0u; k < 3u; k = k + 1u) {{
+        let j = k * step + i;
+        let d = words[j];
+        x31[k] = weigh31(d, j);
+        x61[k] = weigh61(d, j);
+    }}{sums}",
+    )
+}
+
+/// [`Stage::Dft3`]: the inverse 3-point DFT across the rows of the field vectors ([`load_body`] has
+/// the forward one), in place, a word of a row an invocation: the first `2 R` in GF(M31^2), the rest
+/// in GF(M61^2). It reads the three rows' words `x[k]` at the same place and writes the three
+/// outputs, row `i` being, with `t = (R i + r) mod 3`: `t = 0`: `(x[0] + x[1] + x[2]) / 3`; `t = 1`:
+/// `((x[0] - x[1]) + c (x[2] - x[1])) / 3`; `t = 2`: `((x[0] - x[2]) + c (x[1] - x[2])) / 3`
+/// (`c^2 = -1 - c`; the `bw` weights have the `1/3`).
 fn dft3(mode: Int64Mode) -> (String, String) {
     let ty = word61(mode);
-    let zero = if mode == Int64Mode::Native {
-        "0lu"
-    } else {
-        "W(0u, 0u)"
-    };
     let mut decls = format!(
         "@group(0) @binding(1) var<storage, read_write> f31: array<u32>;
 @group(0) @binding(2) var<storage, read_write> f61: array<{ty}>;
 "
     );
-    for (q, z) in [("31", "0u"), ("61", zero)] {
+    for q in ["31", "61"] {
         decls.push_str(&format!(
             "
-// Column r of field {q}: x[k] is the point k R + r. The root of output j3 from input i is c^(j3 t) with
-// t = (R i + r) mod 3 (the point's index mod 3): c^e for the forward DFT, and for the inverse one (j3 and
-// i swapped, the root inverted) c^-e / 3 = bw(-e mod 3).
-fn dft3_{q}(r: u32, row: u32, back: bool) {{
-    var x: array<C{q}, 3>;
-    for (var k = 0u; k < 3u; k = k + 1u) {{
-        let at = 2u * (k * row + r);
-        x[k] = C{q}(f{q}[at], f{q}[at + 1u]);
-    }}
+// Word w of the rows of field {q}.
+fn dft3_{q}(w: u32) {{
+    let step = 2u << prm.lp;
+    let t0 = (1u << prm.lp) % 3u;
+    let r = (w >> 1u) % 3u;
+    let x0 = f{q}[w];
+    let x1 = f{q}[step + w];
+    let x2 = f{q}[2u * step + w];
     for (var o = 0u; o < 3u; o = o + 1u) {{
-        var acc = C{q}({z}, {z});
-        for (var inp = 0u; inp < 3u; inp = inp + 1u) {{
-            let j3 = select(o, inp, back);
-            let i = select(inp, o, back);
-            let e = (j3 * ((row % 3u * i + r) % 3u)) % 3u;
-            let w = select(fw{q}(e), bw{q}((3u - e) % 3u), back);
-            acc = cadd{q}(acc, C{q}(mul{q}(x[inp].re, w), mul{q}(x[inp].im, w)));
+        let t = (t0 * o + r) % 3u;
+        var out = mul{q}(add{q}(add{q}(x0, x1), x2), bw{q}(0u));
+        if (t != 0u) {{
+            var a = sub{q}(x0, x1);
+            var b = sub{q}(x2, x1);
+            if (t == 2u) {{ a = sub{q}(x0, x2); b = sub{q}(x1, x2); }}
+            out = add{q}(mul{q}(a, bw{q}(0u)), mul{q}(b, bw{q}(1u)));
         }}
-        let at = 2u * (o * row + r);
-        f{q}[at] = acc.re;
-        f{q}[at + 1u] = acc.im;
+        f{q}[o * step + w] = out;
     }}
 }}
 "
@@ -1080,9 +1138,8 @@ fn dft3_{q}(r: u32, row: u32, back: bool) {{
     }
     (
         decls,
-        "    let row = 1u << prm.lp;
-    let back = prm.m == 1u;
-    if (i < row) { dft3_31(i, row, back); } else { dft3_61(i - row, row, back); }"
+        "    let words = 2u << prm.lp;
+    if (i < words) { dft3_31(i); } else { dft3_61(i - words); }"
             .to_string(),
     )
 }
