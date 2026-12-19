@@ -16,6 +16,16 @@
 //! 2^11, with no head pass: load, tail, two carry passes). All are recorded once. Many squarings go
 //! into one submission; the host reads the words back only when asked.
 //!
+//! Transforms of `3 * 2^k` words (three rows, [`crate::arith::mersenne::Ibdwt::with_rows`]) run on the
+//! same stages, a quarter shorter than the next power of two for much of the range. A squaring is
+//! [`Stage::Load`] (which ends with the forward 3-point DFT across the rows), the head passes one at
+//! a time over the three rows' tiles, the tail over the rows' blocks (with the row's constant in its
+//! twiddle), the inverse passes, [`Stage::Dft3`] (the inverse DFT) and the carries: the DFT's
+//! weights depend on the point's place in its row, so it cannot go inside the passes.
+//! [`MersenneEngine::new_async`] chooses them where they were measured faster
+//! ([`crate::arith::mersenne::Ibdwt::fastest`]), and [`MersenneEngine::with_ibdwt_async`] takes any
+//! transform.
+//!
 //! Limits: `p` from 64 to 562,036,736 (at most 2^24 words of 33.5 bits on average in 2^23 points,
 //! so one GF(M61^2) vector fits one 128 MiB storage binding; checked up to 2^24 words, see
 //! `tests/mersenne_engine.rs`). A length takes `p` up to [`crate::arith::mersenne::max_exponent`].
@@ -129,10 +139,10 @@ fn check_limits(limits: &wgpu::Limits, t: &Ibdwt) -> Result<(), String> {
         .min(limits.max_buffer_size);
     if need > limit {
         return Err(format!(
-            "2^{} - 1 needs a transform of 2^{} points, whose GF(M61^2) vector is {need} bytes, but \
+            "2^{} - 1 needs a transform of {} points, whose GF(M61^2) vector is {need} bytes, but \
              the adapter binds at most {limit} bytes in one storage buffer",
             t.p(),
-            t.log2_points()
+            t.points()
         ));
     }
     Ok(())
@@ -553,7 +563,7 @@ fn flatten64(v: &[Complex]) -> Vec<u64> {
 }
 
 impl MersenneEngine {
-    /// An engine for `2^p - 1`, its transform chosen by [`Ibdwt::new`], its twiddle tables uploaded,
+    /// An engine for `2^p - 1`, its transform chosen by [`Ibdwt::fastest`], its twiddle tables uploaded,
     /// its stages in the faster form the device runs ([`Int64Mode::for_caps`]: native 64-bit integers
     /// where the device has `SHADER_INT64`, emulated ones otherwise, as in every browser).
     pub async fn new_async(gpu: &Gpu, p: u32) -> Result<MersenneEngine, String> {
@@ -575,7 +585,7 @@ impl MersenneEngine {
                 missing.join(" and ")
             ));
         }
-        Self::with_ibdwt_in_async(gpu, Ibdwt::new(p)?, mode).await
+        Self::with_ibdwt_in_async(gpu, Ibdwt::fastest(p)?, mode).await
     }
 
     /// An engine for the transform `t`, of one row (a power of two, as [`MersenneEngine::new_async`]
@@ -1010,7 +1020,7 @@ impl MersenneEngine {
         times: u64,
     ) -> Result<(), String> {
         let per = steps.len() as u64;
-        let batch = ((1u64 << 23) >> self.t.log2n())
+        let batch = ((1u64 << 23) / self.t.n() as u64)
             .min(DISPATCH_BUDGET.saturating_sub(settle.len() as u64) / per)
             .max(1);
         let mut done = 0;
@@ -1073,7 +1083,7 @@ impl MersenneEngine {
     ) -> Result<Result<StageTimes, String>, String> {
         let (steps, settle) = (&self.iteration, &self.settle);
         let per = steps.len() as u64;
-        let batch = ((1u64 << 23) >> self.t.log2n())
+        let batch = ((1u64 << 23) / self.t.n() as u64)
             .min(TIMED_PASSES.saturating_sub(settle.len() as u64) / per)
             .max(1);
         let slots = batch.min(times) * per + settle.len() as u64;
@@ -1470,13 +1480,29 @@ pub async fn prp3_checked_async(
     gpu: &Gpu,
     p: u32,
     opts: &CheckOptions,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<Prp3Report, String> {
     if opts.block == 0 || opts.blocks_per_verify == 0 {
         return Err("block and blocks_per_verify must be at least 1".to_string());
     }
     let mode = opts.int64.unwrap_or(Int64Mode::for_caps(gpu.caps()));
-    let mut engine = MersenneEngine::new_in_async(gpu, p, mode).await?;
+    let engine = MersenneEngine::new_in_async(gpu, p, mode).await?;
+    prp3_checked_on_async(gpu, engine, opts, progress).await
+}
+
+/// [`prp3_checked_async`] on an engine you built, for `2^p - 1` with `p` that of its transform
+/// ([`MersenneEngine::ibdwt`]): a transform of three rows, say ([`MersenneEngine::with_ibdwt_async`]).
+/// `opts.int64` is not read: the engine has its form already.
+pub async fn prp3_checked_on_async(
+    gpu: &Gpu,
+    mut engine: MersenneEngine,
+    opts: &CheckOptions,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Prp3Report, String> {
+    if opts.block == 0 || opts.blocks_per_verify == 0 {
+        return Err("block and blocks_per_verify must be at least 1".to_string());
+    }
+    let p = engine.ibdwt().p();
     engine.enable_check_async(gpu).await?;
     let three = engine.ibdwt().to_words(&BigUint::from(3u32));
     let (block, total) = (u64::from(opts.block), u64::from(p));
@@ -1653,7 +1679,7 @@ mod tests {
         };
         let err = check_limits(&small, &t).expect_err("128 MiB does not fit 64 MiB");
         assert!(
-            err.contains("2^23 points") && err.contains("67108864"),
+            err.contains("8388608 points") && err.contains("67108864"),
             "{err}"
         );
     }

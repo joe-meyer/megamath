@@ -464,6 +464,48 @@ fn three_row_lengths_follow_the_rules() {
     assert!(t.square_unpacked(&mut vec![0; t.n()]).is_err());
 }
 
+/// The transform the GPU engine runs: three rows only where they were measured faster (5M and up,
+/// and wide words only up to 3 * 2^19 of them), the power of two everywhere else.
+#[test]
+fn the_engine_runs_three_rows_where_they_are_faster() {
+    let shape = |p: u32| {
+        let t = Ibdwt::fastest(p).unwrap();
+        (t.rows(), t.log2n())
+    };
+    for p in [89u32, 521, 86_243, 1_257_787, 3_000_000, 4_999_999] {
+        assert_eq!(shape(p), (1, Ibdwt::new(p).unwrap().log2n()), "p {p}");
+    }
+    assert_eq!(
+        shape(5_000_000),
+        (3, 16),
+        "the first exponent with three rows"
+    );
+    assert_eq!(shape(10_000_000), (3, 17));
+    assert_eq!(shape(28_000_000), (3, 18), "wide words, a small transform");
+    assert_eq!(shape(40_000_000), (3, 19));
+    assert_eq!(shape(55_000_000), (3, 19), "the last wide one");
+    assert_eq!(shape(75_000_000), (3, 20));
+    assert_eq!(shape(97_000_000), (3, 20));
+    assert_eq!(
+        shape(108_000_000),
+        (1, 22),
+        "wide words in 3 * 2^20: slower"
+    );
+    assert_eq!(shape(150_000_000), (3, 21));
+    assert_eq!(shape(200_000_000), (1, 23), "wide words in 3 * 2^21");
+    assert_eq!(shape(300_000_000), (3, 22));
+    assert_eq!(shape(420_000_000), (1, 24), "wide words in 3 * 2^22");
+    for p in [607u32, 9689, 6_000_001, 62_000_000, 140_000_023] {
+        let (a, b) = (Ibdwt::fastest(p).unwrap(), Ibdwt::shortest(p).unwrap());
+        assert!(a.n() >= b.n(), "p {p}");
+    }
+    assert!(Ibdwt::fastest(63).is_err(), "below 64 bits");
+    assert!(
+        Ibdwt::fastest(600_000_000).is_err(),
+        "over the longest lengths"
+    );
+}
+
 #[test]
 fn three_row_words_round_trip() {
     let mut rng = XorShift64::new(57);
