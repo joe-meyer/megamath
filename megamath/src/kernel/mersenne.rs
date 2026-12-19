@@ -149,11 +149,22 @@ fn csq31(a: C31) -> C31 { return C31(mul31(add31(a.re, a.im), sub31(a.re, a.im))
 // GF(M61): values in 0..M61 as u64. WGSL has no 64 x 64 -> 128 multiply: four 32 x 32 products, with
 // 2^61 = 1 and 2^64 = 8 (mod M61). mul61 takes a, b < 2^62 (a sum of two values, unreduced): then
 // a1, b1 < 2^30, p11 2^3 < 2^63, mid < 2^63, and s < 2^63 + 2^61 + 2^61 + 2^34 < 2^64; red61 of any
-// u64 is below M61 (s & M61 + s >> 61 < 2^61 + 8 < 2 M61).
+// u64 is below M61 (s & M61 + s >> 61 < 2^61 + 8 < 2 M61). The same holds for a < 2^63 when b < 2^61
+// (a1 < 2^31, b1 < 2^29: p11 2^3 < 2^63, mid < 2^63 + 2^61, s < 2^63 + 2^62 + 2^35); lcmul61 uses that.
 fn m61() -> u64 { return (u64(1u) << 61u) - u64(1u); }
 fn red61(s: u64) -> u64 { let m = m61(); let t = (s & m) + (s >> 61u); return select(t, t - m, t >= m); }
-fn add61(a: u64, b: u64) -> u64 { return red61(a + b); }
+// add61 takes reduced values (every helper here returns them): a + b < 2 M61, one conditional subtraction.
+fn add61(a: u64, b: u64) -> u64 { let s = a + b; return select(s, s - m61(), s >= m61()); }
 fn sub61(a: u64, b: u64) -> u64 { return select(a - b, a + m61() - b, a < b); }
+// The lazy forms the radix-4 butterflies use (see BUTTERFLY_WGSL): no reduction, so each caller states
+// the bound of what it passes and gets. ladd61: a + b. lsubm61: a + M - b, for b <= M. lsub2m61:
+// a + 2 M - b, for b <= 2 M. lneg2m61: 2 M - a, for a <= 2 M. lfold61: any u64 to at most M + 7, the
+// same value mod M. Every result below 2^64 when the operands are below the bounds the callers state.
+fn ladd61(a: u64, b: u64) -> u64 { return a + b; }
+fn lsubm61(a: u64, b: u64) -> u64 { return a + m61() - b; }
+fn lsub2m61(a: u64, b: u64) -> u64 { return a + m61() + m61() - b; }
+fn lneg2m61(a: u64) -> u64 { return m61() + m61() - a; }
+fn lfold61(a: u64) -> u64 { return (a & m61()) + (a >> 61u); }
 fn mul61(a: u64, b: u64) -> u64 {
     let low = u64(0xffffffffu);
     let a0 = a & low;
@@ -317,8 +328,14 @@ fn red61(s: W) -> W {
     let t = wadd(s & m, W(s.y >> 29u, 0u));
     return select(t, wsub(t, m), !wlt(t, m));
 }
-fn add61(a: W, b: W) -> W { return red61(wadd(a, b)); }
+fn add61(a: W, b: W) -> W { let s = wadd(a, b); return select(s, wsub(s, m61()), !wlt(s, m61())); }
 fn sub61(a: W, b: W) -> W { return select(wsub(a, b), wsub(wadd(a, m61()), b), wlt(a, b)); }
+// The lazy forms of FIELD_WGSL, value for value.
+fn ladd61(a: W, b: W) -> W { return wadd(a, b); }
+fn lsubm61(a: W, b: W) -> W { return wsub(wadd(a, m61()), b); }
+fn lsub2m61(a: W, b: W) -> W { return wsub(wadd(wadd(a, m61()), m61()), b); }
+fn lneg2m61(a: W) -> W { return wsub(wadd(m61(), m61()), a); }
+fn lfold61(a: W) -> W { return wadd(a & m61(), W(a.y >> 29u, 0u)); }
 fn mul61(a: W, b: W) -> W {
     let p00 = wmul(a.x, b.x);
     let mid = wadd(wmul(a.x, b.y), wmul(a.y, b.x));
@@ -353,6 +370,97 @@ fn cconj31(a: C31) -> C31 { return C31(a.re, sub31(0u, a.im)); }
 fn cneg31(a: C31) -> C31 { return C31(sub31(0u, a.re), sub31(0u, a.im)); }
 fn cconj61(a: C61) -> C61 { return C61(a.re, sub61(W(0u, 0u), a.im)); }
 fn cneg61(a: C61) -> C61 { return C61(sub61(W(0u, 0u), a.re), sub61(W(0u, 0u), a.im)); }
+";
+
+/// The radix-4 butterflies of the head passes' two-stage groups and of the tails' general quads, a
+/// pair of functions and a product for each field, in both [`Int64Mode`]s: they use only the helpers
+/// of [`FIELD_WGSL`] and [`FIELD_WGSL_EMULATED`].
+///
+/// `dif4_{q}(p0, p1, p2, p3, neg)` is the forward butterfly (outputs `y0 + y1`, `(y0 - y1)`, `(d + e)`
+/// and `(d - e)` before their twiddles, with `y0 = p0 + p2`, `d = p0 - p2`, `y1 = p1 + p3`,
+/// `e = i (p1 - p3)`, and `d` and `e` swapped in the last when `neg`): `a` is the first output and
+/// `b`, `c`, `d` the operands of the three products, to be multiplied with `lcmul_{q}`.
+/// `dit4_{q}(p0, bb, cc, dd, neg)` is the inverse one, from the products `bb = p1 w^2`, `cc = p2 w`,
+/// `dd = p3 w^3`: its four outputs `a`, `b`, `c`, `d` go to the places of `p0` to `p3`.
+///
+/// GF(M31) keeps every value reduced. GF(M61) does not: with `M` = 2^61 - 1 and every input reduced
+/// (below `M`), the sums and differences below stay unreduced, `ladd61` and `lsubm61` giving values below
+/// `2 M`, and `lsub2m61` and `ladd61` of those below `4 M` < 2^63. What `lcmul61` takes and what each
+/// output is:
+///
+/// - `lcmul61(a, w)`: the parts of `a` below 2^63 (so below `4 M`), those of `w` below `M`. `mul61`
+///   takes `a` below 2^63 when `b` is below 2^61 (its products: `a1 < 2^31`, `b1 < 2^29`, so
+///   `p11 8 < 2^63` and the sum of its four terms is below `2^63 + 2^62 + 2^35`), which covers
+///   `rr` and `ii`. The third product's operands are `lfold61(a.re + a.im)` (the sum is below 2^64,
+///   its fold at most `M + 7` < 2^62) and `w.re + w.im` < 2^62, `mul61`'s own bound. Every output is
+///   reduced, as `cmul61`'s.
+/// - `dif4_61`: `y0`, `y1`, `d` and `e` are below `2 M`; `a` is `red61` of a sum below `4 M`, so reduced;
+///   `b`, `c` and `d` are below `4 M`.
+/// - `dit4_61` takes reduced `p0`, `bb`, `cc`, `dd`: `ab`, `amb`, `s1`, `s2` and so `cd` and the part of
+///   `z` that is `zs.im` are below `2 M`, `z.im = 2 M - zs.re` is at most `2 M`; every output is
+///   `red61` of a value below `4 M`, so reduced.
+///
+/// Reduced and unreduced values are the same mod `M`, and every output is reduced, so the words are
+/// the ones the one-step-at-a-time butterflies give (`the_lazy_butterflies_agree_with_the_reduced_ones`
+/// checks the bounds and the values over the extremes).
+const BUTTERFLY_WGSL: &str = "
+struct Q31 { a: C31, b: C31, c: C31, d: C31 }
+struct Q61 { a: C61, b: C61, c: C61, d: C61 }
+
+fn lcmul31(a: C31, w: C31) -> C31 { return cmul31(a, w); }
+fn lcmul61(a: C61, w: C61) -> C61 {
+    let rr = mul61(a.re, w.re);
+    let ii = mul61(a.im, w.im);
+    let k = mul61(lfold61(ladd61(a.re, a.im)), ladd61(w.re, w.im));
+    return C61(sub61(rr, ii), sub61(sub61(k, rr), ii));
+}
+
+fn dif4_31(p0: C31, p1: C31, p2: C31, p3: C31, neg: bool) -> Q31 {
+    let y0 = cadd31(p0, p2);
+    let d = csub31(p0, p2);
+    let y1 = cadd31(p1, p3);
+    let e = cmuli31(csub31(p1, p3));
+    return Q31(cadd31(y0, y1), csub31(y0, y1), cadd31(d, e), csub31(csel31(d, e, neg), csel31(e, d, neg)));
+}
+fn dif4_61(p0: C61, p1: C61, p2: C61, p3: C61, neg: bool) -> Q61 {
+    let y0 = C61(ladd61(p0.re, p2.re), ladd61(p0.im, p2.im));
+    let y1 = C61(ladd61(p1.re, p3.re), ladd61(p1.im, p3.im));
+    let d = C61(lsubm61(p0.re, p2.re), lsubm61(p0.im, p2.im));
+    // e = i (p1 - p3) = (p3.im - p1.im) + (p1.re - p3.re) i.
+    let e = C61(lsubm61(p3.im, p1.im), lsubm61(p1.re, p3.re));
+    let ds = csel61(d, e, neg);
+    let es = csel61(e, d, neg);
+    return Q61(
+        C61(red61(ladd61(y0.re, y1.re)), red61(ladd61(y0.im, y1.im))),
+        C61(lsub2m61(y0.re, y1.re), lsub2m61(y0.im, y1.im)),
+        C61(ladd61(d.re, e.re), ladd61(d.im, e.im)),
+        C61(lsub2m61(ds.re, es.re), lsub2m61(ds.im, es.im)));
+}
+
+fn dit4_31(p0: C31, bb: C31, cc: C31, dd: C31, neg: bool) -> Q31 {
+    let ab = cadd31(p0, bb);
+    let amb = csub31(p0, bb);
+    let s1 = cadd31(cc, dd);
+    let s2 = csub31(cc, dd);
+    let cd = csel31(s1, s2, neg);
+    let z = cmulni31(csel31(s2, s1, neg));
+    return Q31(cadd31(ab, cd), cadd31(amb, z), csub31(ab, cd), csub31(amb, z));
+}
+fn dit4_61(p0: C61, bb: C61, cc: C61, dd: C61, neg: bool) -> Q61 {
+    let ab = C61(ladd61(p0.re, bb.re), ladd61(p0.im, bb.im));
+    let amb = C61(lsubm61(p0.re, bb.re), lsubm61(p0.im, bb.im));
+    let s1 = C61(ladd61(cc.re, dd.re), ladd61(cc.im, dd.im));
+    let s2 = C61(lsubm61(cc.re, dd.re), lsubm61(cc.im, dd.im));
+    let cd = csel61(s1, s2, neg);
+    let zs = csel61(s2, s1, neg);
+    // z = -i zs = zs.im - zs.re i.
+    let z = C61(zs.im, lneg2m61(zs.re));
+    return Q61(
+        C61(red61(ladd61(ab.re, cd.re)), red61(ladd61(ab.im, cd.im))),
+        C61(red61(ladd61(amb.re, z.re)), red61(ladd61(amb.im, z.im))),
+        C61(red61(lsub2m61(ab.re, cd.re)), red61(lsub2m61(ab.im, cd.im))),
+        C61(red61(lsub2m61(amb.re, z.re)), red61(lsub2m61(amb.im, z.im))));
+}
 ";
 
 /// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
@@ -398,8 +506,8 @@ fn split(hi: W, lo: W, b: u32) -> Split {
 /// their values are the same.
 pub fn field_wgsl(mode: Int64Mode) -> String {
     match mode {
-        Int64Mode::Native => format!("{ENABLE_INT64}{FIELD_WGSL}"),
-        Int64Mode::Emulated => format!("{}{FIELD_WGSL_EMULATED}", wide_wgsl()),
+        Int64Mode::Native => format!("{ENABLE_INT64}{FIELD_WGSL}{BUTTERFLY_WGSL}"),
+        Int64Mode::Emulated => format!("{}{FIELD_WGSL_EMULATED}{BUTTERFLY_WGSL}", wide_wgsl()),
     }
 }
 
@@ -1087,19 +1195,11 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
                 let x1 = get{q}(i0 + hq);
                 let x2 = get{q}(i0 + h);
                 let x3 = get{q}(i0 + h + hq);
-                let t = cmul{q}(x1, a2);
-                let p = cmul{q}(x2, a);
-                let pq = cmul{q}(x3, a3);
-                let y0 = cadd{q}(x0, t);
-                let y1 = csub{q}(x0, t);
-                let u = cadd{q}(p, pq);
-                let v = csub{q}(p, pq);
-                let va = csel{q}(u, v, neg);
-                let vb = cmulni{q}(csel{q}(v, u, neg));
-                put{q}(i0, cadd{q}(y0, va));
-                put{q}(i0 + h, csub{q}(y0, va));
-                put{q}(i0 + hq, cadd{q}(y1, vb));
-                put{q}(i0 + h + hq, csub{q}(y1, vb));
+                let o = dit4_{q}(x0, cmul{q}(x1, a2), cmul{q}(x2, a), cmul{q}(x3, a3), neg);
+                put{q}(i0, o.a);
+                put{q}(i0 + hq, o.b);
+                put{q}(i0 + h, o.c);
+                put{q}(i0 + h + hq, o.d);
             }}
         }}
         workgroupBarrier();
@@ -1220,14 +1320,11 @@ fn tail{q}(g: u32, lid: u32) {{
                 let x1 = get{q}(i0 + hq);
                 let x2 = get{q}(i0 + h);
                 let x3 = get{q}(i0 + h + hq);
-                let y0 = cadd{q}(x0, x2);
-                let d = csub{q}(x0, x2);
-                let y1 = cadd{q}(x1, x3);
-                let e = cmuli{q}(csub{q}(x1, x3));
-                put{q}(i0, cadd{q}(y0, y1));
-                put{q}(i0 + hq, cmul{q}(csub{q}(y0, y1), a2));
-                put{q}(i0 + h, cmul{q}(cadd{q}(d, e), a));
-                put{q}(i0 + h + hq, cmul{q}(csub{q}(csel{q}(d, e, neg), csel{q}(e, d, neg)), a3));
+                let o = dif4_{q}(x0, x1, x2, x3, neg);
+                put{q}(i0, o.a);
+                put{q}(i0 + hq, lcmul{q}(o.b, a2));
+                put{q}(i0 + h, lcmul{q}(o.c, a));
+                put{q}(i0 + h + hq, lcmul{q}(o.d, a3));
             }}
         }}
         workgroupBarrier();
@@ -1532,31 +1629,20 @@ fn radix4_group(q: &str, dit: bool, index: &str) -> String {
     if dit {
         code.push_str(&format!(
             "
-        let bb = cmul{q}(p1, wb);
-        let cc = cmul{q}(p2, wa);
-        let dd = cmul{q}(p3, wc);
-        let ab = cadd{q}(p0, bb);
-        let amb = csub{q}(p0, bb);
-        let s1 = cadd{q}(cc, dd);
-        let s2 = csub{q}(cc, dd);
-        let cd = csel{q}(s1, s2, neg);
-        let z = cmulni{q}(csel{q}(s2, s1, neg));
-        p0 = cadd{q}(ab, cd);
-        p2 = csub{q}(ab, cd);
-        p1 = cadd{q}(amb, z);
-        p3 = csub{q}(amb, z);"
+        let o = dit4_{q}(p0, cmul{q}(p1, wb), cmul{q}(p2, wa), cmul{q}(p3, wc), neg);
+        p0 = o.a;
+        p1 = o.b;
+        p2 = o.c;
+        p3 = o.d;"
         ));
     } else {
         code.push_str(&format!(
             "
-        let y0 = cadd{q}(p0, p2);
-        let d = csub{q}(p0, p2);
-        let y1 = cadd{q}(p1, p3);
-        let e = cmuli{q}(csub{q}(p1, p3));
-        p0 = cadd{q}(y0, y1);
-        p1 = cmul{q}(csub{q}(y0, y1), wb);
-        p2 = cmul{q}(cadd{q}(d, e), wa);
-        p3 = cmul{q}(csub{q}(csel{q}(d, e, neg), csel{q}(e, d, neg)), wc);"
+        let o = dif4_{q}(p0, p1, p2, p3, neg);
+        p0 = o.a;
+        p1 = lcmul{q}(o.b, wb);
+        p2 = lcmul{q}(o.c, wa);
+        p3 = lcmul{q}(o.d, wc);"
         ));
     }
     for i in 0..4 {
@@ -2222,6 +2308,254 @@ mod tests {
                 .map(move |w| (s, w))
             })
             .collect()
+    }
+
+    /// Rust models of the GF(M61) helpers and the lazy radix-4 butterflies of [`BUTTERFLY_WGSL`],
+    /// expression for expression, in checked `u64` arithmetic: an overflow or an underflow panics, so a
+    /// bound the WGSL relies on that fails shows here. Reference values are exact (`u128`).
+    mod lazy {
+        pub const M: u64 = (1 << 61) - 1;
+        pub type C = (u64, u64);
+
+        fn add(a: u64, b: u64) -> u64 {
+            a.checked_add(b).expect("u64 add overflows")
+        }
+        fn sub(a: u64, b: u64) -> u64 {
+            a.checked_sub(b).expect("u64 sub underflows")
+        }
+        pub fn red61(s: u64) -> u64 {
+            let t = (s & M) + (s >> 61);
+            if t >= M { t - M } else { t }
+        }
+        pub fn sub61(a: u64, b: u64) -> u64 {
+            if a < b { a + M - b } else { a - b }
+        }
+        pub fn mul61(a: u64, b: u64) -> u64 {
+            let (a0, a1, b0, b1) = (a & 0xffff_ffff, a >> 32, b & 0xffff_ffff, b >> 32);
+            let p00 = a0 * b0;
+            let mid = add(a0 * b1, a1 * b0);
+            let p11 = a1.checked_mul(8 * b1).expect("p11 8 overflows");
+            let s = add(
+                add(p11, mid >> 29),
+                add((mid & 0x1fff_ffff) << 32, red61(p00)),
+            );
+            red61(s)
+        }
+        fn ladd(a: u64, b: u64) -> u64 {
+            add(a, b)
+        }
+        fn lsubm(a: u64, b: u64) -> u64 {
+            assert!(b <= M);
+            sub(add(a, M), b)
+        }
+        fn lsub2m(a: u64, b: u64) -> u64 {
+            assert!(b <= 2 * M);
+            sub(add(add(a, M), M), b)
+        }
+        fn lneg2m(a: u64) -> u64 {
+            assert!(a <= 2 * M);
+            2 * M - a
+        }
+        fn lfold(a: u64) -> u64 {
+            (a & M) + (a >> 61)
+        }
+        /// `lcmul61`: `a` below 2^63 a part, `w` reduced.
+        pub fn lcmul(a: C, w: C) -> C {
+            assert!(a.0 < 1 << 63 && a.1 < 1 << 63 && w.0 < M && w.1 < M);
+            let rr = mul61(a.0, w.0);
+            let ii = mul61(a.1, w.1);
+            let (x, y) = (lfold(ladd(a.0, a.1)), ladd(w.0, w.1));
+            assert!(x < 1 << 62 && y < 1 << 62, "the third product's operands");
+            let k = mul61(x, y);
+            (sub61(rr, ii), sub61(sub61(k, rr), ii))
+        }
+        fn csel(a: C, b: C, f: bool) -> C {
+            if f { b } else { a }
+        }
+        fn cc(f: fn(u64, u64) -> u64, a: C, b: C) -> C {
+            (f(a.0, b.0), f(a.1, b.1))
+        }
+        /// `dif4_61`: `(a, b, c, d)` as the WGSL gives them.
+        pub fn dif4(p: [C; 4], neg: bool) -> [C; 4] {
+            let y0 = cc(ladd, p[0], p[2]);
+            let y1 = cc(ladd, p[1], p[3]);
+            let d = cc(lsubm, p[0], p[2]);
+            let e = (lsubm(p[3].1, p[1].1), lsubm(p[1].0, p[3].0));
+            let (ds, es) = (csel(d, e, neg), csel(e, d, neg));
+            [
+                (red61(ladd(y0.0, y1.0)), red61(ladd(y0.1, y1.1))),
+                cc(lsub2m, y0, y1),
+                cc(ladd, d, e),
+                cc(lsub2m, ds, es),
+            ]
+        }
+        /// `dit4_61`: the four outputs.
+        pub fn dit4(p0: C, bb: C, c: C, dd: C, neg: bool) -> [C; 4] {
+            let ab = cc(ladd, p0, bb);
+            let amb = cc(lsubm, p0, bb);
+            let s1 = cc(ladd, c, dd);
+            let s2 = cc(lsubm, c, dd);
+            let cd = csel(s1, s2, neg);
+            let zs = csel(s2, s1, neg);
+            let z = (zs.1, lneg2m(zs.0));
+            let r = |v: C| (red61(v.0), red61(v.1));
+            [
+                r(cc(ladd, ab, cd)),
+                r(cc(ladd, amb, z)),
+                r(cc(lsub2m, ab, cd)),
+                r(cc(lsub2m, amb, z)),
+            ]
+        }
+    }
+
+    fn rm(x: i128) -> u64 {
+        x.rem_euclid(i128::from(lazy::M)) as u64
+    }
+    fn cadd(a: lazy::C, b: lazy::C) -> lazy::C {
+        (
+            rm(i128::from(a.0) + i128::from(b.0)),
+            rm(i128::from(a.1) + i128::from(b.1)),
+        )
+    }
+    fn csub(a: lazy::C, b: lazy::C) -> lazy::C {
+        (
+            rm(i128::from(a.0) - i128::from(b.0)),
+            rm(i128::from(a.1) - i128::from(b.1)),
+        )
+    }
+    fn cmuli(a: lazy::C) -> lazy::C {
+        (rm(-i128::from(a.1)), a.0)
+    }
+    fn cmulni(a: lazy::C) -> lazy::C {
+        (a.1, rm(-i128::from(a.0)))
+    }
+    fn cmul(a: lazy::C, b: lazy::C) -> lazy::C {
+        let (ar, ai, br, bi) = (
+            i128::from(a.0),
+            i128::from(a.1),
+            i128::from(b.0),
+            i128::from(b.1),
+        );
+        (rm(ar * br - ai * bi), rm(ar * bi + ai * br))
+    }
+
+    /// Values that stress the bounds, then pseudo-random ones, all reduced.
+    fn reduced_values() -> Vec<u64> {
+        let m = lazy::M;
+        let mut v = vec![
+            0,
+            1,
+            2,
+            m - 1,
+            m - 2,
+            m / 2,
+            m / 2 + 1,
+            1 << 60,
+            (1 << 60) - 1,
+        ];
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..40 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.push(x % m);
+        }
+        v
+    }
+
+    #[test]
+    fn the_lazy_butterflies_agree_with_the_reduced_ones() {
+        let vals = reduced_values();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            vals[(x % vals.len() as u64) as usize]
+        };
+        for round in 0..60_000 {
+            let mut c = || (next(), next());
+            // Rounds that use only the extremes make the sums as large as they get.
+            let ext = round % 3 == 0;
+            let pick = |c: &mut dyn FnMut() -> lazy::C| {
+                let v = c();
+                if ext {
+                    let e = |a: u64| if a & 1 == 0 { 0 } else { lazy::M - 1 };
+                    (e(v.0), e(v.1))
+                } else {
+                    v
+                }
+            };
+            let p = [pick(&mut c), pick(&mut c), pick(&mut c), pick(&mut c)];
+            let w = c();
+            for neg in [false, true] {
+                // Forward: reference outputs, then the products by the twiddles.
+                let y0 = cadd(p[0], p[2]);
+                let d = csub(p[0], p[2]);
+                let y1 = cadd(p[1], p[3]);
+                let e = cmuli(csub(p[1], p[3]));
+                let (dn, en) = if neg { (e, d) } else { (d, e) };
+                let want = [
+                    cadd(y0, y1),
+                    cmul(csub(y0, y1), w),
+                    cmul(cadd(d, e), w),
+                    cmul(csub(dn, en), w),
+                ];
+                let o = lazy::dif4(p, neg);
+                assert_eq!(o[0], want[0], "dif4 out0 {p:?} {neg}");
+                for i in 1..4 {
+                    let got = lazy::lcmul(o[i], w);
+                    assert_eq!(got, want[i], "dif4 product {i} {p:?} {neg}");
+                }
+                // Inverse, from reduced products.
+                let (bb, cc, dd) = (p[1], p[2], p[3]);
+                let ab = cadd(p[0], bb);
+                let amb = csub(p[0], bb);
+                let s1 = cadd(cc, dd);
+                let s2 = csub(cc, dd);
+                let (cd, zs) = if neg { (s2, s1) } else { (s1, s2) };
+                let z = cmulni(zs);
+                let want = [cadd(ab, cd), cadd(amb, z), csub(ab, cd), csub(amb, z)];
+                assert_eq!(lazy::dit4(p[0], bb, cc, dd, neg), want, "dit4 {p:?} {neg}");
+            }
+        }
+    }
+
+    #[test]
+    fn mul61_takes_a_below_2_63_when_b_is_below_2_61() {
+        let m = lazy::M;
+        let big = [
+            0,
+            1,
+            m - 1,
+            m,
+            2 * m - 1,
+            4 * m - 1,
+            (1 << 63) - 1,
+            1 << 62,
+            (1 << 62) - 1,
+        ];
+        let small = [0, 1, 2, m - 1, m / 2, 1 << 60, (1 << 60) + 12345];
+        for &a in &big {
+            for &b in &small {
+                let want = (u128::from(a) * u128::from(b) % u128::from(m)) as u64;
+                assert_eq!(lazy::mul61(a, b), want, "{a} * {b}");
+            }
+        }
+        // The third product: a folded sum of two parts below 2^63 (at most M + 7) times a twiddle
+        // sum (at most 2 M - 2), and the largest operands `mul61` was written for.
+        for (x, y) in [
+            (m + 7, 2 * (m - 1)),
+            ((1 << 62) - 1, (1 << 62) - 1),
+            (m + 7, (1 << 62) - 1),
+        ] {
+            assert!(x < 1 << 62 && y < 1 << 62);
+            let want = (u128::from(x) * u128::from(y) % u128::from(m)) as u64;
+            assert_eq!(lazy::mul61(x, y), want, "{x} * {y}");
+        }
+        for a in [0u64, 1, (1 << 63) - 1, 4 * m - 1] {
+            assert!(((a & m) + (a >> 61)) <= m + 7);
+        }
     }
 
     #[test]
