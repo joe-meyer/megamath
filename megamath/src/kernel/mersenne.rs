@@ -69,7 +69,10 @@ pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32) -> Vec<T> {
 /// The engine builds them for every pass but the first. The first (`lo + m = log2m`) reads `powers`
 /// itself, the start of the tails' table: its stage `s` reads entries only `2^(m - s)` apart, and
 /// its own table would be twice the bytes (on an RTX 4070 Laptop it made `Stage::DifLoad` slower
-/// from `2^19` points up).
+/// from `2^19` points up, and `Stage::DifLoad24` slower at 72,000,007: 242 to 264 µs with the stages
+/// 1 to `m - 2` dense, 281 µs with all). What helps instead is reading fewer of those twiddles: the
+/// two-field first passes read one twiddle `a` of a radix-4 group and multiply out `a^2` and `a^3`
+/// ([`DERIVE_POWERS_MIN_LOG2M`]).
 pub fn head_twiddles<T: Copy>(powers: &[T], log2m: u32, lo: u32, m: u32) -> Vec<T> {
     assert_eq!(
         powers.len(),
@@ -262,7 +265,7 @@ fn pairmul{q}(a: C{q}, c: C{q}, ay: C{q}, cy: C{q}, w: C{q}) -> Pair{q} {{
 /// it; `log2n` is `log2` of the words in a row, as `Ibdwt::log2n`.
 const ENGINE_WGSL: &str = "
 const ROWS: u32 = 1u;
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: i64, lo: i64 }
@@ -480,7 +483,7 @@ fn dit4_61(p0: C61, bb: C61, cc: C61, dd: C61, neg: bool) -> Q61 {
 /// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
 const ENGINE_WGSL_EMULATED: &str = "
 const ROWS: u32 = 1u;
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, pad2: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: W, lo: W }
@@ -1799,11 +1802,11 @@ pub const HEAD_RADIX_LOG2: u32 = 2;
 /// the table index `t` from `jr`, `x`, `hr` and the stage `st`. The two-stage group is not made
 /// from this loop: [`radix4_group`] writes it as one radix-4 butterfly with three products, so the
 /// generic code below runs for one stage and for three.
-fn head_groups(q: &str, dit: bool, index: &str, lane: &str) -> (String, String) {
+fn head_groups(q: &str, dit: bool, index: &str, lane: &str, powers: Powers) -> (String, String) {
     let mut funcs = String::new();
     for r in 1..=HEAD_RADIX_LOG2 {
         if r == 2 {
-            funcs.push_str(&radix4_group(q, dit, index));
+            funcs.push_str(&radix4_group(q, dit, index, powers));
             continue;
         }
         let n = 1u32 << r;
@@ -1891,6 +1894,25 @@ fn grp{q}_{r}(sl: u32, lid: u32, lo: u32, lw: u32, c0: u32, m: u32) {{
     (funcs, pick)
 }
 
+/// Where a first head pass's radix-4 group gets its twiddles `a^2` and `a^3` ([`radix4_group`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Powers {
+    /// From the table, as every other pass does.
+    Read,
+    /// By multiplying: two field products in place of two table reads. The first pass reads the
+    /// powers `2^(m - s)` entries apart, so a warp's read of one twiddle touches up to 32 sectors, and
+    /// the reads cost more than the products from 2^20 points.
+    Compute,
+    /// By multiplying when the pass's parameter block has `derive` nonzero ([`DERIVE_POWERS_MIN_LOG2M`]),
+    /// else from the table.
+    ByParam,
+}
+
+/// The smallest `log2` of the points of a transform whose inverse first pass multiplies out its
+/// twiddles `a^2` and `a^3` (by `prm.derive`) instead of reading them. The forward first pass
+/// ([`Stage::DifLoad24`]) always does.
+pub const DERIVE_POWERS_MIN_LOG2M: u32 = 21;
+
 /// The function `grp{q}_2` of [`head_groups`]: two stages as one radix-4 butterfly with three complex
 /// products where one stage at a time takes four, the same values (the field arithmetic is exact).
 ///
@@ -1906,11 +1928,16 @@ fn grp{q}_{r}(sl: u32, lid: u32, lo: u32, lw: u32, c0: u32, m: u32) {{
 /// taken by swapping the operands of the subtraction (`csel`), as the tail does. `index` makes the
 /// table index `t` from `jr`, `c0` and `x`, so reading entry `3 J` is `index` with those three
 /// replaced by the row, column and zero of the wrapped position.
-fn radix4_group(q: &str, dit: bool, index: &str) -> String {
-    let tw = |name: &str, st: &str, jr: &str| {
+fn radix4_group(q: &str, dit: bool, index: &str, powers: Powers) -> String {
+    let tw = |name: &str, st: &str, jr: &str, declare: bool| {
+        let decl = if declare {
+            format!("var {name}: C{q};")
+        } else {
+            String::new()
+        };
         format!(
             "
-        var {name}: C{q};
+        {decl}
         {{
             let st = {st};
             let hr = 1u << (st - 1u);
@@ -1920,22 +1947,20 @@ fn radix4_group(q: &str, dit: bool, index: &str) -> String {
         }}"
         )
     };
-    let mut code = String::new();
-    for i in 0..4 {
-        code.push_str(&format!(
-            "
-        var p{i} = get{q}(eb + {i}u * es);"
-        ));
-    }
-    code.push_str(&tw("wa", "sl + 1u", "jl"));
-    code.push_str(&tw("wb", "sl", "jl"));
-    code.push_str(&format!(
-        "
+    // `a^2` and `a^3` read from the table (the entry at `3 J` for `a^3`, up to its sign `neg`).
+    let read = |declare: bool| {
+        let (wc_decl, neg_decl) = if declare {
+            (format!("var wc: C{q};"), "let ")
+        } else {
+            (String::new(), "")
+        };
+        format!(
+            "{}
         let hh = 1u << (sl + lo);
         let j3 = 3u * ((jl << lo) + c0 + x);
-        let neg = j3 >= hh;
+        {neg_decl}neg = j3 >= hh;
         let j3w = j3 & (hh - 1u);
-        var wc: C{q};
+        {wc_decl}
         {{
             let st = sl + 1u;
             let hr = 1u << (st - 1u);
@@ -1944,8 +1969,43 @@ fn radix4_group(q: &str, dit: bool, index: &str) -> String {
             let x = 0u;
             {index}
             wc = C{q}(tab{q}[2u * t], tab{q}[2u * t + 1u]);
-        }}"
-    ));
+        }}",
+            tw("wb", "sl", "jl", declare)
+        )
+    };
+    // `a^2` and `a^3` by multiplication: exactly `a a` and `a (a a)`, with no sign to take.
+    let compute = format!(
+        "
+        wb = cmul{q}(wa, wa);
+        wc = cmul{q}(wa, wb);"
+    );
+    let mut code = String::new();
+    for i in 0..4 {
+        code.push_str(&format!(
+            "
+        var p{i} = get{q}(eb + {i}u * es);"
+        ));
+    }
+    code.push_str(&tw("wa", "sl + 1u", "jl", true));
+    match powers {
+        Powers::Read => code.push_str(&read(true)),
+        Powers::Compute => code.push_str(&format!(
+            "
+        var wb: C{q};
+        var wc: C{q};
+        let neg = false;{compute}"
+        )),
+        Powers::ByParam => code.push_str(&format!(
+            "
+        var wb: C{q};
+        var wc: C{q};
+        var neg = false;
+        if (prm.derive != 0u) {{{compute}
+        }} else {{{}
+        }}",
+            read(false)
+        )),
+    }
     if dit {
         code.push_str(&format!(
             "
@@ -2064,7 +2124,7 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
     }
     for (q, word, b0) in [("31", "u32", 1), ("61", word61(mode), 3)] {
         let b0 = if load { b0 + 3 } else { b0 };
-        let (group_fns, pick) = head_groups(q, dit, index, "lid");
+        let (group_fns, pick) = head_groups(q, dit, index, "lid", Powers::Read);
         let run = head_run(dit, &pick);
         let order = if dit {
             "half-size 2^lo up to 2^(lo + m - 1)"
@@ -2302,8 +2362,8 @@ var<workgroup> t61: array<u32, {w61}>;{access}",
     let carry1 = parallel_carry(w);
     // Only ever the first pass: the powers, as in Stage::Dit.
     let index = "let t = ((jr << lo) + c0 + x) << (m - st);";
-    let (fns31, pick31) = head_groups("31", true, index, "l");
-    let (fns61, pick61) = head_groups("61", true, index, "l");
+    let (fns31, pick31) = head_groups("31", true, index, "l", Powers::ByParam);
+    let (fns61, pick61) = head_groups("61", true, index, "l", Powers::ByParam);
     let run = head_run(
         true,
         &format!("if (in61) {{ {pick61} }} else {{ {pick31} }}"),
@@ -2369,8 +2429,8 @@ var<workgroup> t61: array<u32, {w61n}>;{access}",
     );
     // Only ever the first pass: the powers, as in Stage::DifLoad.
     let index = "let t = ((jr << lo) + c0 + x) << (m - st);";
-    let (fns31, pick31) = head_groups("31", false, index, "l");
-    let (fns61, pick61) = head_groups("61", false, index, "l");
+    let (fns31, pick31) = head_groups("31", false, index, "l", Powers::Compute);
+    let (fns61, pick61) = head_groups("61", false, index, "l", Powers::Compute);
     let run = head_run(
         false,
         &format!("if (in61) {{ {pick61} }} else {{ {pick31} }}"),
@@ -3122,6 +3182,30 @@ mod tests {
                 .sum();
             assert_eq!(declared, TWO_FIELD_TILE_BYTES, "{mode:?}");
             assert!(src.contains(&format!("@workgroup_size({TWO_FIELD_WORKGROUP})")));
+        }
+    }
+
+    #[test]
+    fn only_the_two_field_first_passes_multiply_out_their_twiddle_powers() {
+        // `a^3` is read as the entry at `3 J` of the table (`j3w`) or computed as `a (a a)`.
+        for mode in [Int64Mode::Native, Int64Mode::Emulated] {
+            let read = |stage: Stage| stage.source(mode, NARROW).contains("j3w");
+            let product = |stage: Stage| stage.source(mode, NARROW).contains("wc = cmul31(wa, wb)");
+            // The forward first pass always computes them; the inverse one has both, by `derive`.
+            assert!(
+                !read(Stage::DifLoad24) && product(Stage::DifLoad24),
+                "{mode:?}"
+            );
+            let carry = Stage::DitCarry24.source(mode, NARROW);
+            assert!(
+                read(Stage::DitCarry24) && product(Stage::DitCarry24),
+                "{mode:?}"
+            );
+            assert!(carry.contains("prm.derive != 0u"), "{mode:?}");
+            // Every other head pass reads them.
+            for stage in [Stage::Dif, Stage::Dit, Stage::DifLoad, Stage::DitCarry] {
+                assert!(read(stage) && !product(stage), "{}", stage.name());
+            }
         }
     }
 

@@ -53,8 +53,9 @@ use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
-    DFT3_CARRY_WORDS, PARAM_BYTES, Stage, TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP,
-    WORKGROUP, head_passes, head_twiddles, requires, tail_log2b, tail_twiddles,
+    DERIVE_POWERS_MIN_LOG2M, DFT3_CARRY_WORDS, PARAM_BYTES, Stage, TAIL_LOG2B,
+    TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP, head_passes, head_twiddles, requires,
+    tail_log2b, tail_twiddles,
 };
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
@@ -755,6 +756,13 @@ impl MersenneEngine {
         let tail_groups = rows as usize * (row_points >> log2b).div_ceil(2);
         let tail_slot = slot(tail_groups, log2b, 0);
         let chunk_slot = slot(chunks, 0, 0);
+        // The first pass multiplies out the twiddles `a^2` and `a^3` of its radix-4 groups from the
+        // lengths where that beats reading them (`Stage::DitCarry24`; `Stage::DifLoad24` always does).
+        if let Some(&(first, _)) = pass_slots.first()
+            && log2m >= DERIVE_POWERS_MIN_LOG2M
+        {
+            param_words[first as usize / 4 + 11] = 1;
+        }
 
         // Millions of sequential multiplies on this thread at the largest lengths: fine natively; in a
         // browser this blocks the page for a moment at large `p`.
