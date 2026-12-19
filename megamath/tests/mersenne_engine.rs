@@ -2,7 +2,7 @@
 
 mod common;
 use megamath::arith::gfq::{M31, M61};
-use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth};
+use megamath::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt, crt_inverse, to_field};
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::compute::Program;
 use megamath::executor::gpu::mersenne::{
@@ -1124,4 +1124,270 @@ fn m756839_is_a_probable_prime() {
     }))
     .unwrap();
     assert_eq!(v, BigUint::from(9u32));
+}
+
+/// Runs `stage` (its source in `mode` for `width` words) once with `buffers` bound after the
+/// parameter block, over `threads` invocations, the grid as the engine lays it out; `rows` is the
+/// layout of the words ([`Stage::source_rows`]).
+fn dispatch_stage(
+    gpu: &Gpu,
+    (stage, mode, width, rows): (Stage, Int64Mode, WordWidth, u32),
+    params: &[u32; 12],
+    buffers: &[&wgpu::Buffer],
+    threads: u64,
+) {
+    let device = &gpu.device;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(stage.name()),
+        source: wgpu::ShaderSource::Wgsl(stage.source_rows(mode, width, rows).into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(stage.name()),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("params"),
+        size: 48,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bytes: Vec<u8> = params.iter().flat_map(|w| w.to_le_bytes()).collect();
+    gpu.queue.write_buffer(&uniform, 0, &bytes);
+    let mut entries = vec![wgpu::BindGroupEntry {
+        binding: 0,
+        resource: uniform.as_entire_binding(),
+    }];
+    entries.extend(
+        buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32 + 1,
+                resource: b.as_entire_binding(),
+            }),
+    );
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(stage.name()),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let groups = threads.div_ceil(256).max(1);
+    let x = groups.min(65_535);
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(x as u32, groups.div_ceil(x) as u32, 1);
+    }
+    gpu.queue.submit([enc.finish()]);
+}
+
+/// The first `bytes` of `buffer`, read back.
+fn read_buffer(gpu: &Gpu, buffer: &wgpu::Buffer, bytes: u64) -> Vec<u32> {
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
+    gpu.queue.submit([enc.finish()]);
+    gpu.read_back(&staging, bytes).expect("read back")
+}
+
+/// The stages that touch the words, on the lengths of three rows: [`Stage::Load`], then (with the
+/// scale a transform would have undone put back on the host) [`Stage::Carry1`] and [`Stage::Carry2`],
+/// against the CPU twin. The word boundaries `ceil(j p / n)`, the weights and the chunks' carries
+/// all depend on `n` here; the transform stages are not involved.
+///
+/// Load multiplies word `j` by its weight, `2^(s_j e)`; carry pass 1 multiplies by the inverse
+/// weight and `2^-(log2n + 1)` (the scale of the inverse transform and the pairing), so rotating the
+/// loaded values left by `log2n + 1` between the two gives back the words, as residues, and carry
+/// pass 1 must split exactly what [`Ibdwt::carry`] does from the CRT of those.
+#[test]
+fn the_word_stages_match_the_cpu_twin_at_three_rows() {
+    let Some(gpu) = open("word stages at three rows") else {
+        return;
+    };
+    let mut rng = XorShift64::new(91);
+    // (p, rows, log2n): both shapes, narrow and wide words, a few chunks to millions, p near the
+    // largest the 3 * 2^22 words take (427,819,008: 3 p + 2 is the largest value the emulated start
+    // divides, below 2^31).
+    let cases: [(u32, u32, u32); 14] = [
+        (127, 3, 2),
+        (521, 3, 4),
+        (4001, 3, 5),
+        (4423, 3, 6),
+        (86_243, 3, 10),
+        (1_257_787, 3, 14),
+        (1_257_787, 1, 16),
+        (86_243, 1, 12),
+        (40_000_001, 3, 19),
+        (110_100_480, 3, 20),
+        (110_100_481, 1, 22),
+        (217_055_232, 3, 21),
+        (427_819_008, 3, 22),
+        (13_466_917, 1, 19),
+    ];
+    for (p, rows, log2n) in cases {
+        let t = Ibdwt::with_rows(p, rows, log2n).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let (n, width) = (t.n(), t.word_width());
+        let chunks = n.div_ceil(CARRY_CHUNK);
+        // Words as the host makes them: random with carries, all at the top, and balanced.
+        let cap = if width == WordWidth::Narrow { 30 } else { 50 };
+        let big = |j: usize| 1i64 << (t.bits(j) + 6).min(cap);
+        let random: Vec<i64> = (0..n)
+            .map(|j| (rng.next_u64() % (2 * big(j) as u64)) as i64 - big(j))
+            .collect();
+        let top: Vec<i64> = (0..n).map(|j| big(j) / 2).collect();
+        let low: Vec<i64> = (0..n).map(|j| -(1i64 << (t.bits(j) - 1))).collect();
+        for (case, x) in [("random", random), ("top", top), ("low", low)] {
+            for mode in Int64Mode::ALL {
+                let what = format!(
+                    "p {p} rows {rows} 2^{log2n} {width:?} {case} {}",
+                    mode.name()
+                );
+                let params: [u32; 12] = [
+                    n as u32,
+                    n as u32,
+                    log2n,
+                    0,
+                    p,
+                    t.e(M31),
+                    t.e(M61),
+                    crt_inverse() as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                let storage = wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC;
+                let buffer = |bytes: u64| {
+                    gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: bytes,
+                        usage: storage,
+                        mapped_at_creation: false,
+                    })
+                };
+                let wbytes = width.bytes() * n as u64;
+                let (words, f31, f61) =
+                    (buffer(wbytes), buffer(4 * n as u64), buffer(8 * n as u64));
+                let (out, carries, flag) = (buffer(wbytes), buffer(8 * chunks as u64), buffer(4));
+                let encoded: Vec<u8> = match width {
+                    WordWidth::Narrow => x.iter().flat_map(|&w| (w as i32).to_le_bytes()).collect(),
+                    WordWidth::Wide => x.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                };
+                gpu.queue.write_buffer(&words, 0, &encoded);
+                let on = |stage| (stage, mode, width, rows);
+                dispatch_stage(
+                    &gpu,
+                    on(Stage::Load),
+                    &params,
+                    &[&words, &f31, &f61],
+                    n as u64,
+                );
+                let l31 = read_buffer(&gpu, &f31, 4 * n as u64);
+                let l61 = read_buffer(&gpu, &f61, 8 * n as u64);
+                let mut r31 = Vec::with_capacity(n);
+                let mut r61 = Vec::with_capacity(n);
+                for (j, &w) in x.iter().enumerate() {
+                    let at = |f: megamath::arith::gfq::Mersenne| {
+                        f.shl(to_field(f, w), t.weight_shift(f, j))
+                    };
+                    assert_eq!(u64::from(l31[j]), at(M31), "{what}: weight 31 of word {j}");
+                    let got = u64::from(l61[2 * j]) | (u64::from(l61[2 * j + 1]) << 32);
+                    assert_eq!(got, at(M61), "{what}: weight 61 of word {j}");
+                    // What the transform would have scaled by, put back.
+                    r31.push(M31.shl(l31[j] as u64, (log2n + 1) % 31));
+                    r61.push(M61.shl(got, (log2n + 1) % 61));
+                }
+                let up31: Vec<u8> = r31.iter().flat_map(|&v| (v as u32).to_le_bytes()).collect();
+                let up61: Vec<u8> = r61.iter().flat_map(|v| v.to_le_bytes()).collect();
+                gpu.queue.write_buffer(&f31, 0, &up31);
+                gpu.queue.write_buffer(&f61, 0, &up61);
+                dispatch_stage(
+                    &gpu,
+                    on(Stage::Carry1),
+                    &[
+                        chunks as u32,
+                        params[1],
+                        params[2],
+                        0,
+                        p,
+                        params[5],
+                        params[6],
+                        params[7],
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    &[&f31, &f61, &out, &carries],
+                    chunks as u64,
+                );
+                dispatch_stage(
+                    &gpu,
+                    on(Stage::Carry2),
+                    &[
+                        chunks as u32,
+                        params[1],
+                        params[2],
+                        0,
+                        p,
+                        params[5],
+                        params[6],
+                        params[7],
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    &[&out, &carries, &flag],
+                    chunks as u64,
+                );
+                let raw = read_buffer(&gpu, &out, wbytes);
+                let got: Vec<i64> = match width {
+                    WordWidth::Narrow => raw.iter().map(|&w| i64::from(w as i32)).collect(),
+                    WordWidth::Wide => raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[lo, hi]| (u64::from(lo) | (u64::from(hi) << 32)) as i64)
+                        .collect(),
+                };
+                let flagged = read_buffer(&gpu, &flag, 4)[0] != 0;
+                let values: Vec<(i64, i64)> = x
+                    .iter()
+                    .map(|&w| crt(to_field(M31, w), to_field(M61, w)))
+                    .collect();
+                let mut want = vec![0i64; n];
+                match t.carry(&values, &mut want) {
+                    Ok(()) => {
+                        assert!(!flagged, "{what}: flag set");
+                        if let Some(j) = (0..n).find(|&j| got[j] != want[j]) {
+                            panic!(
+                                "{what}: word {j} is {}, the CPU twin has {}",
+                                got[j], want[j]
+                            );
+                        }
+                        if p < 200_000 {
+                            let (a, b) = (t.value(&got), t.value(&x));
+                            assert_eq!(a, b, "{what}: the words are not the same number");
+                        }
+                    }
+                    Err(_) => assert!(flagged, "{what}: a carry ran past a chunk, no flag"),
+                }
+            }
+        }
+        eprintln!("p {p} rows {rows} 2^{log2n}: word stages match");
+    }
 }
