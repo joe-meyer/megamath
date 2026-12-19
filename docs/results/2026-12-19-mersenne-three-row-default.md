@@ -7,10 +7,10 @@ submits longer batches of squarings (below).
 
 ## Rule
 
-Three rows when `Ibdwt::shortest(p)` picks them and
-
-- `p >= THREE_ROW_MIN_P` (10,000,000), and
-- not (wide, 64-bit words and `log2n > WIDE_THREE_ROW_MAX_LOG2N` (19)).
+Three rows when `Ibdwt::shortest(p)` picks them and `p >= THREE_ROW_MIN_P` (10,000,000). (Before the
+fused inverse DFT and carry pass of `2026-12-19-mersenne-three-row-fused-carry.md`, wide, 64-bit words in
+3 * 2^20 or more words were left out: the table below, +3.0% at 108M, +3.5% at 200M, +0.9% at 420M; with
+it three rows win there too.)
 
 Everything else, including every exponent under 10M, runs the same transform as before.
 
@@ -68,8 +68,7 @@ average bits a word of the three-row transform (31 is the limit of the narrow, 3
 
 (Three runs for each but 200M to 420M, which have two.) 3M and 4M are listed for what the threshold
 leaves out: at 4M the shortest transform of three rows is longer than the power of two's. The rule keeps
-the power of two where three rows are within 4% (under 10M) and where wide words in 3 * 2^20 or more
-words cost the lead (108M, 200M, 420M).
+the power of two where three rows are within 4% (under 10M).
 
 ## Checks
 

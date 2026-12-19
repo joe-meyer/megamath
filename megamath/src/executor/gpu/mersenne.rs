@@ -20,8 +20,9 @@
 //! same stages, a quarter shorter than the next power of two for much of the range. A squaring is
 //! [`Stage::Load`] (which ends with the forward 3-point DFT across the rows), the head passes one at
 //! a time over the three rows' tiles, the tail over the rows' blocks (with the row's constant in its
-//! twiddle), the inverse passes, [`Stage::Dft3`] (the inverse DFT) and the carries: the DFT's
-//! weights depend on the point's place in its row, so it cannot go inside the passes.
+//! twiddle), the inverse passes, then [`Stage::Dft3Carry`] (the inverse DFT, and carry pass 1 from the
+//! results in workgroup memory; [`Stage::Dft3`] and [`Stage::Carry1`] for rows of under 256 words):
+//! the DFT's weights depend on the point's place in its row, so it cannot go inside the passes.
 //! [`MersenneEngine::new_async`] chooses them where they were measured faster
 //! ([`crate::arith::mersenne::Ibdwt::fastest`]), and [`MersenneEngine::with_ibdwt_async`] takes any
 //! transform.
@@ -52,8 +53,8 @@ use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
-    PARAM_BYTES, Stage, TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP,
-    head_passes, head_twiddles, requires, tail_log2b, tail_twiddles,
+    DFT3_CARRY_WORDS, PARAM_BYTES, Stage, TAIL_LOG2B, TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP,
+    WORKGROUP, head_passes, head_twiddles, requires, tail_log2b, tail_twiddles,
 };
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
@@ -255,6 +256,11 @@ struct Plan {
     full_slot: (u64, u64),
     /// The inverse 3-point DFT across the rows ([`Stage::Dft3`]); three rows only.
     dft_slot: (u64, u64),
+    /// Whether [`Stage::Dft3Carry`] does the inverse DFT and carry pass 1 in one pass: three rows of
+    /// at least [`DFT3_CARRY_WORDS`] words.
+    dft_carry: bool,
+    /// [`Stage::Dft3Carry`]'s parameters: `count` = workgroups.
+    dft_carry_slot: (u64, u64),
     pass_slots: Vec<(u64, u64)>,
     tail_slot: (u64, u64),
     chunk_slot: (u64, u64),
@@ -266,6 +272,8 @@ struct Grids {
     full: (u32, u32),
     /// [`Stage::Dft3`]: a word of a row an invocation, in each field.
     dft: (u32, u32),
+    /// One workgroup of [`Stage::Dft3Carry`] a [`DFT3_CARRY_WORDS`] words of each row.
+    dft_carry: (u32, u32),
     tiles: (u32, u32),
     /// One workgroup per tile, both fields in it ([`Stage::DitCarry`], [`Stage::DitCarry24`]).
     tiles_once: (u32, u32),
@@ -395,6 +403,17 @@ impl Plan {
             .rev()
             .map(dit)
             .collect();
+        if self.dft_carry {
+            steps.push(self.rec(
+                device,
+                &b.params,
+                Stage::Dft3Carry,
+                &[&b.f31, &b.f61, words, &b.carries],
+                self.dft_carry_slot,
+                self.grids.dft_carry,
+            ));
+            return steps;
+        }
         if self.rows == 3 {
             steps.push(self.rec(
                 device,
@@ -664,8 +683,11 @@ impl MersenneEngine {
             two_field_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B)
         };
         let dif_load = dif_load_pass(&device.limits(), t.points() as u64 >> TAIL_LOG2B);
+        let dft_carry = rows == 3 && (1u64 << log2n) >= u64::from(DFT3_CARRY_WORDS);
         let unused = |s: Stage| {
-            (s == Stage::Dft3 && rows == 1)
+            (matches!(s, Stage::Dft3) && (rows == 1 || dft_carry))
+                || (s == Stage::Dft3Carry && !dft_carry)
+                || (s == Stage::Carry1 && dft_carry)
                 || (rows != 1 && matches!(s, Stage::DifLoad | Stage::DifLoad24))
                 || (passes.is_empty() && head_stage(s))
                 || (matches!(s, Stage::DifLoad | Stage::DifLoad24) && s != dif_load)
@@ -716,6 +738,13 @@ impl MersenneEngine {
         let full_slot = slot(n / rows as usize, 0, 0);
         // The inverse 3-point DFT across the rows: a word of a row in each field.
         let dft_slot = slot(2 * n / rows as usize, 0, 0);
+        // The same, and carry pass 1, a workgroup a DFT3_CARRY_WORDS words of each row.
+        let dft_groups = if dft_carry {
+            (1usize << log2n) / DFT3_CARRY_WORDS as usize
+        } else {
+            0
+        };
+        let dft_carry_slot = slot(dft_groups, 0, 0);
         let pass_slots: Vec<(u64, u64)> = passes
             .iter()
             .map(|&(lo, m)| slot(points >> TAIL_LOG2B, lo, m))
@@ -842,12 +871,19 @@ impl MersenneEngine {
             dif_load,
             full_slot,
             dft_slot,
+            dft_carry,
+            dft_carry_slot,
             pass_slots,
             tail_slot,
             chunk_slot,
             grids: Grids {
                 full: grid(n64 / u64::from(rows)),
                 dft: grid(2 * n64 / u64::from(rows)),
+                dft_carry: {
+                    let groups = (dft_groups as u64).max(1);
+                    let x = groups.min(65_535);
+                    (x as u32, groups.div_ceil(x) as u32)
+                },
                 tiles: grid(((2 * points64) >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 tiles_once: grid((points64 >> TAIL_LOG2B) * u64::from(WORKGROUP)),
                 blocks: grid(2 * tail_groups as u64 * u64::from(WORKGROUP)),

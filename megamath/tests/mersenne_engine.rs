@@ -1421,6 +1421,61 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                         .collect(),
                 };
                 let flagged = read_buffer(&gpu, &flag, 4)[0] != 0;
+                if rows == 3 && (1u64 << log2n) >= 256 {
+                    // Dft3Carry, the two stages in one pass, from the same field values.
+                    gpu.queue.write_buffer(&f31, 0, &up31);
+                    gpu.queue.write_buffer(&f61, 0, &up61);
+                    gpu.queue
+                        .write_buffer(&carries, 0, &vec![0u8; carries.size() as usize]);
+                    gpu.queue.write_buffer(&flag, 0, &[0u8; 4]);
+                    let groups = (1u32 << log2n) / 256;
+                    let fused = [
+                        groups,
+                        params[1],
+                        params[2],
+                        0,
+                        p,
+                        params[5],
+                        params[6],
+                        params[7],
+                        0,
+                        log2n - 1,
+                        0,
+                        0,
+                    ];
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::Dft3Carry),
+                        &fused,
+                        &[&f31, &f61, &out, &carries],
+                        u64::from(groups) * 256,
+                    );
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::Carry2),
+                        &[
+                            chunks as u32,
+                            params[1],
+                            params[2],
+                            0,
+                            p,
+                            params[5],
+                            params[6],
+                            params[7],
+                            0,
+                            log2n - 1,
+                            0,
+                            0,
+                        ],
+                        &[&out, &carries, &flag],
+                        chunks as u64,
+                    );
+                    assert!(
+                        read_buffer(&gpu, &out, wbytes) == raw,
+                        "{what}: Dft3Carry gives other words than Dft3 and Carry1"
+                    );
+                    assert_eq!(read_buffer(&gpu, &flag, 4)[0] != 0, flagged, "{what}: flag");
+                }
                 let values: Vec<(i64, i64)> = x
                     .iter()
                     .map(|&w| crt(to_field(M31, w), to_field(M61, w)))
