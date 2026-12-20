@@ -169,7 +169,9 @@ fn csq31(a: C31) -> C31 { return C31(mul31(add31(a.re, a.im), sub31(a.re, a.im))
 // a1, b1 < 2^30, 8 p11 < 2^63, mid < 2^63 + 2^32, and s < 2^63 + 2^35 + 2^61 < 2^64; red61 of any u64
 // is below M61 (s & M61 + s >> 61 < 2^61 + 8 < 2 M61). The same holds for a < 2^63 when b < 2^61
 // (a1 < 2^31, b1 < 2^29: 8 p11 < 2^63, mid < 2^63 + 2^61 + 2^32, s < 2^63 + 2^35 + 2^61); lcmul61 uses
-// that.
+// that. lmul61 stops at the fold, at most M61 + 7: the complex products combine their three in two
+// reductions, where each product's own conditional subtraction (a 64-bit compare and select) costs
+// about as much as the rest of the reduction.
 fn m61() -> u64 { return (u64(1u) << 61u) - u64(1u); }
 fn red61(s: u64) -> u64 { let m = m61(); let t = (s & m) + (s >> 61u); return select(t, t - m, t >= m); }
 // add61 takes reduced values (every helper here returns them): a + b < 2 M61, one conditional subtraction.
@@ -188,7 +190,7 @@ fn lfold61(a: u64) -> u64 { return (a & m61()) + (a >> 61u); }
 // a <= 4 M (4 M = 2^63 - 4).
 fn lsub4m61(a: u64, b: u64) -> u64 { return a + ((u64(1u) << 63u) - u64(4u)) - b; }
 fn lneg4m61(a: u64) -> u64 { return ((u64(1u) << 63u) - u64(4u)) - a; }
-fn mul61(a: u64, b: u64) -> u64 {
+fn lmul61(a: u64, b: u64) -> u64 {
     let low = u64(0xffffffffu);
     let a0 = a & low;
     let a1 = a >> 32u;
@@ -198,8 +200,9 @@ fn mul61(a: u64, b: u64) -> u64 {
     let mid = a0 * b1 + a1 * b0 + (p00 >> 32u);
     let p11 = a1 * b1;
     let s = (p11 << 3u) + (mid >> 29u) + (((mid & u64(0x1fffffffu)) << 32u) | (p00 & low));
-    return red61(s);
+    return lfold61(s);
 }
+fn mul61(a: u64, b: u64) -> u64 { let t = lmul61(a, b); return select(t, t - m61(), t >= m61()); }
 fn shl61(a: u64, k: u32) -> u64 {
     if (k == 0u) { return a; }
     return ((a << k) & m61()) | (a >> (61u - k));
@@ -208,12 +211,14 @@ fn cadd61(a: C61, b: C61) -> C61 { return C61(add61(a.re, b.re), add61(a.im, b.i
 fn csub61(a: C61, b: C61) -> C61 { return C61(sub61(a.re, b.re), sub61(a.im, b.im)); }
 // Three products, not four: re = a.re b.re - a.im b.im, im = (a.re + a.im)(b.re + b.im) - a.re b.re -
 // a.im b.im. The parts of a and b must be reduced (below M61, as every helper here returns them), so
-// the sums are below 2^62 (see mul61). Every result is reduced, so the values are the same.
+// the sums are below 2^62 (see mul61). With M = M61, rr, ii and k are each at most M + 7 (lmul61), so
+// rr + 2 M - ii < 3 M + 8 < 2^63 and k + 4 M - (rr + ii) < 5 M + 8 < 2^64, neither below zero, and red61
+// of each is reduced: the values are the same.
 fn cmul61(a: C61, b: C61) -> C61 {
-    let rr = mul61(a.re, b.re);
-    let ii = mul61(a.im, b.im);
-    let k = mul61(a.re + a.im, b.re + b.im);
-    return C61(sub61(rr, ii), sub61(sub61(k, rr), ii));
+    let rr = lmul61(a.re, b.re);
+    let ii = lmul61(a.im, b.im);
+    let k = lmul61(a.re + a.im, b.re + b.im);
+    return C61(red61(lsub2m61(rr, ii)), red61(lsub4m61(k, rr + ii)));
 }
 fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
 // Products by the twiddles the tails reach without a table, with no field products: a i = -im + re i
@@ -380,13 +385,14 @@ fn lneg2m61(a: W) -> W { return wsub(wadd(m61(), m61()), a); }
 fn lfold61(a: W) -> W { return wadd(a & m61(), W(a.y >> 29u, 0u)); }
 fn lsub4m61(a: W, b: W) -> W { return wsub(wadd(a, W(0xfffffffcu, 0x7fffffffu)), b); }
 fn lneg4m61(a: W) -> W { return wsub(W(0xfffffffcu, 0x7fffffffu), a); }
-fn mul61(a: W, b: W) -> W {
+fn lmul61(a: W, b: W) -> W {
     let p00 = wmul(a.x, b.x);
     let mid = wadd(wadd(wmul(a.x, b.y), wmul(a.y, b.x)), W(p00.y, 0u));
     let p11 = wmul(a.y, b.y);
     let s = wadd(wadd(wshl(p11, 3u), wshr(mid, 29u)), W(p00.x, mid.x & 0x1fffffffu));
-    return red61(s);
+    return lfold61(s);
 }
+fn mul61(a: W, b: W) -> W { let t = lmul61(a, b); return select(t, wsub(t, m61()), !wlt(t, m61())); }
 fn shl61(a: W, k: u32) -> W {
     if (k == 0u) { return a; }
     return (wshl(a, k) & m61()) | wshr(a, 61u - k);
@@ -394,10 +400,10 @@ fn shl61(a: W, k: u32) -> W {
 fn cadd61(a: C61, b: C61) -> C61 { return C61(add61(a.re, b.re), add61(a.im, b.im)); }
 fn csub61(a: C61, b: C61) -> C61 { return C61(sub61(a.re, b.re), sub61(a.im, b.im)); }
 fn cmul61(a: C61, b: C61) -> C61 {
-    let rr = mul61(a.re, b.re);
-    let ii = mul61(a.im, b.im);
-    let k = mul61(wadd(a.re, a.im), wadd(b.re, b.im));
-    return C61(sub61(rr, ii), sub61(sub61(k, rr), ii));
+    let rr = lmul61(a.re, b.re);
+    let ii = lmul61(a.im, b.im);
+    let k = lmul61(wadd(a.re, a.im), wadd(b.re, b.im));
+    return C61(red61(lsub2m61(rr, ii)), red61(lsub4m61(k, wadd(rr, ii))));
 }
 fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
 fn cmuli31(a: C31) -> C31 { return C31(sub31(0u, a.im), a.re); }
@@ -440,8 +446,9 @@ fn cneg61(a: C61) -> C61 { return C61(sub61(W(0u, 0u), a.re), sub61(W(0u, 0u), a
 ///   takes `a` below 2^63 when `b` is below 2^61 (its products: `a1 < 2^31`, `b1 < 2^29`, so
 ///   `p11 8 < 2^63` and the sum of its four terms is below `2^63 + 2^62 + 2^35`), which covers
 ///   `rr` and `ii`. The third product's operands are `lfold61(a.re + a.im)` (the sum is below 2^64,
-///   its fold at most `M + 7` < 2^62) and `w.re + w.im` < 2^62, `mul61`'s own bound. Every output is
-///   reduced, as `cmul61`'s.
+///   its fold at most `M + 7` < 2^62) and `w.re + w.im` < 2^62, `mul61`'s own bound. The products are
+///   `lmul61`'s, at most `M + 7` each, combined as `cmul61` does: `red61(rr + 2 M - ii)` and
+///   `red61(k + 4 M - (rr + ii))`. Every output is reduced, as `cmul61`'s.
 /// - `dif4_61`: `y0`, `y1`, `d` and `e` are below `2 M`; `a` is `red61` of a sum below `4 M`, so reduced;
 ///   `b`, `c` and `d` are below `4 M`.
 /// - `dit4_61` takes reduced `p0`, `bb`, `cc`, `dd`: `ab`, `amb`, `s1`, `s2` and so `cd` and the part of
@@ -465,10 +472,10 @@ struct Q61 { a: C61, b: C61, c: C61, d: C61 }
 
 fn lcmul31(a: C31, w: C31) -> C31 { return cmul31(a, w); }
 fn lcmul61(a: C61, w: C61) -> C61 {
-    let rr = mul61(a.re, w.re);
-    let ii = mul61(a.im, w.im);
-    let k = mul61(lfold61(ladd61(a.re, a.im)), ladd61(w.re, w.im));
-    return C61(sub61(rr, ii), sub61(sub61(k, rr), ii));
+    let rr = lmul61(a.re, w.re);
+    let ii = lmul61(a.im, w.im);
+    let k = lmul61(lfold61(ladd61(a.re, a.im)), ladd61(w.re, w.im));
+    return C61(red61(lsub2m61(rr, ii)), red61(lsub4m61(k, ladd61(rr, ii))));
 }
 
 fn dif4_31(p0: C31, p1: C31, p2: C31, p3: C31, neg: bool) -> Q31 {
@@ -2868,7 +2875,8 @@ mod tests {
         pub fn sub61(a: u64, b: u64) -> u64 {
             if a < b { a + M - b } else { a - b }
         }
-        pub fn mul61(a: u64, b: u64) -> u64 {
+        /// `lmul61`: the fold of the product's sum, at most `M + 7`.
+        pub fn lmul61(a: u64, b: u64) -> u64 {
             let (a0, a1, b0, b1) = (a & 0xffff_ffff, a >> 32, b & 0xffff_ffff, b >> 32);
             let p00 = a0 * b0;
             let mid = add(add(a0 * b1, a1 * b0), p00 >> 32);
@@ -2877,7 +2885,25 @@ mod tests {
                 add(p11, mid >> 29),
                 ((mid & 0x1fff_ffff) << 32) | (p00 & 0xffff_ffff),
             );
-            red61(s)
+            let t = lfold(s);
+            assert!(t <= M + 7, "lmul61's fold");
+            t
+        }
+        pub fn mul61(a: u64, b: u64) -> u64 {
+            let t = lmul61(a, b);
+            if t >= M { t - M } else { t }
+        }
+        /// The two reductions that combine the three products of `cmul61` and `lcmul61`.
+        fn combine(rr: u64, ii: u64, k: u64) -> C {
+            (red61(lsub2m(rr, ii)), red61(lsub4m(k, ladd(rr, ii))))
+        }
+        /// `cmul61`: both operands reduced.
+        pub fn cmul(a: C, b: C) -> C {
+            assert!(a.0 < M && a.1 < M && b.0 < M && b.1 < M);
+            let rr = lmul61(a.0, b.0);
+            let ii = lmul61(a.1, b.1);
+            let k = lmul61(ladd(a.0, a.1), ladd(b.0, b.1));
+            combine(rr, ii, k)
         }
         fn ladd(a: u64, b: u64) -> u64 {
             add(a, b)
@@ -2900,12 +2926,12 @@ mod tests {
         /// `lcmul61`: `a` below 2^63 a part, `w` reduced.
         pub fn lcmul(a: C, w: C) -> C {
             assert!(a.0 < 1 << 63 && a.1 < 1 << 63 && w.0 < M && w.1 < M);
-            let rr = mul61(a.0, w.0);
-            let ii = mul61(a.1, w.1);
+            let rr = lmul61(a.0, w.0);
+            let ii = lmul61(a.1, w.1);
             let (x, y) = (lfold(ladd(a.0, a.1)), ladd(w.0, w.1));
             assert!(x < 1 << 62 && y < 1 << 62, "the third product's operands");
-            let k = mul61(x, y);
-            (sub61(rr, ii), sub61(sub61(k, rr), ii))
+            let k = lmul61(x, y);
+            combine(rr, ii, k)
         }
         fn csel(a: C, b: C, f: bool) -> C {
             if f { b } else { a }
@@ -3235,6 +3261,26 @@ mod tests {
             }
             let q: [lazy::C; 8] = std::array::from_fn(|k| cmul(p[k], pow(a, E[k])));
             assert_eq!(lazy::dit8(q), g, "dit8 {p:?}");
+        }
+    }
+
+    /// `cmul61`, its three products left at their folds and combined in two reductions, against the
+    /// exact product, over the extremes and pseudo-random reduced values.
+    #[test]
+    fn the_complex_product_with_folded_products_is_exact() {
+        let vals = reduced_values();
+        for &a0 in &vals {
+            for &a1 in &vals {
+                for (b0, b1) in [
+                    (a1, a0),
+                    (lazy::M - 1, lazy::M - 1),
+                    (0, lazy::M - 1),
+                    (1, 0),
+                ] {
+                    let (a, b) = ((a0, a1), (b0, b1));
+                    assert_eq!(lazy::cmul(a, b), cmul(a, b), "{a:?} {b:?}");
+                }
+            }
         }
     }
 
