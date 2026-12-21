@@ -65,6 +65,45 @@ round. The other stages are unchanged. The exact change reaches the timing-only 
   ceiling with no GF(M31) conditional subtractions at all was -1.9 to -4.6%; the extra 64-bit adds
   and folds cost about what the selects saved.
 
+## On AMD (2026-12-21)
+
+The same `dispatch_probe` comparison on a Radeon RX 6700 XT (driver 32.0.21045.16010, Windows 11 /
+Vulkan), alternating, three rounds each, median, µs per squaring. "Before" is the branch two commits
+back (the GF(M61) folded products), so "after" also includes the `csq61` change before this one,
+which measured within noise on NVIDIA:
+
+| p | before | after | | tail before | tail after |
+|---|---|---|---|---|---|
+| 4,500,007 | 103.8 | 103.6 | -0.2% | 47.6 | 45.1 |
+| 13,466,917 | 339.4 | 331.5 | -2.3% | 98.5 | 93.4 |
+| 37,156,667 | 713.4 | 699.6 | -1.9% | 223.6 | 213.3 |
+| 72,000,007 | 1,397.4 | 1,370.3 | -1.9% | 431.9 | 412.7 |
+| 140,000,023 | 2,915.5 | 2,868.1 | -1.6% | 861.2 | 830.4 |
+
+From 13,466,917 up every round after was faster than every round before; at 4,500,007 the rounds
+overlap. The `mersenne_engine` suite with `--include-ignored` passed there too, 32 of 32.
+
+The 6700 XT runs each stage 1.3 to 2.8 times its memory stand-in, where the 4070 Laptop runs close to
+it, so the arithmetic, not memory, sets its pace. The driver's own ISA for the tail (compiled through
+the installed driver with `VK_KHR_pipeline_executable_properties`, nothing dispatched, with wgpu's
+naga options for a device with `robustBufferAccess2`) has 6,935 vector instructions: 556 32-bit
+multiplies (one `v_mul_lo_u32` and one `v_mul_hi_u32` a 32 x 32 -> 64 product, none wasted), about
+780 selects, about 390 64-bit operations and 288 `v_min_u32`, the bounds clamps on workgroup-memory
+indices (one for each of the 564 32-bit tile reads and writes, which naga cannot prove in range). It
+uses 124 VGPRs and is compiled as wave64; the other stages are wave32.
+
+## Tried and dropped on both vendors (2026-12-21, against this change)
+
+- `canon61`, a final reduction with no compare (`u = t + 1`, `(u & M61) + (u >> 61) - 1`, exact for
+  `t < 2 M61`) in place of `red61`, `add61` and `mul61`'s compare and select: exact (a new unit test,
+  and the engine suite 32/32 on both GPUs), but slower. On the 6700 XT it cut the tail's 64-bit
+  compares from 190 to 62 and its selects from 778 to 522, yet added about 5% vector instructions
+  (both counted with storage-buffer clamps on, the same for both),
+  and a squaring took 0.8 to 3.1% longer (tail 2 to 4%). On the 4070 Laptop the squaring moved -1.2
+  to +1.0% and the tail 0.2 to 1.0% longer. A 64-bit compare is not slow on RDNA 2: there, time
+  follows the instruction count.
+
 ## Not tested
 
-No browser run, no AMD, Intel or Apple run, and no full workspace suite.
+No browser run, and no Intel or Apple run. The full workspace suite passed on the RTX 4070 Laptop
+(484 passed, 0 failed, 8 ignored).
