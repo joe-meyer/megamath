@@ -53,7 +53,7 @@ use crate::arith::gfq::{Complex, M31, M61};
 use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
-    DERIVE_POWERS_MIN_LOG2M, DFT3_CARRY_WORDS, PARAM_BYTES, Stage, TAIL_LOG2B,
+    DERIVE_POWERS_MIN_LOG2M, DFT3_CARRY_WORDS, DIT_CARRY24_BYTES, PARAM_BYTES, Stage, TAIL_LOG2B,
     TWO_FIELD_TILE_BYTES, TWO_FIELD_WORKGROUP, WORKGROUP, head_passes, head_twiddles, requires,
     tail_log2b, tail_twiddles,
 };
@@ -100,11 +100,11 @@ const DIT_CARRY_MIN_TILES: u64 = 128;
 /// 256, so only the larger transforms, where it wins, use it.
 const DIF_LOAD24_MIN_TILES: u64 = 1024;
 
-/// Whether the device allows the two-field workgroup of [`Stage::DifLoad24`] and
-/// [`Stage::DitCarry24`]: [`TWO_FIELD_WORKGROUP`] invocations and [`TWO_FIELD_TILE_BYTES`] of
-/// workgroup memory, both above WebGPU's defaults.
-fn two_field_workgroup(limits: &wgpu::Limits) -> bool {
-    limits.max_compute_workgroup_storage_size >= TWO_FIELD_TILE_BYTES
+/// Whether the device allows a two-field workgroup ([`Stage::DifLoad24`], [`Stage::DitCarry24`]):
+/// [`TWO_FIELD_WORKGROUP`] invocations and `bytes` of workgroup memory, both above WebGPU's
+/// defaults.
+fn two_field_workgroup(limits: &wgpu::Limits, bytes: u32) -> bool {
+    limits.max_compute_workgroup_storage_size >= bytes
         && limits.max_compute_invocations_per_workgroup >= TWO_FIELD_WORKGROUP
         && limits.max_compute_workgroup_size_x >= TWO_FIELD_WORKGROUP
 }
@@ -113,7 +113,7 @@ fn two_field_workgroup(limits: &wgpu::Limits) -> bool {
 /// a transform of `tiles` head tiles per field: [`Stage::DifLoad24`] where the device allows its
 /// workgroup and from [`DIF_LOAD24_MIN_TILES`] tiles, else [`Stage::DifLoad`].
 fn dif_load_pass(limits: &wgpu::Limits, tiles: u64) -> Stage {
-    if two_field_workgroup(limits) && tiles >= DIF_LOAD24_MIN_TILES {
+    if two_field_workgroup(limits, TWO_FIELD_TILE_BYTES) && tiles >= DIF_LOAD24_MIN_TILES {
         Stage::DifLoad24
     } else {
         Stage::DifLoad
@@ -125,7 +125,7 @@ fn dif_load_pass(limits: &wgpu::Limits, tiles: u64) -> Stage {
 /// allows its workgroup, [`Stage::DitCarry`] from [`DIT_CARRY_MIN_TILES`] tiles, else none (the
 /// last [`Stage::Dit`] then [`Stage::Carry1`]).
 fn two_field_pass(limits: &wgpu::Limits, tiles: u64) -> Option<Stage> {
-    if two_field_workgroup(limits) {
+    if two_field_workgroup(limits, DIT_CARRY24_BYTES) {
         Some(Stage::DitCarry24)
     } else if tiles >= DIT_CARRY_MIN_TILES {
         Some(Stage::DitCarry)
@@ -1045,6 +1045,27 @@ impl MersenneEngine {
         Ok(())
     }
 
+    /// Test only: with `on`, [`Stage::DitCarry24`] settles every chunk's carry pass 1 in its rounds,
+    /// one invocation at a time, as it does where its speculation on the carries fails (see
+    /// `kernel::mersenne`'s `parallel_carry`). Errs when the plan has no `DitCarry24`.
+    #[doc(hidden)]
+    #[cfg(feature = "fault-injection")]
+    pub fn force_carry_rounds(&mut self, gpu: &Gpu, on: bool) -> Result<(), String> {
+        self.usable(gpu)?;
+        match (self.plan.dit_carry, self.plan.pass_slots.first()) {
+            (Some(Stage::DitCarry24), Some(&(slot, _))) => {
+                // The slot's `rounds` (word 10 of `P`).
+                gpu.queue.write_buffer(
+                    &self.b.params,
+                    slot + 40,
+                    bytemuck::cast_slice(&[u32::from(on)]),
+                );
+                Ok(())
+            }
+            _ => Err("the plan has no DitCarry24".into()),
+        }
+    }
+
     /// Squares the state `iterations` times. Submits batches of at most `BATCH_WORDS` / n squarings
     /// and at most 2^14 dispatches (4 to 6 a squaring, see the module docs), at least one squaring,
     /// and keeps one batch queued behind the one running (it waits for a batch only after submitting
@@ -1706,7 +1727,7 @@ mod tests {
     fn the_two_field_pass_follows_the_device_limits_and_the_size() {
         let defaults = wgpu::Limits::default();
         let roomy = wgpu::Limits {
-            max_compute_workgroup_storage_size: TWO_FIELD_TILE_BYTES,
+            max_compute_workgroup_storage_size: DIT_CARRY24_BYTES,
             max_compute_invocations_per_workgroup: TWO_FIELD_WORKGROUP,
             max_compute_workgroup_size_x: TWO_FIELD_WORKGROUP,
             ..defaults.clone()
@@ -1717,7 +1738,7 @@ mod tests {
         assert_eq!(two_field_pass(&defaults, 128), Some(Stage::DitCarry));
         for short in [
             wgpu::Limits {
-                max_compute_workgroup_storage_size: TWO_FIELD_TILE_BYTES - 4,
+                max_compute_workgroup_storage_size: DIT_CARRY24_BYTES - 4,
                 ..roomy.clone()
             },
             wgpu::Limits {

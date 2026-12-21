@@ -34,7 +34,7 @@ pub const TAIL_WORKGROUP: u32 = 1 << (TAIL_LOG2B - 3);
 
 /// The workgroup tile holds `2^TAIL_LOG2B` points: 1,024 GF(M61^2) points are 16 KiB, the default
 /// `max_compute_workgroup_storage_size`, so every adapter can run a stage with one tile
-/// ([`Stage::DitCarry24`] has two, [`TWO_FIELD_TILE_BYTES`]). The tails pair blocks, so a
+/// ([`Stage::DifLoad24`] and [`Stage::DitCarry24`] have two, [`TWO_FIELD_TILE_BYTES`]). The tails pair blocks, so a
 /// tail block is half that ([`tail_log2b`]).
 pub const TAIL_LOG2B: u32 = 10;
 
@@ -320,7 +320,7 @@ fn pairmul{q}(a: C{q}, c: C{q}, ay: C{q}, cy: C{q}, w: C{q}) -> Pair{q} {{
 /// it; `log2n` is `log2` of the words in a row, as `Ibdwt::log2n`.
 const ENGINE_WGSL: &str = "
 const ROWS: u32 = 1u;
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, rounds: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: i64, lo: i64 }
@@ -675,7 +675,7 @@ fn dit4_61(p0: C61, bb: C61, cc: C61, dd: C61, neg: bool) -> Q61 {
 /// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
 const ENGINE_WGSL_EMULATED: &str = "
 const ROWS: u32 = 1u;
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, rounds: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: W, lo: W }
@@ -883,9 +883,9 @@ pub enum Stage {
     /// [`Stage::DitCarry24`] and the transform has enough tiles to fill the GPU.
     DitCarry,
     /// [`Stage::DitCarry`] with both tiles in workgroup memory at once
-    /// ([`TWO_FIELD_TILE_BYTES`], 24 KiB) and [`TWO_FIELD_WORKGROUP`] (512) invocations, half in each
-    /// field, so the two fields' passes run in parallel, then carry pass 1 on all of them, four a
-    /// chunk. Needs those device limits, above WebGPU's defaults. Grid, parameters and bindings as
+    /// ([`DIT_CARRY24_BYTES`], 24 KiB and 4 bytes) and [`TWO_FIELD_WORKGROUP`] (512) invocations,
+    /// half in each field, so the two fields' passes run in parallel, then carry pass 1 on all of
+    /// them, four a chunk. Needs those device limits, above WebGPU's defaults. Grid, parameters and bindings as
     /// `DitCarry`.
     DitCarry24,
     /// The inverse 3-point DFT across the three rows of a transform of `3 * 2^lp` points
@@ -2601,9 +2601,13 @@ fn carry_steps(w: &Words, r31: impl Fn(u32) -> String) -> String {
 /// Invocations of [`Stage::DitCarry24`]: [`WORKGROUP`] in each field.
 pub const TWO_FIELD_WORKGROUP: u32 = 2 * WORKGROUP;
 
-/// Workgroup memory of [`Stage::DitCarry24`]: a tile of `2^TAIL_LOG2B` points in each field, 8
-/// bytes a GF(M31^2) point and 16 a GF(M61^2) point.
+/// Workgroup memory of both fields' tiles, [`Stage::DifLoad24`]'s: a tile of `2^TAIL_LOG2B` points in
+/// each field, 8 bytes a GF(M31^2) point and 16 a GF(M61^2) point.
 pub const TWO_FIELD_TILE_BYTES: u32 = 24 << TAIL_LOG2B;
+
+/// Workgroup memory of [`Stage::DitCarry24`]: [`TWO_FIELD_TILE_BYTES`] and a `u32` counter, which
+/// lets a workgroup whose carries all settle by speculation skip the rounds that settle the rest.
+pub const DIT_CARRY24_BYTES: u32 = TWO_FIELD_TILE_BYTES + 4;
 
 /// [`Stage::DitCarry24`]: [`Stage::DitCarry`] with both fields' tiles in workgroup memory at once,
 /// so both passes run in parallel, half the invocations in each field.
@@ -2614,7 +2618,9 @@ fn dit_carry24(w: &Words) -> String {
     let tiles = format!(
         "
 var<workgroup> t31: array<u32, {w31}>;
-var<workgroup> t61: array<u32, {w61}>;{access}",
+var<workgroup> t61: array<u32, {w61}>;
+// The invocations of the carry whose speculation did not settle their carry (see parallel_carry).
+var<workgroup> unsettled: atomic<u32>;{access}",
         w31 = 2u32 << TAIL_LOG2B,
         w61 = 4u32 << TAIL_LOG2B,
         access = tile_access(mode, "t31", "t61"),
@@ -2661,6 +2667,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             put31(e, ld31(data31[i]));
         }}
     }}
+    if (lid == 0u) {{ atomicStore(&unsettled, 0u); }}
     workgroupBarrier();
     {run}{carry1}
 }}
@@ -2803,6 +2810,22 @@ const CARRY_LANES: u32 = 4;
 /// `CARRY_LANES` rounds, the invocations of each chunk in turn take the carry left by the one before
 /// (in `t31`, free once the tiles are read), re-split only `d0 + c`, and pass the carry on; the last
 /// stores it in `carries`. The words are written at the end, all invocations at once.
+///
+/// The rounds are the costly part that is left: a chain of `CARRY_CHUNK` re-splits, one invocation
+/// of a chunk at a time. But an invocation's carry out hardly depends on its carry in, whose weight
+/// shrinks by `2^b` a word. The carry out is a nondecreasing function of the carry
+/// in (each re-split's carry is `floor((x + 2^(b - 1)) / 2^b)`, and each step adds it to `k`), and
+/// every carry in is below `B = 2^62` in size (as above; with `±B` in its place every term still
+/// fits an `i64`). So each invocation also runs its words' chain from a carry of `-B` and of `B`: when
+/// the two carries out agree, its carry out is the same for every carry in it can get, and equals the
+/// one from a zero carry, which it shares in `t61`. When that holds for every invocation of a chunk
+/// but its first and last (the first's carry in is zero, and nothing depends on the last's carry
+/// out), each invocation takes the carry out of the one before as its carry in, exactly, and runs its
+/// chain once, all at the same time. A chunk where it does not hold runs the rounds, and only then
+/// does the workgroup wait for them (`unsettled`). At 31 bits a word or more that is rare: the two
+/// chains' carries are within 2 of each other after two words, and their ends differ about once in
+/// `2^60` invocations. With few bits a word it is common, slower but as exact. A nonzero
+/// `prm.rounds` (a test hook) sends every chunk through the rounds.
 fn parallel_carry(w: &Words) -> String {
     let per = CARRY_CHUNK as u32 / CARRY_LANES;
     let emulated = w.emulated();
@@ -2844,7 +2867,8 @@ fn parallel_carry(w: &Words) -> String {
         let r31 = shl31(get31(e1 + {pt}u).{part}, unshift(j, 31u, prm.e31));
         let r61 = shl61(get61(e1 + {pt}u).{part}, unshift(j, 61u, prm.e61));
         let v = crt(r31, r61);
-        let s = {split}(v.hi, v.lo, bits(j));
+        nb[{i}] = bits(j);
+        let s = {split}(v.hi, v.lo, nb[{i}]);
         d[{i}] = s.d;
         k[{i}] = s.carry;
     }}"
@@ -2852,8 +2876,8 @@ fn parallel_carry(w: &Words) -> String {
         fix.push_str(&format!(
             "
             {{
-                let s = {split}({zero}, {add}, bits(j1 + {i}u));
-                d[{i}] = s.d;
+                let s = {split}({zero}, {add}, nb[{i}]);
+                dd[{i}] = s.d;
                 carry = {plus};
             }}",
             zero = w.zero,
@@ -2861,11 +2885,74 @@ fn parallel_carry(w: &Words) -> String {
             plus = plus.replace('I', &i.to_string()),
         ));
     }
+    // The chain of re-splits from carry `cin`, its carry out into `out`, and its digits into `dd`
+    // when `digits`.
+    let chain = |cin: &str, out: &str, digits: bool| -> String {
+        let mut c = format!(
+            "
+    {{
+        var carry = {cin};"
+        );
+        for i in 0..per {
+            c.push_str(&format!(
+                "
+        {{
+            let s = {split}({zero}, {add}, nb[{i}]);{put}
+            carry = {plus};
+        }}",
+                zero = w.zero,
+                add = add.replace('I', &i.to_string()),
+                plus = plus.replace('I', &i.to_string()),
+                put = if digits {
+                    format!(" dd[{i}] = s.d;")
+                } else {
+                    String::new()
+                },
+            ));
+        }
+        c.push_str(&format!(
+            "
+        {out} = carry;
+    }}"
+        ));
+        c
+    };
+    // `B` and `-B` in the carry's type; equality; a carry as two u32 at `t61[q]` and back.
+    let (big, minus_big, same, share, take) = if emulated {
+        (
+            "W(0u, 0x40000000u)",
+            "W(0u, 0xc0000000u)",
+            "hi_out.x == lo_out.x && hi_out.y == lo_out.y",
+            "t61[q] = out0.x; t61[q + 1u] = out0.y;",
+            "W(t61[q], t61[q + 1u])",
+        )
+    } else {
+        (
+            "(i64(1) << 62u)",
+            "-(i64(1) << 62u)",
+            "hi_out == lo_out",
+            "t61[q] = u32(u64(out0)); t61[q + 1u] = u32(u64(out0) >> 32u);",
+            "i64(u64(t61[q]) | (u64(t61[q + 1u]) << 32u))",
+        )
+    };
+    let speculate = format!(
+        "
+    var out0: {carry_t};
+    var lo_out: {carry_t};
+    var hi_out: {carry_t};{c0}{cm}{cp}",
+        carry_t = w.carry,
+        c0 = chain(w.zero, "out0", false),
+        cm = chain(minus_big, "lo_out", false),
+        cp = chain(big, "hi_out", false),
+    );
+    let certain: String = (1..CARRY_LANES - 1)
+        .map(|l| format!(" && t61[3u * (ci * {CARRY_LANES}u + {l}u) + 2u] != 0u"))
+        .collect();
     let store: String = (0..per)
         .map(|i| {
             format!(
                 "
-    words[j1 + {i}u] = d[{i}];"
+    words[j1 + {i}u] = dd[{i}];"
             )
         })
         .collect();
@@ -2878,10 +2965,37 @@ fn parallel_carry(w: &Words) -> String {
     let e1 = e0 + {pts_per}u * r;
     let j1 = j0 + {per}u * r;
     var d: array<{digit}, {per}>;
-    var k: array<{carry_t}, {per}>;{first}
+    var k: array<{carry_t}, {per}>;
+    var nb: array<u32, {per}>;
+    var dd: array<{digit}, {per}>;{first}
+    // The carry out from a zero carry in, and from -B and B (see parallel_carry); `unsettled` counts
+    // the middle invocations whose two carries out differ.{speculate}
+    let settled = {same};
+    if (!settled && r > 0u && r < {lanes_last}u) {{ atomicAdd(&unsettled, 1u); }}
+    // The tiles are read: t61 takes each invocation's carry out and whether it is settled.
     workgroupBarrier();
+    {{
+        let q = 3u * lid;
+        {share}
+        t61[q + 2u] = select(0u, 1u, settled);
+    }}
+    let rounds = workgroupUniformLoad(&unsettled) != 0u || prm.rounds != 0u;
+    let sure = prm.rounds == 0u{certain};
+    if (sure) {{
+        var cin = {zero};
+        if (r > 0u) {{
+            let q = 3u * (lid - 1u);
+            cin = {take};
+        }}
+        var cout: {carry_t};{fin}
+        if (r == {lanes_last}u) {{
+            carries[j0 / {CARRY_CHUNK}u] = cout;
+        }}
+    }}
+    // The chunks whose carries the speculation did not settle: the rounds, when there are any.
+    if (rounds) {{
     for (var turn = 0u; turn < {CARRY_LANES}u; turn = turn + 1u) {{
-        if (r == turn) {{
+        if (!sure && r == turn) {{
             var carry = {zero};
             if (r > 0u) {{ {unstash} }}{fix}
             if (r == {lanes_last}u) {{
@@ -2891,6 +3005,7 @@ fn parallel_carry(w: &Words) -> String {
             }}
         }}
         workgroupBarrier();
+    }}
     }}{store}",
         last = per - 1,
         pts_per = per / 2,
@@ -2898,8 +3013,14 @@ fn parallel_carry(w: &Words) -> String {
         chunk = chunk_of("ci"),
         carry_t = w.carry,
         zero = w.zero,
+        fin = chain("cin", "cout", true),
     )
 }
+
+const _: () = assert!(
+    3 * TWO_FIELD_WORKGROUP <= 4 << TAIL_LOG2B,
+    "parallel_carry shares three u32 an invocation in the GF(M61^2) tile"
+);
 
 const _: () = assert!(
     (CARRY_CHUNK as u32).is_multiple_of(2 * CARRY_LANES)
@@ -3690,18 +3811,22 @@ mod tests {
     #[test]
     fn the_two_field_pass_declares_exactly_its_workgroup_memory() {
         assert_eq!(TWO_FIELD_TILE_BYTES, 24 * 1024);
+        assert_eq!(DIT_CARRY24_BYTES, 24 * 1024 + 4);
         for mode in [Int64Mode::Native, Int64Mode::Emulated] {
             let src = Stage::DitCarry24.source(mode, NARROW);
             let declared: u32 = src
                 .lines()
                 .filter(|l| l.starts_with("var<workgroup>"))
                 .map(|l| {
+                    if l.ends_with(": atomic<u32>;") {
+                        return 4;
+                    }
                     let n = l.rsplit(", ").next().unwrap().trim_end_matches(">;");
                     assert!(l.contains("array<u32, "), "{l}");
                     4 * n.parse::<u32>().unwrap()
                 })
                 .sum();
-            assert_eq!(declared, TWO_FIELD_TILE_BYTES, "{mode:?}");
+            assert_eq!(declared, DIT_CARRY24_BYTES, "{mode:?}");
             assert!(src.contains(&format!("@workgroup_size({TWO_FIELD_WORKGROUP})")));
         }
     }

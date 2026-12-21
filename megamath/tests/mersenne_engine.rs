@@ -11,7 +11,7 @@ use megamath::executor::gpu::mersenne::{
 };
 use megamath::kernel::Int64Mode;
 use megamath::kernel::mersenne::Stage;
-use megamath::kernel::mersenne::{TWO_FIELD_TILE_BYTES, field_wgsl, requires};
+use megamath::kernel::mersenne::{DIT_CARRY24_BYTES, TWO_FIELD_TILE_BYTES, field_wgsl, requires};
 use megamath_support::XorShift64;
 use num_bigint::BigUint;
 
@@ -380,6 +380,52 @@ fn the_default_limit_passes_match_the_cpu_twin() {
             );
         }
         eprintln!("M{p}: 2^{log2n} {width:?} words at the default limits match");
+    }
+}
+
+/// `Stage::DitCarry24` settles each chunk's carry pass 1 by speculation, and in rounds, one invocation
+/// at a time, the chunks where that fails. At 16 to 17 bits a word it fails for some invocations of a
+/// workgroup and holds for the rest; at 34 to 35 bits it almost never fails. Both, and every chunk
+/// forced through the rounds, in both forms, against the CPU twin word for word.
+#[test]
+fn the_speculative_carry_matches_its_rounds_and_the_cpu_twin() {
+    let Some(gpu) = open("speculative carry") else {
+        return;
+    };
+    if gpu.device.limits().max_compute_workgroup_storage_size < DIT_CARRY24_BYTES {
+        common::skip(format!(
+            "mersenne engine speculative carry: the device lacks {DIT_CARRY24_BYTES} bytes of \
+             workgroup memory"
+        ));
+        return;
+    }
+    let mut rng = XorShift64::new(307);
+    for (p, log2n, bits) in [(4_325_377u32, 18, 16), (9_000_001, 18, 34)] {
+        let t = Ibdwt::with_log2n(p, log2n).unwrap();
+        assert_eq!(t.p() as usize / t.n(), bits as usize, "M{p}");
+        let x = t.to_words(&random_below(&mut rng, &t.modulus()));
+        let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
+        let mut cpu = x.clone();
+        for _ in 0..4 {
+            t.square(&mut cpu, &t31, &t61).unwrap();
+        }
+        for mode in Int64Mode::ALL {
+            for forced in [false, true] {
+                let mut e =
+                    pollster::block_on(MersenneEngine::with_ibdwt_in_async(&gpu, t.clone(), mode))
+                        .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
+                e.force_carry_rounds(&gpu, forced).unwrap();
+                e.set_words(&gpu, &x).unwrap();
+                pollster::block_on(e.square_async(&gpu, 4)).unwrap();
+                let got = pollster::block_on(e.words_async(&gpu)).unwrap();
+                assert!(
+                    got == cpu,
+                    "M{p} {} (rounds forced: {forced}): differs from the CPU twin",
+                    mode.name()
+                );
+            }
+        }
+        eprintln!("M{p}: {bits}-bit words match, speculated and in rounds");
     }
 }
 
