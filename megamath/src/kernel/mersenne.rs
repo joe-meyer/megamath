@@ -1401,9 +1401,16 @@ pub const DFT3_CARRY_WORKGROUP: u32 = 256;
 /// row at the same place, into workgroup memory, and carry pass 1 ([`carry1`] or [`wide_carry1`]) of
 /// each chunk of them from there. Each chunk of 16 words sits in 17 slots (one spare, so the
 /// invocations, a chunk apart, fall in different banks).
+///
+/// Carry pass 1 runs in three steps, so that only what depends on the carry runs one word after
+/// another: every invocation turns words of the tile into their CRT value `hi 2^61 + lo` and bit
+/// count (the unweighting and the CRT do not depend on the carry), in place; then one invocation a
+/// chunk runs the chunk's carry through `split`, leaving the digits in the tile; then every
+/// invocation writes the digits out, neighbouring invocations to neighbouring words.
 fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
     let ty61 = word61(mode);
-    let (decls, body) = if wide {
+    let emulated = mode == Int64Mode::Emulated;
+    let (decls, _) = if wide {
         wide_carry1(mode)
     } else {
         carry1(mode)
@@ -1412,9 +1419,78 @@ fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
     let chunk = CARRY_CHUNK as u32;
     let chunks = 3 * l / chunk;
     let slots = chunks * (chunk + 1);
-    let body = body
-        .replace("f31[j]", "s31[lj0 + j - j0]")
-        .replace("f61[j]", "s61[lj0 + j - j0]");
+    // |hi| < 2^30 (see `crt`), so it keeps its value as an i32 in the GF(M31) slot; lo goes in the
+    // GF(M61) slot, which holds 64 bits.
+    let (zero, put_hi, get_hi, put_lo, get_lo, add) = if emulated {
+        (
+            "W(0u, 0u)",
+            "bitcast<u32>(bitcast<i32>(v.hi.x))",
+            "wfromi(bitcast<i32>(s31[s]))",
+            "v.lo",
+            "s61[s]",
+            "wadd(lo, carry)",
+        )
+    } else {
+        (
+            "i64(0)",
+            "bitcast<u32>(i32(v.hi))",
+            "i64(bitcast<i32>(s31[s]))",
+            "u64(v.lo)",
+            "i64(s61[s])",
+            "lo + carry",
+        )
+    };
+    // The digit: an i32 (narrow words) into the GF(M31) slot, a 64-bit one (wide) into the GF(M61) slot.
+    let (split, put_d, get_d) = match (wide, emulated) {
+        (false, _) => (
+            "split",
+            "s31[s] = bitcast<u32>(sp.d);",
+            "bitcast<i32>(s31[s])",
+        ),
+        (true, false) => ("splitw", "s61[s] = u64(sp.d);", "i64(s61[s])"),
+        (true, true) => ("splitw", "s61[s] = sp.d;", "s61[s]"),
+    };
+    let body = format!(
+        "    // 1: the CRT value and bit count of every word of the tile, in place.
+    for (var x = lid; x < {chunks}u * {chunk}u; x = x + {DFT3_CARRY_WORKGROUP}u) {{
+        let c = x / {chunk}u;
+        let s = c * {stride}u + x % {chunk}u;
+        let j = word_of(c, x % {chunk}u, w0, step);
+        if (j < prm.n) {{
+            let r31 = shl31(s31[s], unshift(j, 31u, prm.e31));
+            let r61 = shl61(s61[s], unshift(j, 61u, prm.e61));
+            let v = crt(r31, r61);
+            s31[s] = {put_hi};
+            s61[s] = {put_lo};
+            sb[s] = bits(j);
+        }}
+    }}
+    workgroupBarrier();
+    // 2: each chunk's carry, word after word; the digits replace the values.
+    if (lid < {chunks}u) {{
+        let i = word_of(lid, 0u, w0, step) / {chunk}u;
+        var carry = {zero};
+        for (var k = 0u; k < {chunk}u; k = k + 1u) {{
+            let s = lid * {stride}u + k;
+            if (word_of(lid, k, w0, step) < prm.n) {{
+                let lo = {get_lo};
+                let sp = {split}({get_hi}, {add}, sb[s]);
+                {put_d}
+                carry = sp.carry;
+            }}
+        }}
+        carries[i] = carry;
+    }}
+    workgroupBarrier();
+    // 3: the digits out.
+    for (var x = lid; x < {chunks}u * {chunk}u; x = x + {DFT3_CARRY_WORKGROUP}u) {{
+        let c = x / {chunk}u;
+        let s = c * {stride}u + x % {chunk}u;
+        let j = word_of(c, x % {chunk}u, w0, step);
+        if (j < prm.n) {{ words[j] = {get_d}; }}
+    }}",
+        stride = chunk + 1,
+    );
     let mut fill = String::new();
     for q in ["31", "61"] {
         fill.push_str(&format!(
@@ -1449,6 +1525,9 @@ var<workgroup> s61: array<{ty61}, {slots}>;
 
 // Where word `e` of row `o` of the group's words sits in the tile: chunk `16 o + e / 16`, 17 slots each.
 fn slot_of(o: u32, e: u32) -> u32 {{ return (o * {per_row}u + (e >> 4u)) * {stride}u + (e & 15u); }}
+// The word at offset `k` of the tile's chunk `c` (row `c / 16`) of the group whose words start at `w0`.
+fn word_of(c: u32, k: u32, w0: u32, step: u32) -> u32 {{ return (c / {per_row}u) * step + w0 + (c % {per_row}u) * {CARRY_CHUNK}u + k; }}
+var<workgroup> sb: array<u32, {slots}>;
 {fill}
 @compute @workgroup_size({DFT3_CARRY_WORKGROUP})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
@@ -1463,12 +1542,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         dft3_tile_61(w0 + e, e);
     }}
     workgroupBarrier();
-    if (lid < {chunks}u) {{
-        let o = lid / {per_row}u;
-        let lj0 = lid * {stride}u;
-        let i = (o * step + w0 + (lid % {per_row}u) * {CARRY_CHUNK}u) / {CARRY_CHUNK}u;
 {body}
-    }}
 }}
 ",
         prefix = prefix(mode),
@@ -3669,19 +3743,21 @@ mod tests {
 
     #[test]
     fn the_dft3_carry_tile_fits_the_default_workgroup_memory() {
-        // 3 DFT3_CARRY_WORDS words a field, in chunks of CARRY_CHUNK words with one spare slot each.
+        // 3 DFT3_CARRY_WORDS words a field, in chunks of CARRY_CHUNK words with one spare slot each:
+        // 4 bytes a slot of s31, 8 of s61 and 4 of the bit counts.
         let chunks = 3 * u64::from(DFT3_CARRY_WORDS) / CARRY_CHUNK as u64;
         let slots = chunks * (CARRY_CHUNK as u64 + 1);
         assert!(
-            12 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size)
+            16 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size)
         );
         assert!(chunks <= u64::from(DFT3_CARRY_WORKGROUP));
         for mode in Int64Mode::ALL {
-            // The carry reads the tile, not the field vectors (its text comes from Carry1's).
+            // The carry reads the tile, not the field vectors, and only split runs word after word.
             for width in [NARROW, WordWidth::Wide] {
                 let src = Stage::Dft3Carry.source_rows(mode, width, 3);
-                assert!(src.contains("s31[lj0 + j - j0]") && src.contains("s61[lj0 + j - j0]"));
+                assert!(src.contains("shl31(s31[s]") && src.contains("shl61(s61[s]"));
                 assert!(!src.contains("f31[j]") && !src.contains("f61[j]"));
+                assert!(src.contains("sb[s] = bits(j);") && src.contains("words[j] = "));
             }
             let src = Stage::Dft3Carry.source_rows(mode, NARROW, 3);
             assert!(
