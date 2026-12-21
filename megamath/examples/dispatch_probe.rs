@@ -617,8 +617,8 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
     let words = buf("words", t.word_width().bytes() * n);
     let f31 = buf("f31", 8 * points);
     let f61 = buf("f61", 16 * points);
-    // The powers, then the tails' compact table (`kernel::mersenne::tail_twiddles`).
-    let entries = points / 2 + (1u64 << (tail_log2b(log2m) - 1));
+    // The powers, then the tails' table (`kernel::mersenne::tail_twiddles`).
+    let entries = points / 2 + (1u64 << tail_log2b(log2m));
     let tabs = [
         buf("tw31f", 8 * entries),
         buf("tw31i", 8 * entries),

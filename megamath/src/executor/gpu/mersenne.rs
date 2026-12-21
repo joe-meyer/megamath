@@ -788,25 +788,28 @@ impl MersenneEngine {
                 queue.write_buffer(&buffer, 0, data);
                 buffer
             };
+            // Negation in each field, for the tail table's entries past the half turn.
+            let neg = |m: u64| move |(re, im): Complex| ((m - re) % m, (m - im) % m);
+            let (n31, n61) = (neg(M31.m()), neg(M61.m()));
             let tables = [
                 upload(
                     "tw31 forward",
-                    bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.forward, log2m))),
+                    bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.forward, log2m, n31))),
                     storage,
                 ),
                 upload(
                     "tw31 inverse",
-                    bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.inverse, log2m))),
+                    bytemuck::cast_slice(&flatten32(&tail_twiddles(&t31.inverse, log2m, n31))),
                     storage,
                 ),
                 upload(
                     "tw61 forward",
-                    bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.forward, log2m))),
+                    bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.forward, log2m, n61))),
                     storage,
                 ),
                 upload(
                     "tw61 inverse",
-                    bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.inverse, log2m))),
+                    bytemuck::cast_slice(&flatten64(&tail_twiddles(&t61.inverse, log2m, n61))),
                     storage,
                 ),
             ];

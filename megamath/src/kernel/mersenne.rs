@@ -48,19 +48,46 @@ pub fn tail_log2b(log2m: u32) -> u32 {
     }
 }
 
+/// The powers of `a` a tail's radix-8 butterfly multiplies its outputs 1 to 7 by (forward), or its
+/// inputs 1 to 7 (inverse): `a^(4, 2, 6, 1, 5, 3, 7)`.
+pub const TAIL_POWERS: [usize; 7] = [4, 2, 6, 1, 5, 3, 7];
+
 /// The twiddle tables every stage binds, for a transform of `2^log2m` points: the powers `w^t`,
 /// `t < 2^(log2m - 1)` (`powers`, the table [`crate::arith::mersenne::twiddles_of`] makes), then the
-/// tails' compact table, `w^(i 2^(log2m - b))` for `i < 2^(b - 1)`, `b = tail_log2b(log2m)`: every
-/// twiddle a tail's butterfly stages use, in the order they use them.
-pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32) -> Vec<T> {
+/// tails' table of `2^b` entries, `b = tail_log2b(log2m)`. A tail's radix-8 pass whose top stage is
+/// `S` (`S = b, b - 3, ...` while `S >= 4`; the inverse runs the same passes upwards) multiplies its
+/// group `j < 2^(S - 3)` by `a^k` for each `k` of [`TAIL_POWERS`], `a = w^(j 2^(log2m - S))`; power `m`
+/// of group `j` is entry `2^b - 2^S + m 2^(S - 3) + j`, so neighbouring invocations (neighbouring `j`)
+/// read neighbouring entries, each pass's entries follow the next one's, and the entries before the
+/// last pass's are unused. `neg` negates an entry: past the half turn, `w^(t + 2^(log2m - 1)) = -w^t`,
+/// stored with its sign.
+pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32, neg: impl Fn(T) -> T) -> Vec<T> {
     let b = tail_log2b(log2m);
+    let half = powers.len();
     assert_eq!(
-        powers.len(),
+        half,
         1 << (log2m - 1),
         "the powers of a 2^{log2m}-point transform"
     );
+    let pow = |e: usize| {
+        if e < half {
+            powers[e]
+        } else {
+            neg(powers[e - half])
+        }
+    };
     let mut out = powers.to_vec();
-    out.extend((0..1usize << (b - 1)).map(|i| powers[i << (log2m - b)]));
+    out.resize(half + (1 << b), powers[0]);
+    let mut s = b;
+    while s >= 4 {
+        let q8 = 1usize << (s - 3);
+        for (m, &k) in TAIL_POWERS.iter().enumerate() {
+            for j in 0..q8 {
+                out[half + (1 << b) - (1 << s) + m * q8 + j] = pow(k * (j << (log2m - s)));
+            }
+        }
+        s -= 3;
+    }
     out
 }
 
@@ -1527,16 +1554,10 @@ fn tail(middle: Middle, mode: Int64Mode) -> String {
 @group(0) @binding({b1}) var<storage, read> fwd{q}: array<{word}>;
 @group(0) @binding({b2}) var<storage, read> inv{q}: array<{word}>;
 
-// Entry i of the inverse table's compact tail part (`ftw{q}`).
+// Entry i of the inverse table's tail part (`ftw{q}`).
 fn itw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
     return ld{q}(inv{q}[t]);
-}}
-// `itw{q}` entry t for any t < b: v^(t + b/2) = -v^t.
-fn itwn{q}(t: u32, b: u32) -> C{q} {{
-    let h = b / 2u;
-    let w = itw{q}(t & (h - 1u));
-    return csel{q}(w, cneg{q}(w), t >= h);
 }}",
                     b1 = b0 + 1,
                     b2 = b0 + 2
@@ -1609,8 +1630,9 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
     // forward stages', reused). The three are one radix-8 butterfly, the forward one mirrored: with
     // a = v^j (v the inverse root of stage s + 2, `itw` entry j 2^(lb - s - 2)), point m of the eight
     // at i0 + m q8 (q8 = 2^(s - 1)) is first multiplied by a^(0, 4, 2, 6, 1, 5, 3, 7)[m], then `dit8`
-    // runs the stages with -i and r^-1 (`cmulni`, `cmulnr`). a^k may lie past the table's half turn
-    // (`itwn`). Stages 1, 2 and 3 have j = 0, no products at all.
+    // runs the stages with -i and r^-1 (`cmulni`, `cmulnr`). the seven a^k are entries b - 2^(s + 2) +
+    // m q8 + j of the tail table (`tail_twiddles`), signs included. Stages 1, 2 and 3 have j = 0, no
+    // products at all.
     s = 1u;
     if (lb % 3u == 1u) {{
         for (var k = lid; k < size / 2u; k = k + {TAIL_WORKGROUP}u) {{
@@ -1663,15 +1685,14 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
                 let kk = k & (b / 8u - 1u);
                 let j = kk & (q8 - 1u);
                 let i0 = ((k >> (lb - 3u)) << lb) + ((kk >> (s - 1u)) << (s + 2u)) + j;
-                let t = j << (lb - s - 2u);
                 let o = dit8_{q}(get{q}(i0),
-                                lcmul{q}(get{q}(i0 + q8), itwn{q}(4u * t, b)),
-                                lcmul{q}(get{q}(i0 + 2u * q8), itwn{q}(2u * t, b)),
-                                lcmul{q}(get{q}(i0 + 3u * q8), itwn{q}(6u * t, b)),
-                                lcmul{q}(get{q}(i0 + 4u * q8), itwn{q}(t, b)),
-                                lcmul{q}(get{q}(i0 + 5u * q8), itwn{q}(5u * t, b)),
-                                lcmul{q}(get{q}(i0 + 6u * q8), itwn{q}(3u * t, b)),
-                                lcmul{q}(get{q}(i0 + 7u * q8), itwn{q}(7u * t, b)));
+                                lcmul{q}(get{q}(i0 + q8), itw{q}(b - (4u << s) + j)),
+                                lcmul{q}(get{q}(i0 + 2u * q8), itw{q}(b - (4u << s) + 1u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 3u * q8), itw{q}(b - (4u << s) + 2u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 4u * q8), itw{q}(b - (4u << s) + 3u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 5u * q8), itw{q}(b - (4u << s) + 4u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 6u * q8), itw{q}(b - (4u << s) + 5u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 7u * q8), itw{q}(b - (4u << s) + 6u * q8 + j)));
                 put{q}(i0, o.p0);
                 put{q}(i0 + q8, o.p1);
                 put{q}(i0 + 2u * q8, o.p2);
@@ -1692,18 +1713,12 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
             "
 {decls}
 
-// Entry i of the compact tail part of the forward table, after its 2^(lp - 1) powers (see
-// `tail_twiddles`): w^(i 2^(lp - lb)). Stage s's twiddle w^(j 2^(lp - s)) is entry j 2^(lb - s): a
-// few KiB read densely, where the powers' own entries lie 2^(lp - s) apart, a cache line each.
+// Entry i of the tail part of the forward table, after its 2^(lp - 1) powers (see
+// `tail_twiddles`): the radix-8 pass with top stage S multiplies group j by power m of its a at entry
+// b - 2^S + m 2^(S - 3) + j, sign included, so a warp reads neighbouring entries of a few KiB.
 fn ftw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
     return ld{q}(fwd{q}[t]);
-}}
-// `ftw{q}` entry t for any t < b: w^(t + b/2) = -w^t.
-fn ftwn{q}(t: u32, b: u32) -> C{q} {{
-    let h = b / 2u;
-    let w = ftw{q}(t & (h - 1u));
-    return csel{q}(w, cneg{q}(w), t >= h);
 }}
 
 // The pointwise twiddle of row `row` of three (ROWS): c^row times the row's table entry, a real constant
@@ -1766,7 +1781,8 @@ fn tail{q}(gw: u32, lid: u32) {{
     // butterfly with only r, i and i r (`dif8`), then output m times a^(0, 4, 2, 6, 1, 5, 3, 7)[m]:
     // seven products for eight points and three stages, where radix 4 takes nine (three for four
     // points and two stages), and a full tile's nine stages in three passes, barriers and tile round
-    // trips where radix 4 takes five. a^k = w^(k j) may lie past the table's half turn (`ftwn`). Stages 3, 2 and 1 have j = 0, no products at all. When 3 does not divide lb, the
+    // trips where radix 4 takes five. The seven a^k are entries b - 2^s + m q8 + j of the
+    // tail table (`tail_twiddles`), signs included. Stages 3, 2 and 1 have j = 0, no products at all. When 3 does not divide lb, the
     // last stage or two are the radix-4 (stages 2 and 1) or radix-2 (stage 1) steps below.
     var s = lb;
     for (; s >= 3u; s = s - 3u) {{
@@ -1793,15 +1809,14 @@ fn tail{q}(gw: u32, lid: u32) {{
                 let o = dif8_{q}(get{q}(i0), get{q}(i0 + q8), get{q}(i0 + 2u * q8), get{q}(i0 + 3u * q8),
                                 get{q}(i0 + 4u * q8), get{q}(i0 + 5u * q8), get{q}(i0 + 6u * q8),
                                 get{q}(i0 + 7u * q8));
-                let t = j << (lb - s);
                 put{q}(i0, o.p0);
-                put{q}(i0 + q8, lcmul{q}(o.p1, ftwn{q}(4u * t, b)));
-                put{q}(i0 + 2u * q8, lcmul{q}(o.p2, ftwn{q}(2u * t, b)));
-                put{q}(i0 + 3u * q8, lcmul{q}(o.p3, ftwn{q}(6u * t, b)));
-                put{q}(i0 + 4u * q8, lcmul{q}(o.p4, ftwn{q}(t, b)));
-                put{q}(i0 + 5u * q8, lcmul{q}(o.p5, ftwn{q}(5u * t, b)));
-                put{q}(i0 + 6u * q8, lcmul{q}(o.p6, ftwn{q}(3u * t, b)));
-                put{q}(i0 + 7u * q8, lcmul{q}(o.p7, ftwn{q}(7u * t, b)));
+                put{q}(i0 + q8, lcmul{q}(o.p1, ftw{q}(b - (1u << s) + j)));
+                put{q}(i0 + 2u * q8, lcmul{q}(o.p2, ftw{q}(b - (1u << s) + 1u * q8 + j)));
+                put{q}(i0 + 3u * q8, lcmul{q}(o.p3, ftw{q}(b - (1u << s) + 2u * q8 + j)));
+                put{q}(i0 + 4u * q8, lcmul{q}(o.p4, ftw{q}(b - (1u << s) + 3u * q8 + j)));
+                put{q}(i0 + 5u * q8, lcmul{q}(o.p5, ftw{q}(b - (1u << s) + 4u * q8 + j)));
+                put{q}(i0 + 6u * q8, lcmul{q}(o.p6, ftw{q}(b - (1u << s) + 5u * q8 + j)));
+                put{q}(i0 + 7u * q8, lcmul{q}(o.p7, ftw{q}(b - (1u << s) + 6u * q8 + j)));
             }}
         }}
         workgroupBarrier();
@@ -3488,54 +3503,78 @@ mod tests {
         assert!(!mul.contains("= pairsq31("));
     }
 
-    /// The tails' twiddle `w^(j 2^(lp - s))` of stage `s` (`j < 2^(s - 1)`) is at
-    /// `2^(lp - 1) + j 2^(b - s)` in the tables [`tail_twiddles`] makes, at every length, with the
-    /// powers before it unchanged.
+    /// Power `m` of group `j` of the tails' radix-8 pass with top stage `S` is `w^(k j 2^(lp - S))`,
+    /// `k` = [`TAIL_POWERS`]`[m]`, at `2^(lp - 1) + 2^b - 2^S + m 2^(S - 3) + j` in the tables
+    /// [`tail_twiddles`] makes, past the half turn with its sign, at every length, with the powers
+    /// before it unchanged. Entries are exponents of `w` here; `neg` adds the half turn.
     #[test]
-    fn the_tail_twiddles_are_the_powers_each_tail_stage_uses() {
+    fn the_tail_twiddles_are_the_powers_each_tail_pass_uses() {
         for lp in 1..=23u32 {
-            let powers: Vec<u32> = (0..1u32 << (lp - 1)).collect();
-            let table = tail_twiddles(&powers, lp);
+            let half = 1usize << (lp - 1);
+            let powers: Vec<usize> = (0..half).collect();
+            let table = tail_twiddles(&powers, lp, |e| e + half);
             let b = tail_log2b(lp);
-            assert_eq!(table.len(), powers.len() + (1 << (b - 1)), "lp {lp}");
-            assert_eq!(table[..powers.len()], powers[..], "lp {lp}");
-            for s in 1..=b {
-                for j in 0..1u32 << (s - 1) {
-                    let t = (1usize << (lp - 1)) + ((j as usize) << (b - s));
-                    assert_eq!(table[t], j << (lp - s), "lp {lp} s {s} j {j}");
+            assert_eq!(table.len(), half + (1 << b), "lp {lp}");
+            assert_eq!(table[..half], powers[..], "lp {lp}");
+            let mut s = b;
+            while s >= 4 {
+                let q8 = 1usize << (s - 3);
+                for (m, &k) in TAIL_POWERS.iter().enumerate() {
+                    for j in 0..q8 {
+                        let at = half + (1 << b) - (1 << s) + m * q8 + j;
+                        assert_eq!(table[at], k * (j << (lp - s)), "lp {lp} s {s} m {m} j {j}");
+                    }
                 }
+                s -= 3;
             }
         }
     }
 
-    /// The tails multiply by stages 1 to 3's twiddles without field products: in the compact part
-    /// of the tables ([`tail_twiddles`]), entry 0 is 1, entry `2^(b - 2)` is `i` in the forward table
-    /// and `-i` in the inverse one, and entry `2^(b - 3)` is `r = 2^k (1 + i)` and `r^-1 =
-    /// 2^k (1 - i)` (`k` = 15 in GF(M31^2), 30 in GF(M61^2)). Checked from 4 to 2^14 points, at 2^18
-    /// and at the largest, 2^23: the roots are one generator squared down, so `w^(2^(lp - 2))` and
-    /// `w^(2^(lp - 3))` are the same roots at every `lp`.
+    /// The tails multiply by stages 1 to 3's twiddles without field products: in the powers,
+    /// `w^(2^(lp - 2))` is `i` in the forward table and `-i` in the inverse one, and `w^(2^(lp - 3))`
+    /// is `r = 2^k (1 + i)` and `r^-1 = 2^k (1 - i)` (`k` = 15 in GF(M31^2), 30 in GF(M61^2)). Checked
+    /// from 8 to 2^14 points, at 2^18 and at the largest, 2^23: the roots are one generator squared
+    /// down, so these are the same roots at every `lp`. And the tail table's entries past the half turn
+    /// are the negated powers.
     #[test]
     fn the_tails_cheap_twiddles_are_one_i_and_r() {
         use crate::arith::gfq::{M31, M61};
         use crate::arith::mersenne::twiddles_of;
         for f in [M31, M61] {
-            for lp in (2..=14).chain([18, 23]) {
+            let m = f.m();
+            let neg = |(re, im): (u64, u64)| ((m - re) % m, (m - im) % m);
+            for lp in (3..=14).chain([18, 23]) {
                 let t = twiddles_of(f, lp);
+                let (fwd, inv) = (&t.forward, &t.inverse);
+                assert_eq!((fwd[0], inv[0]), ((1, 0), (1, 0)), "lp {lp}");
+                let q = 1usize << (lp - 2);
+                assert_eq!(fwd[q], (0, 1), "M{} lp {lp}: i", f.q());
+                assert_eq!(inv[q], (0, m - 1), "M{} lp {lp}: -i", f.q());
+                // r = 2^k (1 + i), k = 15 or 30: the rotation `cmulr` and `cmulnr` use.
+                let e = 1usize << (lp - 3);
+                let k = 1u64 << (f.q() / 2);
+                assert_eq!(fwd[e], (k, k), "M{} lp {lp}: r", f.q());
+                assert_eq!(inv[e], (k, m - k), "M{} lp {lp}: r^-1", f.q());
+                assert_eq!(neg(fwd[q]), inv[q], "M{} lp {lp}: neg i", f.q());
                 let b = tail_log2b(lp);
-                let (fwd, inv) = (tail_twiddles(&t.forward, lp), tail_twiddles(&t.inverse, lp));
-                let at = |i: usize| (1usize << (lp - 1)) + i;
-                assert_eq!((fwd[at(0)], inv[at(0)]), ((1, 0), (1, 0)), "lp {lp}");
-                if b >= 2 {
-                    let q = 1usize << (b - 2);
-                    assert_eq!(fwd[at(q)], (0, 1), "M{} lp {lp}: i", f.q());
-                    assert_eq!(inv[at(q)], (0, f.m() - 1), "M{} lp {lp}: -i", f.q());
-                }
-                if b >= 3 {
-                    // r = 2^k (1 + i), k = 15 or 30: the rotation `cmulr` and `cmulnr` use.
-                    let e = 1usize << (b - 3);
-                    let k = 1u64 << (f.q() / 2);
-                    assert_eq!(fwd[at(e)], (k, k), "M{} lp {lp}: r", f.q());
-                    assert_eq!(inv[at(e)], (k, f.m() - k), "M{} lp {lp}: r^-1", f.q());
+                if b >= 4 {
+                    // The top pass's last entry, power k = 7 of group j = 2^(b - 3) - 1: past the
+                    // half turn from 2^5 points, so the negated power there.
+                    let table = tail_twiddles(fwd, lp, neg);
+                    let e = 7 * (((1usize << (b - 3)) - 1) << (lp - b));
+                    let half = 1usize << (lp - 1);
+                    let want = if e >= half {
+                        neg(fwd[e - half])
+                    } else {
+                        fwd[e]
+                    };
+                    let at = half + (1 << b) - (1 << (b - 3)) - 1;
+                    assert_eq!(
+                        table[at],
+                        want,
+                        "M{} lp {lp}: the top pass's last entry",
+                        f.q()
+                    );
                 }
             }
         }
