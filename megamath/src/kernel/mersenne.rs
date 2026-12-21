@@ -220,7 +220,11 @@ fn cmul61(a: C61, b: C61) -> C61 {
     let k = lmul61(a.re + a.im, b.re + b.im);
     return C61(red61(lsub2m61(rr, ii)), red61(lsub4m61(k, rr + ii)));
 }
-fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
+// a^2 = (re + im)(re - im) + 2 re im i, with unreduced operands: re + im and re + M - im are below
+// 2 M, as is 2 re, so every product's operands are below 2^62 (see mul61), and mul61 reduces. The
+// values are the same as with reduced sums and a doubling rotation, with no reductions before the
+// products.
+fn csq61(a: C61) -> C61 { return C61(mul61(ladd61(a.re, a.im), lsubm61(a.re, a.im)), mul61(ladd61(a.re, a.re), a.im)); }
 // Products by the twiddles the tails reach without a table, with no field products: a i = -im + re i
 // and a (-i) = im - re i (the fourth roots (0, 1) and (0, M - 1)); a r and a r^-1 for the eighth root
 // r = 2^k (1 + i), r^-1 = 2^k (1 - i), k = 15 in GF(M31^2) and 30 in GF(M61^2) (r^2 = 2^(2k + 1) i
@@ -405,7 +409,7 @@ fn cmul61(a: C61, b: C61) -> C61 {
     let k = lmul61(wadd(a.re, a.im), wadd(b.re, b.im));
     return C61(red61(lsub2m61(rr, ii)), red61(lsub4m61(k, wadd(rr, ii))));
 }
-fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
+fn csq61(a: C61) -> C61 { return C61(mul61(ladd61(a.re, a.im), lsubm61(a.re, a.im)), mul61(ladd61(a.re, a.re), a.im)); }
 fn cmuli31(a: C31) -> C31 { return C31(sub31(0u, a.im), a.re); }
 fn cmulni31(a: C31) -> C31 { return C31(a.im, sub31(0u, a.re)); }
 fn cmulr31(a: C31) -> C31 { return C31(shl31(sub31(a.re, a.im), 15u), shl31(add31(a.re, a.im), 15u)); }
@@ -2905,6 +2909,14 @@ mod tests {
             let k = lmul61(ladd(a.0, a.1), ladd(b.0, b.1));
             combine(rr, ii, k)
         }
+        /// `csq61`: `a` reduced; the products' operands unreduced sums.
+        pub fn csq(a: C) -> C {
+            assert!(a.0 < M && a.1 < M);
+            (
+                mul61(ladd(a.0, a.1), lsubm(a.0, a.1)),
+                mul61(ladd(a.0, a.0), a.1),
+            )
+        }
         fn ladd(a: u64, b: u64) -> u64 {
             add(a, b)
         }
@@ -3280,6 +3292,19 @@ mod tests {
                     let (a, b) = ((a0, a1), (b0, b1));
                     assert_eq!(lazy::cmul(a, b), cmul(a, b), "{a:?} {b:?}");
                 }
+            }
+        }
+    }
+
+    /// `csq61`, its products' operands left as unreduced sums, against the exact square, over the
+    /// extremes and pseudo-random reduced values.
+    #[test]
+    fn the_complex_square_with_unreduced_operands_is_exact() {
+        let vals = reduced_values();
+        for &a0 in &vals {
+            for &a1 in &vals {
+                let a = (a0, a1);
+                assert_eq!(lazy::csq(a), cmul(a, a), "{a:?}");
             }
         }
     }
