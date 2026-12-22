@@ -18,11 +18,13 @@
 //!
 //! Transforms of `3 * 2^k` words (three rows, [`crate::arith::mersenne::Ibdwt::with_rows`]) run on the
 //! same stages, a quarter shorter than the next power of two for much of the range. A squaring is
-//! [`Stage::Load`] (which ends with the forward 3-point DFT across the rows), the head passes one at
-//! a time over the three rows' tiles, the tail over the rows' blocks (with the row's constant in its
-//! twiddle), the inverse passes, then [`Stage::Dft3Carry`] (the inverse DFT, and carry pass 1 from the
-//! results in workgroup memory; [`Stage::Dft3`] and [`Stage::Carry1`] for rows of under 256 words):
-//! the DFT's weights depend on the point's place in its row, so it cannot go inside the passes.
+//! [`Stage::LoadCarry`] (carry pass 2 of the squaring before, then the load, which ends with the
+//! forward 3-point DFT across the rows), the head passes one at a time over the three rows' tiles,
+//! the tail over the rows' blocks (with the row's constant in its twiddle), the inverse passes, then
+//! [`Stage::Dft3Carry`] (the inverse DFT, and carry pass 1 from the results in workgroup memory); rows
+//! of under 256 words run [`Stage::Load`], [`Stage::Dft3`], [`Stage::Carry1`] and [`Stage::Carry2`]
+//! instead. The DFT's weights depend on the point's place in its row, so it cannot go inside the
+//! passes.
 //! [`MersenneEngine::new_async`] chooses them where they were measured faster
 //! ([`crate::arith::mersenne::Ibdwt::fastest`]), and [`MersenneEngine::with_ibdwt_async`] takes any
 //! transform.
@@ -260,7 +262,7 @@ struct Plan {
     /// Whether [`Stage::Dft3Carry`] does the inverse DFT and carry pass 1 in one pass: three rows of
     /// at least [`DFT3_CARRY_WORDS`] words.
     dft_carry: bool,
-    /// [`Stage::Dft3Carry`]'s parameters: `count` = workgroups.
+    /// [`Stage::Dft3Carry`]'s and [`Stage::LoadCarry`]'s parameters: `count` = workgroups.
     dft_carry_slot: (u64, u64),
     pass_slots: Vec<(u64, u64)>,
     tail_slot: (u64, u64),
@@ -273,7 +275,8 @@ struct Grids {
     full: (u32, u32),
     /// [`Stage::Dft3`]: a word of a row an invocation, in each field.
     dft: (u32, u32),
-    /// One workgroup of [`Stage::Dft3Carry`] a [`DFT3_CARRY_WORDS`] words of each row.
+    /// One workgroup of [`Stage::Dft3Carry`] or [`Stage::LoadCarry`] a [`DFT3_CARRY_WORDS`] words of
+    /// each row.
     dft_carry: (u32, u32),
     tiles: (u32, u32),
     /// One workgroup per tile, both fields in it ([`Stage::DitCarry`], [`Stage::DitCarry24`]).
@@ -461,8 +464,11 @@ impl Plan {
     /// pass 2 of the squaring before, folded into the first forward pass), the other forward passes, the tail and
     /// [`Plan::inverse`]: it leaves carry pass 2 pending, so `settle` is [`Plan::carry2`]. Squarings
     /// in a row are exact either way, since carry pass 2 is the same arithmetic in `DifLoad` and in
-    /// `Carry2`. Without head passes (up to 2^11 words; the tail has no binding left for the words), a
-    /// squaring is `Load`, the tail and [`Plan::finish`], and `settle` is empty.
+    /// `Carry2`. Three rows of at least [`DFT3_CARRY_WORDS`] words do the same with [`Stage::LoadCarry`]
+    /// (carry pass 2 and the load with the forward 3-point DFT) before the head passes. Without head
+    /// passes and one row (up to 2^11 words; the tail has no binding left for the words), and with
+    /// shorter rows, a squaring is `Load`, the passes, the tail and [`Plan::finish`], and `settle` is
+    /// empty.
     fn squaring(
         &self,
         device: &wgpu::Device,
@@ -471,7 +477,13 @@ impl Plan {
     ) -> (Vec<Recorded>, Vec<Recorded>) {
         let mut steps = Vec::new();
         // One row folds the load into the first pass; three rows run the load (with the 3-point DFT) and
-        // every pass one at a time.
+        // every pass one at a time. Both fold the carry pass 2 of the squaring before into the load,
+        // except without head passes or with three rows of under DFT3_CARRY_WORDS words.
+        let carry2_folded = if self.rows == 1 {
+            !self.pass_slots.is_empty()
+        } else {
+            self.dft_carry
+        };
         let folded = if self.rows == 1 {
             self.pass_slots.split_first()
         } else {
@@ -503,6 +515,16 @@ impl Plan {
                 let fwd = [&b.f31, &h[0], &b.f61, &h[2]];
                 self.rec(device, &b.params, Stage::Dif, &fwd, slot, self.grids.tiles)
             }));
+        } else if carry2_folded {
+            steps.push(self.rec(
+                device,
+                &b.params,
+                Stage::LoadCarry,
+                &[words, &b.carries, &b.flag, &b.f31, &b.f61],
+                self.dft_carry_slot,
+                self.grids.dft_carry,
+            ));
+            steps.extend(self.head(device, b, &b.f31, &b.f61));
         } else {
             steps.extend(self.load(device, b, words, &b.f31, &b.f61));
             steps.extend(self.head(device, b, &b.f31, &b.f61));
@@ -523,7 +545,7 @@ impl Plan {
             self.tail_slot,
             self.grids.blocks,
         ));
-        if self.pass_slots.is_empty() || self.rows == 3 {
+        if !carry2_folded {
             steps.extend(self.finish(device, b, words));
             (steps, Vec::new())
         } else {
@@ -687,7 +709,7 @@ impl MersenneEngine {
         let dft_carry = rows == 3 && (1u64 << log2n) >= u64::from(DFT3_CARRY_WORDS);
         let unused = |s: Stage| {
             (matches!(s, Stage::Dft3) && (rows == 1 || dft_carry))
-                || (s == Stage::Dft3Carry && !dft_carry)
+                || (matches!(s, Stage::Dft3Carry | Stage::LoadCarry) && !dft_carry)
                 || (s == Stage::Carry1 && dft_carry)
                 || (rows != 1 && matches!(s, Stage::DifLoad | Stage::DifLoad24))
                 || (passes.is_empty() && head_stage(s))

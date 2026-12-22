@@ -30,6 +30,26 @@ fn power_engine_in(gpu: &Gpu, p: u32, mode: Int64Mode) -> Result<MersenneEngine,
     ))
 }
 
+fn engine_of(gpu: &Gpu, t: Ibdwt, mode: Int64Mode) -> Result<MersenneEngine, String> {
+    pollster::block_on(MersenneEngine::with_ibdwt_in_async(gpu, t, mode))
+}
+
+/// Transforms whose squarings fold carry pass 2 into the next one's first pass, narrow and wide
+/// words each: one row (2^13 words of 26 bits and 2^12 of 39, `DifLoad`) and three rows (`LoadCarry`:
+/// 3 * 2^12 words of 18 bits, and 3 * 2^10 of 36, too short for head passes).
+fn one_and_three_rows() -> [Ibdwt; 4] {
+    let all = [
+        Ibdwt::new(216_091).unwrap(),
+        Ibdwt::new(159_743).unwrap(),
+        Ibdwt::with_rows(216_091, 3, 12).unwrap(),
+        Ibdwt::with_rows(110_503, 3, 10).unwrap(),
+    ];
+    assert!(all[0].log2n() >= 12 && all[1].log2n() >= 12);
+    assert_eq!(all[2].word_width(), WordWidth::Narrow);
+    assert_eq!(all[3].word_width(), WordWidth::Wide);
+    all
+}
+
 fn open(what: &str) -> Option<Gpu> {
     common::open_gpu_caps(
         &format!("mersenne engine {what}"),
@@ -91,8 +111,8 @@ fn many_squarings_at_small_lengths_match_num_bigint() {
     }
 }
 
-/// A carry that runs past its chunk in the first pass of a squaring (`DifLoad`, which runs carry
-/// pass 2 of the squaring before) sets the carry flag, and reading the words is then an error. Words
+/// A carry that runs past its chunk in the first pass of a squaring (`DifLoad`, or `LoadCarry` with
+/// three rows, which runs carry pass 2 of the squaring before) sets the carry flag, and reading the words is then an error. Words
 /// at the top of their range plus a carry of 1 into every chunk: each word wraps to the bottom and
 /// carries 1 on, through the whole chunk.
 #[test]
@@ -100,14 +120,14 @@ fn a_carry_past_its_chunk_in_the_first_pass_sets_the_flag() {
     let Some(gpu) = open("carry flag") else {
         return;
     };
-    for (p, mode) in [216_091u32, 159_743]
+    for (t, mode) in one_and_three_rows()
         .into_iter()
-        .flat_map(|p| Int64Mode::ALL.map(|m| (p, m)))
+        .flat_map(|t| Int64Mode::ALL.map(|m| (t.clone(), m)))
     {
-        let t = Ibdwt::new(p).unwrap();
+        let p = t.p();
         let high: Vec<i64> = (0..t.n()).map(|j| (1i64 << (t.bits(j) - 1)) - 1).collect();
         let engine = || {
-            power_engine_in(&gpu, p, mode).unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()))
+            engine_of(&gpu, t.clone(), mode).unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()))
         };
         // Without the planted carries, the same words square without a flag.
         let mut e = engine();
@@ -125,8 +145,8 @@ fn a_carry_past_its_chunk_in_the_first_pass_sets_the_flag() {
     }
 }
 
-/// From 2^12 words on, a squaring leaves carry pass 2 for the next one's first pass (`DifLoad`),
-/// and each batch ends with a separate pass 2. One run of several batches, many short runs, and
+/// From 2^12 words on, and with three rows of 2^8 words on, a squaring leaves carry pass 2 for the
+/// next one's first pass (`DifLoad`, `LoadCarry`), and each batch ends with a separate pass 2. One run of several batches, many short runs, and
 /// the CPU twin must agree word for word, in both forms, with narrow and wide words.
 #[test]
 fn deferred_carries_match_across_runs_and_batches() {
@@ -134,10 +154,11 @@ fn deferred_carries_match_across_runs_and_batches() {
         return;
     };
     let mut rng = XorShift64::new(97);
-    // 2^13 words (batches of 1,024 squarings) narrow; 2^12 words of 39 bits (2,048) wide.
-    for (p, times) in [(216_091u32, 2_500u64), (159_743, 4_500)] {
-        let t = Ibdwt::new(p).unwrap();
-        assert!(t.log2n() >= 12, "M{p} must have head passes");
+    for (t, times) in one_and_three_rows()
+        .into_iter()
+        .zip([2_500u64, 4_500, 2_500, 4_500])
+    {
+        let p = t.p();
         let x = t.to_words(&random_below(&mut rng, &t.modulus()));
         let (t31, t61) = (t.twiddles(M31), t.twiddles(M61));
         let mut cpu = x.clone();
@@ -145,7 +166,7 @@ fn deferred_carries_match_across_runs_and_batches() {
             t.square(&mut cpu, &t31, &t61).unwrap();
         }
         for mode in Int64Mode::ALL {
-            let mut e = power_engine_in(&gpu, p, mode)
+            let mut e = engine_of(&gpu, t.clone(), mode)
                 .unwrap_or_else(|e| panic!("M{p} {}: {e}", mode.name()));
             e.set_words(&gpu, &x).unwrap();
             pollster::block_on(e.square_async(&gpu, times)).unwrap();
@@ -165,7 +186,8 @@ fn deferred_carries_match_across_runs_and_batches() {
             assert!(many_runs == cpu, "M{p} {}: many runs differ", mode.name());
         }
         eprintln!(
-            "M{p}: 2^{} {:?} words, {times} squarings match",
+            "M{p}: {} rows of 2^{} {:?} words, {times} squarings match",
+            t.rows(),
             t.log2n(),
             t.word_width()
         );
@@ -1496,6 +1518,17 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                         &[&f31, &f61, &out, &carries],
                         u64::from(groups) * 256,
                     );
+                    // LoadCarry from the same unsettled words and carries: carry pass 2 and the load
+                    // in one pass, which must give what Load gives from the settled words below.
+                    let (g31, g61, flag2) = (buffer(4 * n as u64), buffer(8 * n as u64), buffer(4));
+                    gpu.queue.write_buffer(&flag2, 0, &[0u8; 4]);
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::LoadCarry),
+                        &fused,
+                        &[&out, &carries, &flag2, &g31, &g61],
+                        u64::from(groups) * 256,
+                    );
                     dispatch_stage(
                         &gpu,
                         on(Stage::Carry2),
@@ -1521,6 +1554,25 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                         "{what}: Dft3Carry gives other words than Dft3 and Carry1"
                     );
                     assert_eq!(read_buffer(&gpu, &flag, 4)[0] != 0, flagged, "{what}: flag");
+                    dispatch_stage(
+                        &gpu,
+                        on(Stage::Load),
+                        &load_params,
+                        &[&out, &f31, &f61],
+                        u64::from(load_params[0]),
+                    );
+                    assert!(
+                        read_buffer(&gpu, &g31, 4 * n as u64)
+                            == read_buffer(&gpu, &f31, 4 * n as u64)
+                            && read_buffer(&gpu, &g61, 8 * n as u64)
+                                == read_buffer(&gpu, &f61, 8 * n as u64),
+                        "{what}: LoadCarry loads other values than Carry2 and Load"
+                    );
+                    assert_eq!(
+                        read_buffer(&gpu, &flag2, 4)[0] != 0,
+                        flagged,
+                        "{what}: LoadCarry's flag"
+                    );
                 }
                 let values: Vec<(i64, i64)> = x
                     .iter()

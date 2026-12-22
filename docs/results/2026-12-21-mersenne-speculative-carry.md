@@ -83,6 +83,9 @@ and at 34 to 35 bits, both `Int64Mode` forms, with and without every chunk force
 rounds (a `fault-injection` hook, `MersenneEngine::force_carry_rounds`), against the CPU twin word
 for word.
 
+Chrome 156 on the RX 6700 XT (emulated 64-bit form): `engines.html?big=1` and
+`rust.html?bits=255,1019,2029&tpi=8` pass.
+
 ## Not tested
 
-No browser, Intel or Apple run.
+No Intel or Apple run.

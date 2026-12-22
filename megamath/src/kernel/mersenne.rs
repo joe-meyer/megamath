@@ -820,6 +820,16 @@ pub enum Stage {
     /// Words to both fields, weighted: word `j` to element `j` of each vector (point `j / 2`, its real
     /// part for even `j`, imaginary for odd). `count = n`. Bindings: `words` (read), `f31`, `f61`.
     Load,
+    /// [`Stage::Load`] of three rows of at least [`DFT3_CARRY_WORDS`] words each, with the previous
+    /// squaring's [`Stage::Carry2`] folded in, as [`Stage::DifLoad`] folds it for one row: a workgroup
+    /// takes that many words of each row at the same place into workgroup memory, one invocation per
+    /// chunk of them settles the carry out of the previous chunk into the chunk's first words, as
+    /// `Carry2` would (setting the flag if it runs past the chunk), and then each invocation weighs its
+    /// column's three words and runs the forward 3-point DFT across them, as `Load` would. It neither
+    /// writes the settled words back nor clears the carries: the [`Stage::Dft3Carry`] that ends the
+    /// squaring overwrites both. Grid and parameters as `Dft3Carry`. Bindings: `words` (read),
+    /// `carries` (read), `flag`, `f31`, `f61`.
+    LoadCarry,
     /// One pass of the forward transform of `m = 2^lp` points before the tail ([`head_passes`]), in
     /// workgroup memory: the `m` decimation-in-frequency stages of half-size `2^(lo + m - 1)` down to
     /// `2^lo` only combine points that agree outside index bits `lo..lo + m`, so each workgroup loads a
@@ -911,8 +921,9 @@ pub enum Stage {
 impl Stage {
     /// Every stage: those one squaring uses, in the order it first uses them, then the two only a
     /// multiply uses.
-    pub const ALL: [Stage; 14] = [
+    pub const ALL: [Stage; 15] = [
         Stage::Load,
+        Stage::LoadCarry,
         Stage::DifLoad,
         Stage::DifLoad24,
         Stage::Dif,
@@ -932,6 +943,7 @@ impl Stage {
     pub fn name(self) -> &'static str {
         match self {
             Stage::Load => "mersenne load",
+            Stage::LoadCarry => "mersenne load carry",
             Stage::Dif => "mersenne dif",
             Stage::DifLoad => "mersenne dif load",
             Stage::DifLoad24 => "mersenne dif load 24k",
@@ -962,6 +974,7 @@ impl Stage {
                 | Stage::DitCarry
                 | Stage::DitCarry24
                 | Stage::Dft3Carry
+                | Stage::LoadCarry
                 | Stage::Tail
                 | Stage::TailFwd
                 | Stage::TailMul
@@ -972,6 +985,7 @@ impl Stage {
     pub fn bindings(self) -> &'static [&'static str] {
         match self {
             Stage::Load => &["words", "f31", "f61"],
+            Stage::LoadCarry => &["words", "carries", "flag", "f31", "f61"],
             Stage::Dif | Stage::Dit => &["data31", "tab31", "data61", "tab61"],
             Stage::DifLoad | Stage::DifLoad24 => &[
                 "words", "carries", "flag", "data31", "tab31", "data61", "tab61",
@@ -1028,8 +1042,9 @@ impl Stage {
                     word = forms.word,
                     weigh = forms.weigh(),
                 ),
-                load_body(mode),
+                load_body(mode, "words[j]"),
             ),
+            Stage::LoadCarry => return load_carry(&forms),
             Stage::Carry2 => carry2(&forms),
             Stage::Dft3 => dft3(mode),
             Stage::Carry1 if wide => wide_carry1(mode),
@@ -1232,7 +1247,9 @@ fn residue61(d: W) -> W {
 /// This is the body of [`Stage::Load`]: one invocation a column word `w < 2 R`, loading the word of
 /// each row, weighing it and writing the three outputs. With one row it is the plain
 /// `f[i] = weigh(words[i], i)`, one invocation a word.
-fn load_body(mode: Int64Mode) -> String {
+///
+/// `word` is the WGSL expression for the stored word of row `k` at `j` (`words[j]` for `Load`).
+fn load_body(mode: Int64Mode, word: &str) -> String {
     let ty61 = if mode == Int64Mode::Emulated {
         "W"
     } else {
@@ -1270,10 +1287,83 @@ fn load_body(mode: Int64Mode) -> String {
     var x61: array<{ty61}, 3>;
     for (var k = 0u; k < 3u; k = k + 1u) {{
         let j = k * step + i;
-        let d = words[j];
+        let d = {word};
         x31[k] = weigh31(d, j);
         x61[k] = weigh61(d, j);
     }}{sums}",
+    )
+}
+
+/// [`Stage::LoadCarry`]: [`DFT3_CARRY_WORDS`] words of each row into workgroup memory, carry pass 2
+/// of their chunks there (one invocation a chunk, as [`Stage::Carry2`] runs it), then
+/// [`load_body`] from the tile. Each chunk of 16 words sits in 17 slots, as in [`Stage::Dft3Carry`], so
+/// the chunk invocations, a chunk apart, fall in different banks.
+fn load_carry(w: &Words) -> String {
+    let l = DFT3_CARRY_WORDS;
+    let chunk = CARRY_CHUNK as u32;
+    let per_row = l / chunk;
+    let chunks = 3 * per_row;
+    let stride = chunk + 1;
+    let body = load_body(w.mode, "tw[slot_of(k, lid)]");
+    format!(
+        "{prefix}
+@group(0) @binding(1) var<storage, read> words: array<{word}>;
+@group(0) @binding(2) var<storage, read> carries: array<{carry}>;
+@group(0) @binding(3) var<storage, read_write> flag: array<u32>;
+@group(0) @binding(4) var<storage, read_write> f31: array<u32>;
+@group(0) @binding(5) var<storage, read_write> f61: array<{w61}>;
+{split}{weigh}
+var<workgroup> tw: array<{word}, {slots}>;
+
+// Where word `e` of row `o` of the group's words sits in the tile: chunk `{per_row} o + e / {chunk}`, {stride} slots each.
+fn slot_of(o: u32, e: u32) -> u32 {{ return (o * {per_row}u + e / {chunk}u) * {stride}u + e % {chunk}u; }}
+
+@compute @workgroup_size({DFT3_CARRY_WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= prm.count) {{ return; }}
+    let step = 2u << prm.lp;
+    let w0 = g * {l}u;
+    // 1: word w0 + lid of each row, as it stands.
+    for (var k = 0u; k < 3u; k = k + 1u) {{ tw[slot_of(k, lid)] = words[k * step + w0 + lid]; }}
+    workgroupBarrier();
+    // 2: carry pass 2 of the previous squaring, as Stage::Carry2 runs it: one invocation a chunk
+    // settles the carry out of the previous chunk into this chunk's first words, while it is
+    // nonzero; the flag is set if it runs past the chunk. Each chunk's slots belong to its
+    // invocation alone. The settled words are not written back: the next Dft3Carry overwrites them.
+    if (lid < {chunks}u) {{
+        let o = lid / {per_row}u;
+        let e0 = (lid % {per_row}u) * {chunk}u;
+        let j0 = o * step + w0 + e0;
+        let all = (prm.n + {chunk}u - 1u) / {chunk}u;
+        var carry = carries[(j0 / {chunk}u + all - 1u) % all];
+        for (var k = 0u; k < {chunk}u && {nonzero}; k = k + 1u) {{
+            let s = slot_of(o, e0 + k);
+            let j = j0 + k;
+            let sp = {carried};
+            tw[s] = sp.d;
+            carry = sp.carry;
+        }}
+        if ({nonzero}) {{ flag[0] = 1u; }}
+    }}
+    workgroupBarrier();
+    // 3: the load of column word i from the tile, as Stage::Load.
+    {{
+    let i = w0 + lid;
+{body}
+    }}
+}}
+",
+        prefix = prefix(w.mode),
+        word = w.word,
+        carry = w.carry,
+        w61 = word61(w.mode),
+        split = w.split(),
+        weigh = w.weigh(),
+        slots = chunks * stride,
+        nonzero = w.nonzero("carry"),
+        carried = w.carried("tw[s]", "j"),
     )
 }
 
@@ -1396,6 +1486,12 @@ pub const DFT3_CARRY_WORDS: u32 = 256;
 /// Invocations a workgroup of [`Stage::Dft3Carry`] has, [`WORKGROUP`] like most stages: one a word of
 /// the DFT and, of those, one a chunk of the `3 * DFT3_CARRY_WORDS` words it holds (48) for the carry.
 pub const DFT3_CARRY_WORKGROUP: u32 = 256;
+
+const _: () = assert!(
+    DFT3_CARRY_WORKGROUP == DFT3_CARRY_WORDS
+        && 3 * DFT3_CARRY_WORDS / CARRY_CHUNK as u32 <= DFT3_CARRY_WORKGROUP,
+    "Stage::LoadCarry has one invocation a column word, and one a chunk for carry pass 2"
+);
 
 /// [`Stage::Dft3Carry`]: the inverse 3-point DFT ([`dft3`]) of [`DFT3_CARRY_WORDS`] words of each
 /// row at the same place, into workgroup memory, and carry pass 1 ([`carry1`] or [`wide_carry1`]) of
@@ -3899,6 +3995,31 @@ mod tests {
     }
 
     #[test]
+    fn the_load_carry_tile_fits_the_default_workgroup_memory() {
+        // 3 DFT3_CARRY_WORDS words, in chunks of CARRY_CHUNK words with one spare slot each, of at
+        // most 8 bytes.
+        let slots = 3 * u64::from(DFT3_CARRY_WORDS) / CARRY_CHUNK as u64 * (CARRY_CHUNK as u64 + 1);
+        assert!(8 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
+        for mode in Int64Mode::ALL {
+            let wide = if mode == N { "i64" } else { "W" };
+            for (width, word) in [(NARROW, "i32"), (WordWidth::Wide, wide)] {
+                let src = Stage::LoadCarry.source_rows(mode, width, 3);
+                assert!(
+                    src.contains(&format!("var<workgroup> tw: array<{word}, {slots}>")),
+                    "{}",
+                    mode.name()
+                );
+                // The load reads the tile, not the words, after carry pass 2.
+                assert!(
+                    src.contains("let d = tw[slot_of(k, lid)];")
+                        && !src.contains("let d = words[j];")
+                );
+                assert!(src.contains(&format!("@workgroup_size({DFT3_CARRY_WORKGROUP})")));
+            }
+        }
+    }
+
+    #[test]
     fn only_the_word_stages_depend_on_the_word_width() {
         for (stage, mode) in Stage::ALL
             .into_iter()
@@ -3911,6 +4032,7 @@ mod tests {
             let word_stage = matches!(
                 stage,
                 Stage::Load
+                    | Stage::LoadCarry
                     | Stage::DifLoad
                     | Stage::DifLoad24
                     | Stage::DitCarry
@@ -3936,6 +4058,7 @@ mod tests {
                     | Stage::DitCarry24
                     | Stage::Carry1
                     | Stage::Dft3Carry
+                    | Stage::LoadCarry
                     | Stage::Carry2
             ) {
                 assert!(wide.contains("splitw"));
