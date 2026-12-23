@@ -24,8 +24,9 @@ fn main() {
     };
     let width = match args.get(2).map(String::as_str) {
         None | Some("narrow") => WordWidth::Narrow,
+        Some("medium") => WordWidth::Medium,
         Some("wide") => WordWidth::Wide,
-        Some(other) => panic!("third argument must be narrow or wide, got {other}"),
+        Some(other) => panic!("third argument must be narrow, medium or wide, got {other}"),
     };
     let int64 = mode == Int64Mode::Native;
 

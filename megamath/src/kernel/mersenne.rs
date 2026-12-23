@@ -10,8 +10,8 @@
 //! (see [`crate::arith::mersenne`]).
 //!
 //! Storage layout: words are `array<i32>` (`n`) when every word has at most 31 bits
-//! ([`WordWidth::Narrow`]), otherwise `array<i64>` (`array<vec2<u32>>` in the emulated form,
-//! [`WordWidth::Wide`]): only [`Stage::Load`], [`Stage::DifLoad`], [`Stage::DifLoad24`],
+//! ([`WordWidth::Narrow`]), five bytes in an `array<u32>` up to 40 bits ([`WordWidth::Medium`]), and
+//! otherwise `array<i64>` (`array<vec2<u32>>` in the emulated form, [`WordWidth::Wide`]): only [`Stage::Load`], [`Stage::DifLoad`], [`Stage::DifLoad24`],
 //! [`Stage::DitCarry`], [`Stage::DitCarry24`], [`Stage::Carry1`] and [`Stage::Carry2`] touch them.
 //! A GF(M31^2) vector is `array<u32>` of `2 m = n`
 //! (real and imaginary parts interleaved, so element `j` is weighted word `j` before the transform and
@@ -1030,7 +1030,6 @@ impl Stage {
 
     fn source_text(self, mode: Int64Mode, words: WordWidth) -> String {
         let w61 = word61(mode);
-        let wide = words == WordWidth::Wide;
         let forms = Words::new(mode, words);
         let (decls, body) = match self {
             Stage::Load => (
@@ -1038,16 +1037,17 @@ impl Stage {
                     "@group(0) @binding(1) var<storage, read> words: array<{word}>;
 @group(0) @binding(2) var<storage, read_write> f31: array<u32>;
 @group(0) @binding(3) var<storage, read_write> f61: array<{w61}>;
-{weigh}",
-                    word = forms.word,
+{access}{weigh}",
+                    word = forms.stored,
+                    access = forms.access(),
                     weigh = forms.weigh(),
                 ),
-                load_body(mode, "words[j]"),
+                load_body(&forms, &forms.read("j")),
             ),
             Stage::LoadCarry => return load_carry(&forms),
             Stage::Carry2 => carry2(&forms),
             Stage::Dft3 => dft3(mode),
-            Stage::Carry1 if wide => wide_carry1(mode),
+            Stage::Carry1 if words != WordWidth::Narrow => wide_carry1(&forms),
             Stage::Dif => return head(Head::Dif, &forms),
             Stage::DifLoad => return head(Head::DifLoad, &forms),
             Stage::DifLoad24 => return dif_load24(&forms),
@@ -1058,7 +1058,7 @@ impl Stage {
             Stage::TailFwd => return tail(Middle::None, mode),
             Stage::TailMul => return tail(Middle::Product, mode),
             Stage::Carry1 => carry1(mode),
-            Stage::Dft3Carry => return dft3_carry(mode, wide),
+            Stage::Dft3Carry => return dft3_carry(&forms),
         };
         format!(
             "{prefix}
@@ -1105,12 +1105,40 @@ fn splitw(hi: W, lo: W, b: u32) -> SplitW {
 }
 ";
 
+/// The five-byte words of [`WordWidth::Medium`]: word `j` has its low 32 bits at `words[j]` and its
+/// top byte, sign included, in byte `j mod 4` of `words[n + j / 4]`.
+///
+/// The halves widen as `u64`: naga's SPIR-V for `i64(x)` of a `u32` sign-extends `x`.
+const MEDIUM_WGSL: &str = "
+fn join_word(low: u32, tops: u32, j: u32) -> i64 {
+    let top = bitcast<u32>(extractBits(bitcast<i32>(tops), 8u * (j & 3u), 8u));
+    return i64((u64(top) << 32u) | u64(low));
+}
+fn word_at(j: u32) -> i64 { return join_word(words[j], words[prm.n + (j >> 2u)], j); }
+fn low_of(d: i64) -> u32 { return u32(u64(d)); }
+fn top_of(d: i64) -> u32 { return u32(u64(d) >> 32u); }
+fn with_top(tops: u32, d: i64, j: u32) -> u32 { return insertBits(tops, top_of(d), 8u * (j & 3u), 8u); }
+";
+
+/// [`MEDIUM_WGSL`] for [`Int64Mode::Emulated`].
+const MEDIUM_WGSL_EMULATED: &str = "
+fn join_word(low: u32, tops: u32, j: u32) -> W {
+    return W(low, bitcast<u32>(extractBits(bitcast<i32>(tops), 8u * (j & 3u), 8u)));
+}
+fn word_at(j: u32) -> W { return join_word(words[j], words[prm.n + (j >> 2u)], j); }
+fn low_of(d: W) -> u32 { return d.x; }
+fn top_of(d: W) -> u32 { return d.y; }
+fn with_top(tops: u32, d: W, j: u32) -> u32 { return insertBits(tops, top_of(d), 8u * (j & 3u), 8u); }
+";
+
 /// The WGSL forms of the words and carries in one [`Int64Mode`] and [`WordWidth`].
 struct Words {
     mode: Int64Mode,
     width: WordWidth,
-    /// A stored word: `i32`, `i64` or `W`.
+    /// A word in arithmetic: `i32`, `i64` or `W`.
     word: &'static str,
+    /// An element of the `words` buffer: `word`, or `u32` for [`WordWidth::Medium`].
+    stored: &'static str,
     /// A carry: `i64` or `W`.
     carry: &'static str,
     /// The carry zero.
@@ -1120,13 +1148,19 @@ struct Words {
 impl Words {
     fn new(mode: Int64Mode, width: WordWidth) -> Words {
         let emulated = mode == Int64Mode::Emulated;
+        let word = match (width, emulated) {
+            (WordWidth::Narrow, _) => "i32",
+            (_, false) => "i64",
+            (_, true) => "W",
+        };
         Words {
             mode,
             width,
-            word: match (width, emulated) {
-                (WordWidth::Narrow, _) => "i32",
-                (WordWidth::Wide, false) => "i64",
-                (WordWidth::Wide, true) => "W",
+            word,
+            stored: if width == WordWidth::Medium {
+                "u32"
+            } else {
+                word
             },
             carry: if emulated { "W" } else { "i64" },
             zero: if emulated { "W(0u, 0u)" } else { "i64(0)" },
@@ -1135,6 +1169,69 @@ impl Words {
 
     fn emulated(&self) -> bool {
         self.mode == Int64Mode::Emulated
+    }
+
+    /// The functions the expressions below call: nothing but for [`WordWidth::Medium`].
+    fn access(&self) -> &'static str {
+        match (self.width, self.emulated()) {
+            (WordWidth::Medium, false) => MEDIUM_WGSL,
+            (WordWidth::Medium, true) => MEDIUM_WGSL_EMULATED,
+            _ => "",
+        }
+    }
+
+    /// Word `j` of the buffer.
+    fn read(&self, j: &str) -> String {
+        match self.width {
+            WordWidth::Medium => format!("word_at({j})"),
+            _ => format!("words[{j}]"),
+        }
+    }
+
+    /// Declares `d0` and `d1`, words `2 i` and `2 i + 1`: both words of point `i`.
+    fn read_point(&self) -> &'static str {
+        match self.width {
+            WordWidth::Medium => {
+                "let tops = words[prm.n + (i >> 1u)];
+        let d0 = join_word(words[2u * i], tops, 2u * i);
+        let d1 = join_word(words[2u * i + 1u], tops, 2u * i + 1u);"
+            }
+            _ => {
+                "let d0 = words[2u * i];
+        let d1 = words[2u * i + 1u];"
+            }
+        }
+    }
+
+    /// Declares what [`Words::write_next`] keeps between words.
+    fn write_start(&self) -> &'static str {
+        match self.width {
+            WordWidth::Medium => "var tops = 0u;",
+            _ => "",
+        }
+    }
+
+    /// Stores `d` as word `j`, from an invocation that stores whole fours of words in order.
+    fn write_next(&self, d: &str) -> String {
+        match self.width {
+            WordWidth::Medium => format!(
+                "words[j] = low_of({d});
+        tops = with_top(tops, {d}, j);
+        if ((j & 3u) == 3u) {{ words[prm.n + (j >> 2u)] = tops; }}"
+            ),
+            _ => format!("words[j] = {d};"),
+        }
+    }
+
+    /// Stores `d` over word `j`, from the one invocation that writes to its four words.
+    fn write_over(&self, d: &str) -> String {
+        match self.width {
+            WordWidth::Medium => format!(
+                "words[j] = low_of({d});
+        words[prm.n + (j >> 2u)] = with_top(words[prm.n + (j >> 2u)], {d}, j);"
+            ),
+            _ => format!("words[j] = {d};"),
+        }
     }
 
     /// Whether the carry variable `c` is nonzero.
@@ -1154,17 +1251,17 @@ impl Words {
             (WordWidth::Narrow, true) => {
                 format!("split(W(0u, 0u), wadd(wfromi({d}), carry), bits({j}))")
             }
-            (WordWidth::Wide, false) => format!("splitw(i64(0), {d} + carry, bits({j}))"),
-            (WordWidth::Wide, true) => format!("splitw(W(0u, 0u), wadd({d}, carry), bits({j}))"),
+            (_, false) => format!("splitw(i64(0), {d} + carry, bits({j}))"),
+            (_, true) => format!("splitw(W(0u, 0u), wadd({d}, carry), bits({j}))"),
         }
     }
 
-    /// `splitw` where the words are wide, else nothing (`split` is in the prefix).
+    /// `splitw` where words have more than 31 bits, else nothing (`split` is in the prefix).
     fn split(&self) -> &'static str {
         match (self.width, self.emulated()) {
             (WordWidth::Narrow, _) => "",
-            (WordWidth::Wide, false) => SPLIT_WIDE_WGSL,
-            (WordWidth::Wide, true) => SPLIT_WIDE_WGSL_EMULATED,
+            (_, false) => SPLIT_WIDE_WGSL,
+            (_, true) => SPLIT_WIDE_WGSL_EMULATED,
         }
     }
 
@@ -1189,7 +1286,7 @@ fn residue61(d: i32) -> u64 { if (d < 0) { return m61() - u64(u32(-d)); } return
 fn residue31(d: i32) -> u32 { if (d < 0) { return M31 - u32(-d); } return u32(d); }
 fn residue61(d: i32) -> W { if (d < 0) { return wsub(m61(), W(u32(-d), 0u)); } return W(u32(d), 0u); }"
             }
-            (WordWidth::Wide, false) => {
+            (_, false) => {
                 "
 // A balanced wide word, |d| <= 2^43 (max_bits <= 44): u = |d| has (u >> 31) < 2^13, so
 // (u & M31) + (u >> 31) < 2 M31 and one conditional subtraction gives u mod M31; u < M61 already.
@@ -1204,7 +1301,7 @@ fn residue61(d: i64) -> u64 {
     return select(u, m61() - u, d < i64(0));
 }"
             }
-            (WordWidth::Wide, true) => {
+            (_, true) => {
                 "
 // As the native form, in signed W: |d| <= 2^43, so u = |d| has u.y < 2^12, (u >> 31) < 2^13 and
 // (u & M31) + (u >> 31) < 2 M31: one conditional subtraction gives u mod M31; u < M61 already.
@@ -1249,12 +1346,8 @@ fn residue61(d: W) -> W {
 /// `f[i] = weigh(words[i], i)`, one invocation a word.
 ///
 /// `word` is the WGSL expression for the stored word of row `k` at `j` (`words[j]` for `Load`).
-fn load_body(mode: Int64Mode, word: &str) -> String {
-    let ty61 = if mode == Int64Mode::Emulated {
-        "W"
-    } else {
-        "u64"
-    };
+fn load_body(w: &Words, word: &str) -> String {
+    let ty61 = if w.emulated() { "W" } else { "u64" };
     // The outputs of one field: rows 0, 1 and 2 from the words `x{q}` (`kk` orders them by t).
     let mut sums = String::new();
     for q in ["31", "61"] {
@@ -1272,7 +1365,7 @@ fn load_body(mode: Int64Mode, word: &str) -> String {
     }
     format!(
         "    if (ROWS != 3u) {{
-        let d = words[i];
+        let d = {one};
         f31[i] = weigh31(d, i);
         f61[i] = weigh61(d, i);
         return;
@@ -1291,6 +1384,7 @@ fn load_body(mode: Int64Mode, word: &str) -> String {
         x31[k] = weigh31(d, j);
         x61[k] = weigh61(d, j);
     }}{sums}",
+        one = w.read("i"),
     )
 }
 
@@ -1304,15 +1398,15 @@ fn load_carry(w: &Words) -> String {
     let per_row = l / chunk;
     let chunks = 3 * per_row;
     let stride = chunk + 1;
-    let body = load_body(w.mode, "tw[slot_of(k, lid)]");
+    let body = load_body(w, "tw[slot_of(k, lid)]");
     format!(
         "{prefix}
-@group(0) @binding(1) var<storage, read> words: array<{word}>;
+@group(0) @binding(1) var<storage, read> words: array<{stored}>;
 @group(0) @binding(2) var<storage, read> carries: array<{carry}>;
 @group(0) @binding(3) var<storage, read_write> flag: array<u32>;
 @group(0) @binding(4) var<storage, read_write> f31: array<u32>;
 @group(0) @binding(5) var<storage, read_write> f61: array<{w61}>;
-{split}{weigh}
+{split}{access}{weigh}
 var<workgroup> tw: array<{word}, {slots}>;
 
 // Where word `e` of row `o` of the group's words sits in the tile: chunk `{per_row} o + e / {chunk}`, {stride} slots each.
@@ -1326,7 +1420,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     let step = 2u << prm.lp;
     let w0 = g * {l}u;
     // 1: word w0 + lid of each row, as it stands.
-    for (var k = 0u; k < 3u; k = k + 1u) {{ tw[slot_of(k, lid)] = words[k * step + w0 + lid]; }}
+    for (var k = 0u; k < 3u; k = k + 1u) {{ tw[slot_of(k, lid)] = {read}; }}
     workgroupBarrier();
     // 2: carry pass 2 of the previous squaring, as Stage::Carry2 runs it: one invocation a chunk
     // settles the carry out of the previous chunk into this chunk's first words, while it is
@@ -1357,6 +1451,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 ",
         prefix = prefix(w.mode),
         word = w.word,
+        stored = w.stored,
+        access = w.access(),
+        read = w.read("k * step + w0 + lid"),
         carry = w.carry,
         w61 = word61(w.mode),
         split = w.split(),
@@ -1423,8 +1520,9 @@ fn carry2(w: &Words) -> (String, String) {
             "@group(0) @binding(1) var<storage, read_write> words: array<{word}>;
 @group(0) @binding(2) var<storage, read_write> carries: array<{carry}>;
 @group(0) @binding(3) var<storage, read_write> flag: array<u32>;
-{split}",
-            word = w.word,
+{split}{access}",
+            word = w.stored,
+            access = w.access(),
             carry = w.carry,
             split = w.split(),
         ),
@@ -1437,13 +1535,14 @@ fn carry2(w: &Words) -> (String, String) {
     let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
     for (var j = j0; j < j1 && {nonzero}; j = j + 1u) {{
         let sp = {carried};
-        words[j] = sp.d;
+        {store}
         carry = sp.carry;
     }}
     if ({nonzero}) {{ flag[0] = 1u; }}",
             zero = w.zero,
             nonzero = w.nonzero("carry"),
-            carried = w.carried("words[j]", "j"),
+            carried = w.carried(&w.read("j"), "j"),
+            store = w.write_over("sp.d"),
         ),
     )
 }
@@ -1502,15 +1601,14 @@ const _: () = assert!(
 /// another: every invocation turns words of the tile into their CRT value `hi 2^61 + lo` and bit
 /// count (the unweighting and the CRT do not depend on the carry), in place; then one invocation a
 /// chunk runs the chunk's carry through `split`, leaving the digits in the tile; then every
-/// invocation writes the digits out, neighbouring invocations to neighbouring words.
-fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
+/// invocation writes the digits out, neighbouring invocations to neighbouring words. The top bytes of
+/// [`WordWidth::Medium`] words follow, one invocation to four words.
+fn dft3_carry(w: &Words) -> String {
+    let mode = w.mode;
+    let wide = w.width != WordWidth::Narrow;
     let ty61 = word61(mode);
     let emulated = mode == Int64Mode::Emulated;
-    let (decls, _) = if wide {
-        wide_carry1(mode)
-    } else {
-        carry1(mode)
-    };
+    let (decls, _) = if wide { wide_carry1(w) } else { carry1(mode) };
     let l = DFT3_CARRY_WORDS;
     let chunk = CARRY_CHUNK as u32;
     let chunks = 3 * l / chunk;
@@ -1545,6 +1643,29 @@ fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
         ),
         (true, false) => ("splitw", "s61[s] = u64(sp.d);", "i64(s61[s])"),
         (true, true) => ("splitw", "s61[s] = sp.d;", "s61[s]"),
+    };
+    let (store, pack) = match w.width {
+        WordWidth::Medium => {
+            let tops = (0..4).fold("0u".to_string(), |t, q| {
+                let d = get_d.replace("[s]", &format!("[s + {q}u]"));
+                format!("with_top({t}, {d}, {q}u)")
+            });
+            let pack = format!(
+                "
+    if (lid < {fours}u) {{
+        let c = lid / {per_chunk}u;
+        let k = (lid % {per_chunk}u) * 4u;
+        let s = c * {stride}u + k;
+        let j = word_of(c, k, w0, step);
+        if (j < prm.n) {{ words[prm.n + (j >> 2u)] = {tops}; }}
+    }}",
+                fours = chunks * chunk / 4,
+                per_chunk = chunk / 4,
+                stride = chunk + 1,
+            );
+            (format!("words[j] = low_of({get_d});"), pack)
+        }
+        _ => (format!("words[j] = {get_d};"), String::new()),
     };
     let body = format!(
         "    // 1: the CRT value and bit count of every word of the tile, in place.
@@ -1583,8 +1704,8 @@ fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
         let c = x / {chunk}u;
         let s = c * {stride}u + x % {chunk}u;
         let j = word_of(c, x % {chunk}u, w0, step);
-        if (j < prm.n) {{ words[j] = {get_d}; }}
-    }}",
+        if (j < prm.n) {{ {store} }}
+    }}{pack}",
         stride = chunk + 1,
     );
     let mut fill = String::new();
@@ -1647,16 +1768,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     )
 }
 
-/// The declarations and body of [`Stage::Carry1`] for [`WordWidth::Wide`] words: as the narrow one,
-/// with 64-bit words and `splitw`.
-fn wide_carry1(mode: Int64Mode) -> (String, String) {
-    let emulated = mode == Int64Mode::Emulated;
-    let (word, split) = if emulated {
-        ("W", SPLIT_WIDE_WGSL_EMULATED)
-    } else {
-        ("i64", SPLIT_WIDE_WGSL)
-    };
-    let w61 = word61(mode);
+/// The declarations and body of [`Stage::Carry1`] for words of more than 31 bits: as the narrow one,
+/// with 64-bit arithmetic and `splitw`.
+fn wide_carry1(w: &Words) -> (String, String) {
+    let emulated = w.emulated();
+    let w61 = word61(w.mode);
     let (zero, add) = if emulated {
         ("W(0u, 0u)", "wadd(v.lo, carry)")
     } else {
@@ -1666,23 +1782,29 @@ fn wide_carry1(mode: Int64Mode) -> (String, String) {
         format!(
             "@group(0) @binding(1) var<storage, read> f31: array<u32>;
 @group(0) @binding(2) var<storage, read> f61: array<{w61}>;
-@group(0) @binding(3) var<storage, read_write> words: array<{word}>;
-@group(0) @binding(4) var<storage, read_write> carries: array<{word}>;
-{split}"
+@group(0) @binding(3) var<storage, read_write> words: array<{stored}>;
+@group(0) @binding(4) var<storage, read_write> carries: array<{carry}>;
+{split}{access}",
+            stored = w.stored,
+            carry = w.carry,
+            split = w.split(),
+            access = w.access(),
         ),
         format!(
             "    let j0 = i * {CARRY_CHUNK}u;
     let j1 = min(j0 + {CARRY_CHUNK}u, prm.n);
-    var carry = {zero};
+    var carry = {zero};{start}
     for (var j = j0; j < j1; j = j + 1u) {{
         let r31 = shl31(f31[j], unshift(j, 31u, prm.e31));
         let r61 = shl61(f61[j], unshift(j, 61u, prm.e61));
         let v = crt(r31, r61);
         let sp = splitw(v.hi, {add}, bits(j));
-        words[j] = sp.d;
+        {store}
         carry = sp.carry;
     }}
-    carries[i] = carry;"
+    carries[i] = carry;",
+            start = w.write_start(),
+            store = w.write_next("sp.d"),
         ),
     )
 }
@@ -2455,27 +2577,29 @@ fn head(kind: Head, w: &Words) -> String {
     if fused {
         fields.push_str(&format!(
             "
-@group(0) @binding(5) var<storage, read_write> words: array<{word}>;
+@group(0) @binding(5) var<storage, read_write> words: array<{stored}>;
 @group(0) @binding(6) var<storage, read_write> carries: array<{carry}>;
-{split}
+{split}{access}
 // The GF(M31^2) results of the chunk this invocation carries (invocations below {tile_chunks}).
 var<private> keep: array<C31, {CHUNK_POINTS}>;",
-            word = w.word,
+            stored = w.stored,
             carry = w.carry,
             split = w.split(),
+            access = w.access(),
             tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
         ));
     }
     if load {
         fields.push_str(&format!(
             "
-@group(0) @binding(1) var<storage, read> words: array<{word}>;
+@group(0) @binding(1) var<storage, read> words: array<{stored}>;
 @group(0) @binding(2) var<storage, read> carries: array<{carry}>;
 @group(0) @binding(3) var<storage, read_write> flag: array<u32>;
-{split}{weigh}",
-            word = w.word,
+{split}{access}{weigh}",
+            stored = w.stored,
             carry = w.carry,
             split = w.split(),
+            access = w.access(),
             weigh = w.weigh(),
         ));
     }
@@ -2495,7 +2619,8 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
     // Stage::Load would (words 2i and 2i + 1 of point i, as the words stand).
     for (var e = lid; e < {points}u; e = e + {WORKGROUP}u) {{
         let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
-        put{q}(e, C{q}(weigh{q}(words[2u * i], 2u * i), weigh{q}(words[2u * i + 1u], 2u * i + 1u)));
+        {point}
+        put{q}(e, C{q}(weigh{q}(d0, 2u * i), weigh{q}(d1, 2u * i + 1u)));
     }}
     workgroupBarrier();
     // Then carry pass 2 of the previous squaring, as Stage::Carry2 runs it: one invocation per
@@ -2525,7 +2650,8 @@ var<private> keep: array<C31, {CHUNK_POINTS}>;",
                 lcp = CHUNK_POINTS.trailing_zeros(),
                 tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
                 nonzero = w.nonzero("carry"),
-                carried = w.carried("words[j]", "j"),
+                carried = w.carried(&w.read("j"), "j"),
+                point = w.read_point(),
             )
         } else {
             format!(
@@ -2638,7 +2764,7 @@ fn carry1(g: u32, lid: u32) {{
     let hi = (g >> cols) << (lo + m);
     if (lid < {tile_chunks}u) {{
         {chunk}
-        var carry = {zero};{steps}
+        var carry = {zero};{start}{steps}
         carries[j0 / {CARRY_CHUNK}u] = carry;
     }}
 }}
@@ -2657,6 +2783,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 ",
         tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
         chunk = chunk_of("lid"),
+        start = w.write_start(),
         zero = w.zero,
     )
 }
@@ -2672,7 +2799,7 @@ fn carry_steps(w: &Words, r31: impl Fn(u32) -> String) -> String {
     };
     let split = match w.width {
         WordWidth::Narrow => "split",
-        WordWidth::Wide => "splitw",
+        _ => "splitw",
     };
     let mut steps = String::new();
     for k in 0..CARRY_CHUNK as u32 {
@@ -2685,10 +2812,11 @@ fn carry_steps(w: &Words, r31: impl Fn(u32) -> String) -> String {
             let r61 = shl61(get61(e0 + {e}u).{part}, unshift(j, 61u, prm.e61));
             let v = crt(r31, r61);
             let sp = {split}(v.hi, {add}, bits(j));
-            words[j] = sp.d;
+            {store}
             carry = sp.carry;
         }}",
             p31 = r31(e),
+            store = w.write_next("sp.d"),
         ));
     }
     steps
@@ -2736,9 +2864,9 @@ var<workgroup> unsettled: atomic<u32>;{access}",
 @group(0) @binding(2) var<storage, read> tab31: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> data61: array<{p61}>;
 @group(0) @binding(4) var<storage, read> tab61: array<{p61}>;
-@group(0) @binding(5) var<storage, read_write> words: array<{word}>;
+@group(0) @binding(5) var<storage, read_write> words: array<{stored}>;
 @group(0) @binding(6) var<storage, read_write> carries: array<{carry}>;
-{split}
+{split}{access}
 // Tile g as in Stage::Dit, in both fields at once: invocations below {WORKGROUP} in GF(M31^2), the
 // rest in GF(M61^2). Then carry pass 1 of each chunk from both tiles, four invocations a chunk.
 {fns31}{fns61}
@@ -2769,7 +2897,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 }}
 ",
         prefix = prefix(mode),
-        word = w.word,
+        stored = w.stored,
+        access = w.access(),
         carry = w.carry,
         split = w.split(),
         points = 1u32 << TAIL_LOG2B,
@@ -2800,14 +2929,14 @@ var<workgroup> t61: array<u32, {w61n}>;{access}",
     );
     format!(
         "{prefix}{tiles}
-@group(0) @binding(1) var<storage, read> words: array<{word}>;
+@group(0) @binding(1) var<storage, read> words: array<{stored}>;
 @group(0) @binding(2) var<storage, read> carries: array<{carry}>;
 @group(0) @binding(3) var<storage, read_write> flag: array<u32>;
 @group(0) @binding(4) var<storage, read_write> data31: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read> tab31: array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read_write> data61: array<{p61}>;
 @group(0) @binding(7) var<storage, read> tab61: array<{p61}>;
-{split}{weigh}
+{split}{access}{weigh}
 {fns31}{fns61}
 // Tile g as in Stage::DifLoad, in both fields at once: invocations below {WORKGROUP} in GF(M31^2), the
 // rest in GF(M61^2) for the transform; the load and the carry settle serve both.
@@ -2828,8 +2957,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     // fields, as Stage::Load would (words 2i and 2i + 1 of point i, as the words stand).
     for (var e = lid; e < {points}u; e = e + {TWO_FIELD_WORKGROUP}u) {{
         let i = hi + ((e >> lw) << lo) + c0 + (e & ((1u << lw) - 1u));
-        let d0 = words[2u * i];
-        let d1 = words[2u * i + 1u];
+        {point}
         put31(e, C31(weigh31(d0, 2u * i), weigh31(d1, 2u * i + 1u)));
         put61(e, C61(weigh61(d0, 2u * i), weigh61(d1, 2u * i + 1u)));
     }}
@@ -2878,7 +3006,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 }}
 ",
         prefix = prefix(mode),
-        word = w.word,
+        stored = w.stored,
+        access = w.access(),
         carry = w.carry,
         split = w.split(),
         weigh = w.weigh(),
@@ -2886,7 +3015,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         lcp = CHUNK_POINTS.trailing_zeros(),
         tile_chunks = (1u32 << TAIL_LOG2B) / CHUNK_POINTS,
         nonzero = w.nonzero("carry"),
-        carried = w.carried("words[j]", "j"),
+        carried = w.carried(&w.read("j"), "j"),
+        point = w.read_point(),
     )
 }
 
@@ -2927,13 +3057,13 @@ fn parallel_carry(w: &Words) -> String {
     let emulated = w.emulated();
     let (split, digit) = match w.width {
         WordWidth::Narrow => ("split", "i32"),
-        WordWidth::Wide => ("splitw", w.word),
+        _ => ("splitw", w.word),
     };
     // `d0 + c` in the carry's type, and `k + carry`.
     let widen = match (emulated, w.width) {
         (false, WordWidth::Narrow) => "i64(d[I])",
         (true, WordWidth::Narrow) => "wfromi(d[I])",
-        (_, WordWidth::Wide) => "d[I]",
+        _ => "d[I]",
     };
     let (add, plus) = if emulated {
         (format!("wadd({widen}, carry)"), "wadd(k[I], s.carry)")
@@ -3044,14 +3174,20 @@ fn parallel_carry(w: &Words) -> String {
     let certain: String = (1..CARRY_LANES - 1)
         .map(|l| format!(" && t61[3u * (ci * {CARRY_LANES}u + {l}u) + 2u] != 0u"))
         .collect();
-    let store: String = (0..per)
-        .map(|i| {
-            format!(
-                "
-    words[j1 + {i}u] = dd[{i}];"
-            )
-        })
-        .collect();
+    let store: String = match w.width {
+        WordWidth::Medium => {
+            let low: String = (0..per)
+                .map(|i| format!("\n    words[j1 + {i}u] = low_of(dd[{i}]);"))
+                .collect();
+            let tops = (0..per).fold("0u".to_string(), |t, i| {
+                format!("with_top({t}, dd[{i}], {i}u)")
+            });
+            format!("{low}\n    words[prm.n + (j1 >> 2u)] = {tops};")
+        }
+        _ => (0..per)
+            .map(|i| format!("\n    words[j1 + {i}u] = dd[{i}];"))
+            .collect(),
+    };
     format!(
         "
     // Carry pass 1: chunk ci of the tile, words {per} r .. {per} r + {last} of it (see parallel_carry).
@@ -3114,6 +3250,11 @@ fn parallel_carry(w: &Words) -> String {
 }
 
 const _: () = assert!(
+    CARRY_CHUNK as u32 == 4 * CARRY_LANES,
+    "an invocation of parallel_carry writes the top bytes of its four words as one u32"
+);
+
+const _: () = assert!(
     3 * TWO_FIELD_WORKGROUP <= 4 << TAIL_LOG2B,
     "parallel_carry shares three u32 an invocation in the GF(M61^2) tile"
 );
@@ -3142,7 +3283,7 @@ mod tests {
 
     const N: Int64Mode = Int64Mode::Native;
     const NARROW: WordWidth = WordWidth::Narrow;
-    const WIDTHS: [WordWidth; 2] = [WordWidth::Narrow, WordWidth::Wide];
+    const WIDTHS: [WordWidth; 3] = [WordWidth::Narrow, WordWidth::Medium, WordWidth::Wide];
 
     /// Every stage in every word width, once for the stages that do not depend on it.
     fn stages_and_widths() -> Vec<(Stage, WordWidth)> {
@@ -3151,11 +3292,13 @@ mod tests {
             .flat_map(|s| {
                 match s {
                     Stage::Load
+                    | Stage::LoadCarry
                     | Stage::DifLoad
                     | Stage::DifLoad24
                     | Stage::DitCarry
                     | Stage::DitCarry24
                     | Stage::Carry1
+                    | Stage::Dft3Carry
                     | Stage::Carry2 => WIDTHS.to_vec(),
                     _ => vec![NARROW],
                 }
@@ -3974,7 +4117,7 @@ mod tests {
         assert!(chunks <= u64::from(DFT3_CARRY_WORKGROUP));
         for mode in Int64Mode::ALL {
             // The carry reads the tile, not the field vectors, and only split runs word after word.
-            for width in [NARROW, WordWidth::Wide] {
+            for width in WIDTHS {
                 let src = Stage::Dft3Carry.source_rows(mode, width, 3);
                 assert!(src.contains("shl31(s31[s]") && src.contains("shl61(s61[s]"));
                 assert!(!src.contains("f31[j]") && !src.contains("f61[j]"));
@@ -4002,7 +4145,11 @@ mod tests {
         assert!(8 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
         for mode in Int64Mode::ALL {
             let wide = if mode == N { "i64" } else { "W" };
-            for (width, word) in [(NARROW, "i32"), (WordWidth::Wide, wide)] {
+            for (width, word) in [
+                (NARROW, "i32"),
+                (WordWidth::Medium, wide),
+                (WordWidth::Wide, wide),
+            ] {
                 let src = Stage::LoadCarry.source_rows(mode, width, 3);
                 assert!(
                     src.contains(&format!("var<workgroup> tw: array<{word}, {slots}>")),
@@ -4048,6 +4195,9 @@ mod tests {
                 stage.name(),
                 mode.name()
             );
+            let medium = stage.source(mode, WordWidth::Medium);
+            assert_eq!(medium != narrow, word_stage, "{}", stage.name());
+            assert!(medium.contains("words: array<u32>") == word_stage);
             assert!(narrow.contains("words: array<i32>") == word_stage);
             assert!(!narrow.contains("splitw"));
             if matches!(

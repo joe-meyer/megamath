@@ -80,7 +80,7 @@ fn grid(threads: u64) -> (u32, u32) {
 fn source(kind: Kind, mode: Mode, width: WordWidth) -> String {
     let (wt, to61) = match width {
         WordWidth::Narrow => ("i32", "u64(u32(d))"),
-        WordWidth::Wide => ("i64", "u64(d)"),
+        WordWidth::Medium | WordWidth::Wide => ("i64", "u64(d)"),
     };
     let (decls, body) = match kind {
         Kind::Load => (
@@ -295,7 +295,7 @@ fn head_source(mode: Mode, words: Option<WordWidth>) -> String {
     if let Some(width) = words {
         let wt = match width {
             WordWidth::Narrow => "i32",
-            WordWidth::Wide => "i64",
+            WordWidth::Medium | WordWidth::Wide => "i64",
         };
         fields.push_str(&format!(
             "
@@ -321,7 +321,7 @@ fn head_source(mode: Mode, words: Option<WordWidth>) -> String {
                 let cast = match (q, width) {
                     ("31", _) => "u32(V)",
                     (_, WordWidth::Narrow) => "u64(u32(V))",
-                    (_, WordWidth::Wide) => "u64(V)",
+                    (_, WordWidth::Medium | WordWidth::Wide) => "u64(V)",
                 };
                 let (pts, lp) = (
                     CARRY_CHUNK as u32 / 2,
@@ -422,7 +422,7 @@ fn head{q}(g: u32, lid: u32) {{
 fn head_carry_source(mode: Mode, width: WordWidth) -> String {
     let wt = match width {
         WordWidth::Narrow => "i32",
-        WordWidth::Wide => "i64",
+        WordWidth::Medium | WordWidth::Wide => "i64",
     };
     let skip = match mode {
         Mode::Memory => "",
@@ -614,7 +614,13 @@ fn build(gpu: &Gpu, t: &Ibdwt, mode: Mode) -> (Vec<Step>, Vec<Step>) {
             .write_buffer(&b, 0, &vec![0u8; bytes.max(16) as usize]);
         b
     };
-    let words = buf("words", t.word_width().bytes() * n);
+    // The stand-ins store five-byte words in eight.
+    let word_bytes = if t.word_width() == WordWidth::Narrow {
+        4
+    } else {
+        8
+    };
+    let words = buf("words", word_bytes * n);
     let f31 = buf("f31", 8 * points);
     let f61 = buf("f61", 16 * points);
     // The powers, then the tails' table (`kernel::mersenne::tail_twiddles`).
@@ -1024,6 +1030,7 @@ fn main() {
             t.log2_points(),
             match t.word_width() {
                 WordWidth::Narrow => "",
+                WordWidth::Medium => ", 5-byte words",
                 WordWidth::Wide => ", 64-bit words",
             }
         );
