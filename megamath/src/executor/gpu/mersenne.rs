@@ -33,15 +33,16 @@
 //! so one GF(M61^2) vector fits one 128 MiB storage binding; checked up to 2^24 words, see
 //! `tests/mersenne_engine.rs`). A length takes `p` up to [`crate::arith::mersenne::max_exponent`].
 //! Words of up to 31 bits are stored as `i32`, wider ones (up to
-//! [`crate::arith::mersenne::max_bits`], 34 to 44 bits) as 64-bit integers ([`WordWidth`]), so an
+//! [`crate::arith::mersenne::max_bits`], 34 to 44 bits) in five bytes up to 40 bits and in eight
+//! beyond, which only transforms of under 2^11 words use ([`crate::arith::mersenne::WordWidth`]), so an
 //! exponent that needs them runs at half the length 31-bit words would need: from 130.0 to 144.7
 //! million, for example, at 2^22 words instead of 2^23.
 //!
 //! Device memory is about 32.5 bytes a word in all (words 4, the two field vectors 4 and 8, the four
 //! twiddle tables 2 + 2 + 4 + 4 = 12, staging 4, the carries 0.5; the second head pass's tables, where
-//! there is one, add at most 1.5), 40.5 with wide words; the
+//! there is one, add at most 1.5), 34.5 with five-byte words; the
 //! Gerbicz-Li state of [`MersenneEngine::enable_check_async`] adds about 24 bytes a word (three word
-//! vectors and a second pair of field vectors), 36 with wide words. [`prp3_checked_async`] runs the
+//! vectors and a second pair of field vectors), 27 with five-byte words. [`prp3_checked_async`] runs the
 //! probable-prime test under that check.
 //!
 //! The stages do their 64-bit arithmetic with `SHADER_INT64` where the device has it and with pairs of
@@ -52,7 +53,7 @@
 use super::compute::Program;
 use super::{Gpu, guarded};
 use crate::arith::gfq::{Complex, M31, M61};
-use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, WordWidth, crt_inverse};
+use crate::arith::mersenne::{CARRY_CHUNK, Ibdwt, crt_inverse};
 use crate::kernel::Int64Mode;
 use crate::kernel::mersenne::{
     DERIVE_POWERS_MIN_LOG2M, DFT3_CARRY_WORDS, DIT_CARRY24_BYTES, PARAM_BYTES, Stage, TAIL_LOG2B,
@@ -1372,29 +1373,14 @@ impl MersenneEngine {
         self.t.word_width().bytes() * self.t.n() as u64
     }
 
-    /// Balanced words in the GPU's layout: `i32` or `i64`, little-endian.
+    /// Balanced words in the GPU's layout ([`WordWidth::encode`]).
     fn encode(&self, words: &[i64]) -> Vec<u8> {
-        match self.t.word_width() {
-            // Balanced narrow words have at most 31 bits, so the cast is exact.
-            WordWidth::Narrow => words
-                .iter()
-                .flat_map(|&w| (w as i32).to_le_bytes())
-                .collect(),
-            WordWidth::Wide => words.iter().flat_map(|&w| w.to_le_bytes()).collect(),
-        }
+        self.t.word_width().encode(words)
     }
 
     /// [`MersenneEngine::encode`] undone, from the `u32`s read back.
     fn decode(&self, raw: &[u32]) -> Vec<i64> {
-        match self.t.word_width() {
-            WordWidth::Narrow => raw.iter().map(|&w| i64::from(w as i32)).collect(),
-            WordWidth::Wide => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[lo, hi]| (u64::from(lo) | (u64::from(hi) << 32)) as i64)
-                .collect(),
-        }
+        self.t.word_width().decode(raw)
     }
 
     /// An error unless `words` are `n` balanced words of this transform.

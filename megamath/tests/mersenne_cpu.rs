@@ -170,7 +170,7 @@ fn a_product_of_extreme_words_is_exact_at_the_most_bits_a_word() {
     let wide = [2u32, 3, 8, 9, 12, 15, 17].map(|l| (mersenne::max_exponent(l) as u32, l));
     for (p, log2n) in narrow.into_iter().chain(wide) {
         let t = Ibdwt::with_log2n(p, log2n).unwrap();
-        if t.word_width() == WordWidth::Wide {
+        if t.word_width() != WordWidth::Narrow {
             let most = (0..t.n()).map(|j| t.bits(j)).max();
             assert_eq!(most, Some(mersenne::max_bits(log2n)), "p {p}");
         }
@@ -258,19 +258,19 @@ fn lengths_follow_the_rules() {
     let t = Ibdwt::new(140_000_023).unwrap();
     assert_eq!(
         (t.log2n(), t.word_width()),
-        (22, WordWidth::Wide),
+        (22, WordWidth::Medium),
         "33.4 bits a word"
     );
     let t = Ibdwt::new(142_606_336).unwrap();
     assert_eq!(
         (t.log2n(), t.word_width()),
-        (22, WordWidth::Wide),
+        (22, WordWidth::Medium),
         "34 bits a word"
     );
     let t = Ibdwt::new(144_703_488).unwrap();
     assert_eq!(
         (t.log2n(), t.word_width()),
-        (22, WordWidth::Wide),
+        (22, WordWidth::Medium),
         "34.5 bits a word"
     );
     assert_eq!(Ibdwt::new(144_703_489).unwrap().log2n(), 23);
@@ -663,4 +663,43 @@ fn the_three_row_exponents_keep_start_in_a_u32() {
     for log2n in mersenne::log2n_range(1) {
         assert!(mersenne::max_exponent(log2n) < 1 << 32, "log2n {log2n}");
     }
+}
+
+#[test]
+fn every_word_width_encodes_and_decodes_its_extreme_words() {
+    for (width, bits) in [
+        (WordWidth::Narrow, 31u32),
+        (WordWidth::Medium, 40),
+        (WordWidth::Wide, 44),
+    ] {
+        let half = 1i64 << (bits - 1);
+        let words = [
+            -half,
+            half - 1,
+            0,
+            -1,
+            1,
+            1 << 30,
+            (1 << 30) - 1,
+            -(1 << 30),
+        ];
+        let raw = width.encode(&words);
+        assert_eq!(raw.len() as u64, width.bytes() * words.len() as u64);
+        let raw: Vec<u32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b))
+            .collect();
+        assert_eq!(width.decode(&raw), words, "{width:?}");
+    }
+    let low_half_top_bit = [1i64 << 31, -(1i64 << 31), (1 << 32) - 1, -(1 << 32)];
+    let raw = WordWidth::Medium.encode(&low_half_top_bit);
+    let raw: Vec<u32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect();
+    assert_eq!(WordWidth::Medium.decode(&raw), low_half_top_bit);
 }

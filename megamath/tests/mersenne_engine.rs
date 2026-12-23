@@ -46,7 +46,7 @@ fn one_and_three_rows() -> [Ibdwt; 4] {
     ];
     assert!(all[0].log2n() >= 12 && all[1].log2n() >= 12);
     assert_eq!(all[2].word_width(), WordWidth::Narrow);
-    assert_eq!(all[3].word_width(), WordWidth::Wide);
+    assert_eq!(all[3].word_width(), WordWidth::Medium);
     all
 }
 
@@ -323,7 +323,7 @@ fn the_two_field_first_pass_matches_the_cpu_twin() {
     let mut rng = XorShift64::new(211);
     for (p, width) in [
         (60_000_011u32, WordWidth::Narrow),
-        (72_000_007, WordWidth::Wide),
+        (72_000_007, WordWidth::Medium),
     ] {
         let t = Ibdwt::new(p).unwrap();
         assert_eq!((t.log2n(), t.word_width()), (21, width), "M{p}");
@@ -377,9 +377,9 @@ fn the_default_limit_passes_match_the_cpu_twin() {
     let mut rng = XorShift64::new(113);
     for (p, log2n, width, times) in [
         (216_091u32, 13, WordWidth::Narrow, 300u64),
-        (159_743, 12, WordWidth::Wide, 300),
+        (159_743, 12, WordWidth::Medium, 300),
         (6_000_001, 18, WordWidth::Narrow, 4),
-        (9_000_001, 18, WordWidth::Wide, 4),
+        (9_000_001, 18, WordWidth::Medium, 4),
     ] {
         let t = Ibdwt::new(p).unwrap();
         assert_eq!((t.log2n(), t.word_width()), (log2n, width), "M{p}");
@@ -777,15 +777,17 @@ fn the_packed_head_passes_match_the_unpacked_transform_word_for_word() {
 }
 
 /// As [`the_packed_tail_matches_the_unpacked_transform_word_for_word`], with wide words (more than 31
-/// bits, stored as 64-bit integers) in the same shapes: 2^5 words of 40 bits (M1279) and 2^7 of 35
-/// (M4423), and at the largest exponent their length takes (`max_exponent`), 2^2 words of 44 bits
-/// (p 176), and 2^12, 2^15, 2^17 and 2^18 words of 39.5, 38, 37 and 36.5 bits on average.
+/// bits, stored in five bytes, or in eight from 41 bits) in the same shapes: 2^5 words of 40 bits
+/// (M1279) and 2^7 of 35 (M4423), and at the largest exponent their length takes (`max_exponent`),
+/// 2^2 words of 44 bits (p 176), 2^10 of 40.5 (p 41472), and 2^12, 2^15, 2^17 and 2^18 words of 39.5, 38, 37 and 36.5 bits on average.
 #[test]
 fn the_packed_engine_with_wide_words_matches_the_unpacked_transform_word_for_word() {
     packed_matches_unpacked(
         "packed wide words against unpacked",
         67,
-        &[176, 1279, 4423, 161_792, 1_245_184, 4_849_664, 9_568_256],
+        &[
+            176, 1279, 4423, 41_472, 161_792, 1_245_184, 4_849_664, 9_568_256,
+        ],
     );
 }
 
@@ -1138,7 +1140,7 @@ fn large_lengths_match_the_cpu_twin() {
             start.elapsed()
         );
         drop(engine);
-        let emulated = (width == WordWidth::Wide).then(|| {
+        let emulated = (width != WordWidth::Narrow).then(|| {
             let mut e = pollster::block_on(MersenneEngine::with_ibdwt_in_async(
                 &gpu,
                 t.clone(),
@@ -1308,8 +1310,9 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
     // (p, rows, log2n): both shapes, narrow and wide words, a few chunks to millions, p near the
     // largest the 3 * 2^22 words take (427,819,008: 3 p + 2 is the largest value the emulated start
     // divides, below 2^31).
-    let cases: [(u32, u32, u32); 14] = [
+    let cases: [(u32, u32, u32); 15] = [
         (127, 3, 2),
+        (31_000, 3, 8),
         (521, 3, 4),
         (4001, 3, 5),
         (4423, 3, 6),
@@ -1329,7 +1332,11 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
         let (n, width) = (t.n(), t.word_width());
         let chunks = n.div_ceil(CARRY_CHUNK);
         // Words as the host makes them: random with carries, all at the top, and balanced.
-        let cap = if width == WordWidth::Narrow { 30 } else { 50 };
+        let cap = match width {
+            WordWidth::Narrow => 30,
+            WordWidth::Medium => 39,
+            WordWidth::Wide => 50,
+        };
         let big = |j: usize| 1i64 << (t.bits(j) + 6).min(cap);
         let random: Vec<i64> = (0..n)
             .map(|j| (rng.next_u64() % (2 * big(j) as u64)) as i64 - big(j))
@@ -1371,10 +1378,7 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                 let (words, f31, f61) =
                     (buffer(wbytes), buffer(4 * n as u64), buffer(8 * n as u64));
                 let (out, carries, flag) = (buffer(wbytes), buffer(8 * chunks as u64), buffer(4));
-                let encoded: Vec<u8> = match width {
-                    WordWidth::Narrow => x.iter().flat_map(|&w| (w as i32).to_le_bytes()).collect(),
-                    WordWidth::Wide => x.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                };
+                let encoded = width.encode(&x);
                 gpu.queue.write_buffer(&words, 0, &encoded);
                 let on = |stage| (stage, mode, width, rows);
                 // One invocation a word of a row at three rows (the 3-point DFT is in Load).
@@ -1479,15 +1483,7 @@ fn the_word_stages_match_the_cpu_twin_at_three_rows() {
                     chunks as u64,
                 );
                 let raw = read_buffer(&gpu, &out, wbytes);
-                let got: Vec<i64> = match width {
-                    WordWidth::Narrow => raw.iter().map(|&w| i64::from(w as i32)).collect(),
-                    WordWidth::Wide => raw
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&[lo, hi]| (u64::from(lo) | (u64::from(hi) << 32)) as i64)
-                        .collect(),
-                };
+                let got = width.decode(&raw);
                 let flagged = read_buffer(&gpu, &flag, 4)[0] != 0;
                 if rows == 3 && (1u64 << log2n) >= 256 {
                     // Dft3Carry, the two stages in one pass, from the same field values.

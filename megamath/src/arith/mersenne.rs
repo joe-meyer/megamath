@@ -130,7 +130,7 @@ pub fn max_exponent_with(rows: u32, log2n: u32) -> u64 {
 /// The most bits a word has at length `2^log2n` ([`max_exponent`]'s words): from 44 at 4 words down
 /// to 34 at 2^24. Panics as [`max_exponent`] does.
 ///
-/// Words of more than 31 bits are stored as 64-bit integers on the GPU ([`WordWidth::Wide`]); the CPU
+/// Words of more than 31 bits are stored in five or eight bytes on the GPU ([`WordWidth`]); the CPU
 /// twin always uses `i64`.
 pub fn max_bits(log2n: u32) -> u32 {
     max_exponent(log2n).div_ceil(1 << log2n) as u32
@@ -147,7 +147,11 @@ pub fn max_bits_with(rows: u32, log2n: u32) -> u32 {
 pub enum WordWidth {
     /// `i32` words: every word has at most 31 bits.
     Narrow,
-    /// 64-bit words (`i64`, or a pair of `u32` in the emulated form): some word has 32 bits or more.
+    /// Five-byte words: some word has 32 bits or more and none has more than 40. The low 32 bits of
+    /// the `n` words come first, as `u32`s, then their top bytes, four words to a `u32`
+    /// ([`WordWidth::encode`]).
+    Medium,
+    /// 64-bit words (`i64`, or a pair of `u32` in the emulated form): some word has 41 bits or more.
     Wide,
 }
 
@@ -156,7 +160,48 @@ impl WordWidth {
     pub fn bytes(self) -> u64 {
         match self {
             WordWidth::Narrow => 4,
+            WordWidth::Medium => 5,
             WordWidth::Wide => 8,
+        }
+    }
+
+    /// The GPU's layout of balanced `words`, little-endian. Each must fit the width, and
+    /// [`WordWidth::Medium`] needs a multiple of four of them, as every transform length is.
+    pub fn encode(self, words: &[i64]) -> Vec<u8> {
+        match self {
+            WordWidth::Narrow => words
+                .iter()
+                .flat_map(|&w| (w as i32).to_le_bytes())
+                .collect(),
+            WordWidth::Medium => {
+                assert!(words.len().is_multiple_of(4), "{} words", words.len());
+                let low = words.iter().flat_map(|&w| (w as u32).to_le_bytes());
+                low.chain(words.iter().map(|&w| (w >> 32) as u8)).collect()
+            }
+            WordWidth::Wide => words.iter().flat_map(|&w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// [`WordWidth::encode`] undone, from the `u32`s read back.
+    pub fn decode(self, raw: &[u32]) -> Vec<i64> {
+        match self {
+            WordWidth::Narrow => raw.iter().map(|&w| i64::from(w as i32)).collect(),
+            WordWidth::Medium => {
+                let (low, tops) = raw.split_at(raw.len() / 5 * 4);
+                low.iter()
+                    .enumerate()
+                    .map(|(j, &lo)| {
+                        let top = (tops[j / 4] >> (8 * (j % 4))) as u8 as i8;
+                        (i64::from(top) << 32) | i64::from(lo)
+                    })
+                    .collect()
+            }
+            WordWidth::Wide => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[lo, hi]| (u64::from(lo) | (u64::from(hi) << 32)) as i64)
+                .collect(),
         }
     }
 }
@@ -311,13 +356,12 @@ impl Ibdwt {
         (self.rows as usize) << self.log2n
     }
 
-    /// How the GPU stores this transform's words: [`WordWidth::Wide`] when some word has more than 31
-    /// bits.
+    /// How the GPU stores this transform's words: the narrowest [`WordWidth`] its longest word fits.
     pub fn word_width(&self) -> WordWidth {
-        if u64::from(self.p).div_ceil(self.n() as u64) > 31 {
-            WordWidth::Wide
-        } else {
-            WordWidth::Narrow
+        match u64::from(self.p).div_ceil(self.n() as u64) {
+            0..=31 => WordWidth::Narrow,
+            32..=40 => WordWidth::Medium,
+            _ => WordWidth::Wide,
         }
     }
 
