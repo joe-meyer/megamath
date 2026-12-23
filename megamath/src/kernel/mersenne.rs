@@ -34,7 +34,7 @@ pub const TAIL_WORKGROUP: u32 = 1 << (TAIL_LOG2B - 3);
 
 /// The workgroup tile holds `2^TAIL_LOG2B` points: 1,024 GF(M61^2) points are 16 KiB, the default
 /// `max_compute_workgroup_storage_size`, so every adapter can run a stage with one tile
-/// ([`Stage::DitCarry24`] has two, [`TWO_FIELD_TILE_BYTES`]). The tails pair blocks, so a
+/// ([`Stage::DifLoad24`] and [`Stage::DitCarry24`] have two, [`TWO_FIELD_TILE_BYTES`]). The tails pair blocks, so a
 /// tail block is half that ([`tail_log2b`]).
 pub const TAIL_LOG2B: u32 = 10;
 
@@ -48,19 +48,46 @@ pub fn tail_log2b(log2m: u32) -> u32 {
     }
 }
 
+/// The powers of `a` a tail's radix-8 butterfly multiplies its outputs 1 to 7 by (forward), or its
+/// inputs 1 to 7 (inverse): `a^(4, 2, 6, 1, 5, 3, 7)`.
+pub const TAIL_POWERS: [usize; 7] = [4, 2, 6, 1, 5, 3, 7];
+
 /// The twiddle tables every stage binds, for a transform of `2^log2m` points: the powers `w^t`,
 /// `t < 2^(log2m - 1)` (`powers`, the table [`crate::arith::mersenne::twiddles_of`] makes), then the
-/// tails' compact table, `w^(i 2^(log2m - b))` for `i < 2^(b - 1)`, `b = tail_log2b(log2m)`: every
-/// twiddle a tail's butterfly stages use, in the order they use them.
-pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32) -> Vec<T> {
+/// tails' table of `2^b` entries, `b = tail_log2b(log2m)`. A tail's radix-8 pass whose top stage is
+/// `S` (`S = b, b - 3, ...` while `S >= 4`; the inverse runs the same passes upwards) multiplies its
+/// group `j < 2^(S - 3)` by `a^k` for each `k` of [`TAIL_POWERS`], `a = w^(j 2^(log2m - S))`; power `m`
+/// of group `j` is entry `2^b - 2^S + m 2^(S - 3) + j`, so neighbouring invocations (neighbouring `j`)
+/// read neighbouring entries, each pass's entries follow the next one's, and the entries before the
+/// last pass's are unused. `neg` negates an entry: past the half turn, `w^(t + 2^(log2m - 1)) = -w^t`,
+/// stored with its sign.
+pub fn tail_twiddles<T: Copy>(powers: &[T], log2m: u32, neg: impl Fn(T) -> T) -> Vec<T> {
     let b = tail_log2b(log2m);
+    let half = powers.len();
     assert_eq!(
-        powers.len(),
+        half,
         1 << (log2m - 1),
         "the powers of a 2^{log2m}-point transform"
     );
+    let pow = |e: usize| {
+        if e < half {
+            powers[e]
+        } else {
+            neg(powers[e - half])
+        }
+    };
     let mut out = powers.to_vec();
-    out.extend((0..1usize << (b - 1)).map(|i| powers[i << (log2m - b)]));
+    out.resize(half + (1 << b), powers[0]);
+    let mut s = b;
+    while s >= 4 {
+        let q8 = 1usize << (s - 3);
+        for (m, &k) in TAIL_POWERS.iter().enumerate() {
+            for j in 0..q8 {
+                out[half + (1 << b) - (1 << s) + m * q8 + j] = pow(k * (j << (log2m - s)));
+            }
+        }
+        s -= 3;
+    }
     out
 }
 
@@ -220,7 +247,11 @@ fn cmul61(a: C61, b: C61) -> C61 {
     let k = lmul61(a.re + a.im, b.re + b.im);
     return C61(red61(lsub2m61(rr, ii)), red61(lsub4m61(k, rr + ii)));
 }
-fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
+// a^2 = (re + im)(re - im) + 2 re im i, with unreduced operands: re + im and re + M - im are below
+// 2 M, as is 2 re, so every product's operands are below 2^62 (see mul61), and mul61 reduces. The
+// values are the same as with reduced sums and a doubling rotation, with no reductions before the
+// products.
+fn csq61(a: C61) -> C61 { return C61(mul61(ladd61(a.re, a.im), lsubm61(a.re, a.im)), mul61(ladd61(a.re, a.re), a.im)); }
 // Products by the twiddles the tails reach without a table, with no field products: a i = -im + re i
 // and a (-i) = im - re i (the fourth roots (0, 1) and (0, M - 1)); a r and a r^-1 for the eighth root
 // r = 2^k (1 + i), r^-1 = 2^k (1 - i), k = 15 in GF(M31^2) and 30 in GF(M61^2) (r^2 = 2^(2k + 1) i
@@ -289,7 +320,7 @@ fn pairmul{q}(a: C{q}, c: C{q}, ay: C{q}, cy: C{q}, w: C{q}) -> Pair{q} {{
 /// it; `log2n` is `log2` of the words in a row, as `Ibdwt::log2n`.
 const ENGINE_WGSL: &str = "
 const ROWS: u32 = 1u;
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, rounds: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: i64, lo: i64 }
@@ -405,7 +436,7 @@ fn cmul61(a: C61, b: C61) -> C61 {
     let k = lmul61(wadd(a.re, a.im), wadd(b.re, b.im));
     return C61(red61(lsub2m61(rr, ii)), red61(lsub4m61(k, wadd(rr, ii))));
 }
-fn csq61(a: C61) -> C61 { return C61(mul61(add61(a.re, a.im), sub61(a.re, a.im)), shl61(mul61(a.re, a.im), 1u)); }
+fn csq61(a: C61) -> C61 { return C61(mul61(ladd61(a.re, a.im), lsubm61(a.re, a.im)), mul61(ladd61(a.re, a.re), a.im)); }
 fn cmuli31(a: C31) -> C31 { return C31(sub31(0u, a.im), a.re); }
 fn cmulni31(a: C31) -> C31 { return C31(a.im, sub31(0u, a.re)); }
 fn cmulr31(a: C31) -> C31 { return C31(shl31(sub31(a.re, a.im), 15u), shl31(add31(a.re, a.im), 15u)); }
@@ -644,7 +675,7 @@ fn dit4_61(p0: C61, bb: C61, cc: C61, dd: C61, neg: bool) -> Q61 {
 /// `ENGINE_WGSL` for [`Int64Mode::Emulated`]: `HL` and the carry are signed `W`.
 const ENGINE_WGSL_EMULATED: &str = "
 const ROWS: u32 = 1u;
-struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, pad1: u32, derive: u32 }
+struct P { count: u32, n: u32, log2n: u32, log2h: u32, p: u32, e31: u32, e61: u32, crt_inv: u32, m: u32, lp: u32, rounds: u32, derive: u32 }
 @group(0) @binding(0) var<uniform> prm: P;
 
 struct HL { hi: W, lo: W }
@@ -789,6 +820,16 @@ pub enum Stage {
     /// Words to both fields, weighted: word `j` to element `j` of each vector (point `j / 2`, its real
     /// part for even `j`, imaginary for odd). `count = n`. Bindings: `words` (read), `f31`, `f61`.
     Load,
+    /// [`Stage::Load`] of three rows of at least [`DFT3_CARRY_WORDS`] words each, with the previous
+    /// squaring's [`Stage::Carry2`] folded in, as [`Stage::DifLoad`] folds it for one row: a workgroup
+    /// takes that many words of each row at the same place into workgroup memory, one invocation per
+    /// chunk of them settles the carry out of the previous chunk into the chunk's first words, as
+    /// `Carry2` would (setting the flag if it runs past the chunk), and then each invocation weighs its
+    /// column's three words and runs the forward 3-point DFT across them, as `Load` would. It neither
+    /// writes the settled words back nor clears the carries: the [`Stage::Dft3Carry`] that ends the
+    /// squaring overwrites both. Grid and parameters as `Dft3Carry`. Bindings: `words` (read),
+    /// `carries` (read), `flag`, `f31`, `f61`.
+    LoadCarry,
     /// One pass of the forward transform of `m = 2^lp` points before the tail ([`head_passes`]), in
     /// workgroup memory: the `m` decimation-in-frequency stages of half-size `2^(lo + m - 1)` down to
     /// `2^lo` only combine points that agree outside index bits `lo..lo + m`, so each workgroup loads a
@@ -852,9 +893,9 @@ pub enum Stage {
     /// [`Stage::DitCarry24`] and the transform has enough tiles to fill the GPU.
     DitCarry,
     /// [`Stage::DitCarry`] with both tiles in workgroup memory at once
-    /// ([`TWO_FIELD_TILE_BYTES`], 24 KiB) and [`TWO_FIELD_WORKGROUP`] (512) invocations, half in each
-    /// field, so the two fields' passes run in parallel, then carry pass 1 on all of them, four a
-    /// chunk. Needs those device limits, above WebGPU's defaults. Grid, parameters and bindings as
+    /// ([`DIT_CARRY24_BYTES`], 24 KiB and 4 bytes) and [`TWO_FIELD_WORKGROUP`] (512) invocations,
+    /// half in each field, so the two fields' passes run in parallel, then carry pass 1 on all of
+    /// them, four a chunk. Needs those device limits, above WebGPU's defaults. Grid, parameters and bindings as
     /// `DitCarry`.
     DitCarry24,
     /// The inverse 3-point DFT across the three rows of a transform of `3 * 2^lp` points
@@ -880,8 +921,9 @@ pub enum Stage {
 impl Stage {
     /// Every stage: those one squaring uses, in the order it first uses them, then the two only a
     /// multiply uses.
-    pub const ALL: [Stage; 14] = [
+    pub const ALL: [Stage; 15] = [
         Stage::Load,
+        Stage::LoadCarry,
         Stage::DifLoad,
         Stage::DifLoad24,
         Stage::Dif,
@@ -901,6 +943,7 @@ impl Stage {
     pub fn name(self) -> &'static str {
         match self {
             Stage::Load => "mersenne load",
+            Stage::LoadCarry => "mersenne load carry",
             Stage::Dif => "mersenne dif",
             Stage::DifLoad => "mersenne dif load",
             Stage::DifLoad24 => "mersenne dif load 24k",
@@ -931,6 +974,7 @@ impl Stage {
                 | Stage::DitCarry
                 | Stage::DitCarry24
                 | Stage::Dft3Carry
+                | Stage::LoadCarry
                 | Stage::Tail
                 | Stage::TailFwd
                 | Stage::TailMul
@@ -941,6 +985,7 @@ impl Stage {
     pub fn bindings(self) -> &'static [&'static str] {
         match self {
             Stage::Load => &["words", "f31", "f61"],
+            Stage::LoadCarry => &["words", "carries", "flag", "f31", "f61"],
             Stage::Dif | Stage::Dit => &["data31", "tab31", "data61", "tab61"],
             Stage::DifLoad | Stage::DifLoad24 => &[
                 "words", "carries", "flag", "data31", "tab31", "data61", "tab61",
@@ -997,8 +1042,9 @@ impl Stage {
                     word = forms.word,
                     weigh = forms.weigh(),
                 ),
-                load_body(mode),
+                load_body(mode, "words[j]"),
             ),
+            Stage::LoadCarry => return load_carry(&forms),
             Stage::Carry2 => carry2(&forms),
             Stage::Dft3 => dft3(mode),
             Stage::Carry1 if wide => wide_carry1(mode),
@@ -1201,7 +1247,9 @@ fn residue61(d: W) -> W {
 /// This is the body of [`Stage::Load`]: one invocation a column word `w < 2 R`, loading the word of
 /// each row, weighing it and writing the three outputs. With one row it is the plain
 /// `f[i] = weigh(words[i], i)`, one invocation a word.
-fn load_body(mode: Int64Mode) -> String {
+///
+/// `word` is the WGSL expression for the stored word of row `k` at `j` (`words[j]` for `Load`).
+fn load_body(mode: Int64Mode, word: &str) -> String {
     let ty61 = if mode == Int64Mode::Emulated {
         "W"
     } else {
@@ -1239,10 +1287,83 @@ fn load_body(mode: Int64Mode) -> String {
     var x61: array<{ty61}, 3>;
     for (var k = 0u; k < 3u; k = k + 1u) {{
         let j = k * step + i;
-        let d = words[j];
+        let d = {word};
         x31[k] = weigh31(d, j);
         x61[k] = weigh61(d, j);
     }}{sums}",
+    )
+}
+
+/// [`Stage::LoadCarry`]: [`DFT3_CARRY_WORDS`] words of each row into workgroup memory, carry pass 2
+/// of their chunks there (one invocation a chunk, as [`Stage::Carry2`] runs it), then
+/// [`load_body`] from the tile. Each chunk of 16 words sits in 17 slots, as in [`Stage::Dft3Carry`], so
+/// the chunk invocations, a chunk apart, fall in different banks.
+fn load_carry(w: &Words) -> String {
+    let l = DFT3_CARRY_WORDS;
+    let chunk = CARRY_CHUNK as u32;
+    let per_row = l / chunk;
+    let chunks = 3 * per_row;
+    let stride = chunk + 1;
+    let body = load_body(w.mode, "tw[slot_of(k, lid)]");
+    format!(
+        "{prefix}
+@group(0) @binding(1) var<storage, read> words: array<{word}>;
+@group(0) @binding(2) var<storage, read> carries: array<{carry}>;
+@group(0) @binding(3) var<storage, read_write> flag: array<u32>;
+@group(0) @binding(4) var<storage, read_write> f31: array<u32>;
+@group(0) @binding(5) var<storage, read_write> f61: array<{w61}>;
+{split}{weigh}
+var<workgroup> tw: array<{word}, {slots}>;
+
+// Where word `e` of row `o` of the group's words sits in the tile: chunk `{per_row} o + e / {chunk}`, {stride} slots each.
+fn slot_of(o: u32, e: u32) -> u32 {{ return (o * {per_row}u + e / {chunk}u) * {stride}u + e % {chunk}u; }}
+
+@compute @workgroup_size({DFT3_CARRY_WORKGROUP})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {{
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= prm.count) {{ return; }}
+    let step = 2u << prm.lp;
+    let w0 = g * {l}u;
+    // 1: word w0 + lid of each row, as it stands.
+    for (var k = 0u; k < 3u; k = k + 1u) {{ tw[slot_of(k, lid)] = words[k * step + w0 + lid]; }}
+    workgroupBarrier();
+    // 2: carry pass 2 of the previous squaring, as Stage::Carry2 runs it: one invocation a chunk
+    // settles the carry out of the previous chunk into this chunk's first words, while it is
+    // nonzero; the flag is set if it runs past the chunk. Each chunk's slots belong to its
+    // invocation alone. The settled words are not written back: the next Dft3Carry overwrites them.
+    if (lid < {chunks}u) {{
+        let o = lid / {per_row}u;
+        let e0 = (lid % {per_row}u) * {chunk}u;
+        let j0 = o * step + w0 + e0;
+        let all = (prm.n + {chunk}u - 1u) / {chunk}u;
+        var carry = carries[(j0 / {chunk}u + all - 1u) % all];
+        for (var k = 0u; k < {chunk}u && {nonzero}; k = k + 1u) {{
+            let s = slot_of(o, e0 + k);
+            let j = j0 + k;
+            let sp = {carried};
+            tw[s] = sp.d;
+            carry = sp.carry;
+        }}
+        if ({nonzero}) {{ flag[0] = 1u; }}
+    }}
+    workgroupBarrier();
+    // 3: the load of column word i from the tile, as Stage::Load.
+    {{
+    let i = w0 + lid;
+{body}
+    }}
+}}
+",
+        prefix = prefix(w.mode),
+        word = w.word,
+        carry = w.carry,
+        w61 = word61(w.mode),
+        split = w.split(),
+        weigh = w.weigh(),
+        slots = chunks * stride,
+        nonzero = w.nonzero("carry"),
+        carried = w.carried("tw[s]", "j"),
     )
 }
 
@@ -1366,13 +1487,26 @@ pub const DFT3_CARRY_WORDS: u32 = 256;
 /// the DFT and, of those, one a chunk of the `3 * DFT3_CARRY_WORDS` words it holds (48) for the carry.
 pub const DFT3_CARRY_WORKGROUP: u32 = 256;
 
+const _: () = assert!(
+    DFT3_CARRY_WORKGROUP == DFT3_CARRY_WORDS
+        && 3 * DFT3_CARRY_WORDS / CARRY_CHUNK as u32 <= DFT3_CARRY_WORKGROUP,
+    "Stage::LoadCarry has one invocation a column word, and one a chunk for carry pass 2"
+);
+
 /// [`Stage::Dft3Carry`]: the inverse 3-point DFT ([`dft3`]) of [`DFT3_CARRY_WORDS`] words of each
 /// row at the same place, into workgroup memory, and carry pass 1 ([`carry1`] or [`wide_carry1`]) of
 /// each chunk of them from there. Each chunk of 16 words sits in 17 slots (one spare, so the
 /// invocations, a chunk apart, fall in different banks).
+///
+/// Carry pass 1 runs in three steps, so that only what depends on the carry runs one word after
+/// another: every invocation turns words of the tile into their CRT value `hi 2^61 + lo` and bit
+/// count (the unweighting and the CRT do not depend on the carry), in place; then one invocation a
+/// chunk runs the chunk's carry through `split`, leaving the digits in the tile; then every
+/// invocation writes the digits out, neighbouring invocations to neighbouring words.
 fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
     let ty61 = word61(mode);
-    let (decls, body) = if wide {
+    let emulated = mode == Int64Mode::Emulated;
+    let (decls, _) = if wide {
         wide_carry1(mode)
     } else {
         carry1(mode)
@@ -1381,9 +1515,78 @@ fn dft3_carry(mode: Int64Mode, wide: bool) -> String {
     let chunk = CARRY_CHUNK as u32;
     let chunks = 3 * l / chunk;
     let slots = chunks * (chunk + 1);
-    let body = body
-        .replace("f31[j]", "s31[lj0 + j - j0]")
-        .replace("f61[j]", "s61[lj0 + j - j0]");
+    // |hi| < 2^30 (see `crt`), so it keeps its value as an i32 in the GF(M31) slot; lo goes in the
+    // GF(M61) slot, which holds 64 bits.
+    let (zero, put_hi, get_hi, put_lo, get_lo, add) = if emulated {
+        (
+            "W(0u, 0u)",
+            "bitcast<u32>(bitcast<i32>(v.hi.x))",
+            "wfromi(bitcast<i32>(s31[s]))",
+            "v.lo",
+            "s61[s]",
+            "wadd(lo, carry)",
+        )
+    } else {
+        (
+            "i64(0)",
+            "bitcast<u32>(i32(v.hi))",
+            "i64(bitcast<i32>(s31[s]))",
+            "u64(v.lo)",
+            "i64(s61[s])",
+            "lo + carry",
+        )
+    };
+    // The digit: an i32 (narrow words) into the GF(M31) slot, a 64-bit one (wide) into the GF(M61) slot.
+    let (split, put_d, get_d) = match (wide, emulated) {
+        (false, _) => (
+            "split",
+            "s31[s] = bitcast<u32>(sp.d);",
+            "bitcast<i32>(s31[s])",
+        ),
+        (true, false) => ("splitw", "s61[s] = u64(sp.d);", "i64(s61[s])"),
+        (true, true) => ("splitw", "s61[s] = sp.d;", "s61[s]"),
+    };
+    let body = format!(
+        "    // 1: the CRT value and bit count of every word of the tile, in place.
+    for (var x = lid; x < {chunks}u * {chunk}u; x = x + {DFT3_CARRY_WORKGROUP}u) {{
+        let c = x / {chunk}u;
+        let s = c * {stride}u + x % {chunk}u;
+        let j = word_of(c, x % {chunk}u, w0, step);
+        if (j < prm.n) {{
+            let r31 = shl31(s31[s], unshift(j, 31u, prm.e31));
+            let r61 = shl61(s61[s], unshift(j, 61u, prm.e61));
+            let v = crt(r31, r61);
+            s31[s] = {put_hi};
+            s61[s] = {put_lo};
+            sb[s] = bits(j);
+        }}
+    }}
+    workgroupBarrier();
+    // 2: each chunk's carry, word after word; the digits replace the values.
+    if (lid < {chunks}u) {{
+        let i = word_of(lid, 0u, w0, step) / {chunk}u;
+        var carry = {zero};
+        for (var k = 0u; k < {chunk}u; k = k + 1u) {{
+            let s = lid * {stride}u + k;
+            if (word_of(lid, k, w0, step) < prm.n) {{
+                let lo = {get_lo};
+                let sp = {split}({get_hi}, {add}, sb[s]);
+                {put_d}
+                carry = sp.carry;
+            }}
+        }}
+        carries[i] = carry;
+    }}
+    workgroupBarrier();
+    // 3: the digits out.
+    for (var x = lid; x < {chunks}u * {chunk}u; x = x + {DFT3_CARRY_WORKGROUP}u) {{
+        let c = x / {chunk}u;
+        let s = c * {stride}u + x % {chunk}u;
+        let j = word_of(c, x % {chunk}u, w0, step);
+        if (j < prm.n) {{ words[j] = {get_d}; }}
+    }}",
+        stride = chunk + 1,
+    );
     let mut fill = String::new();
     for q in ["31", "61"] {
         fill.push_str(&format!(
@@ -1418,6 +1621,9 @@ var<workgroup> s61: array<{ty61}, {slots}>;
 
 // Where word `e` of row `o` of the group's words sits in the tile: chunk `16 o + e / 16`, 17 slots each.
 fn slot_of(o: u32, e: u32) -> u32 {{ return (o * {per_row}u + (e >> 4u)) * {stride}u + (e & 15u); }}
+// The word at offset `k` of the tile's chunk `c` (row `c / 16`) of the group whose words start at `w0`.
+fn word_of(c: u32, k: u32, w0: u32, step: u32) -> u32 {{ return (c / {per_row}u) * step + w0 + (c % {per_row}u) * {CARRY_CHUNK}u + k; }}
+var<workgroup> sb: array<u32, {slots}>;
 {fill}
 @compute @workgroup_size({DFT3_CARRY_WORKGROUP})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
@@ -1432,12 +1638,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         dft3_tile_61(w0 + e, e);
     }}
     workgroupBarrier();
-    if (lid < {chunks}u) {{
-        let o = lid / {per_row}u;
-        let lj0 = lid * {stride}u;
-        let i = (o * step + w0 + (lid % {per_row}u) * {CARRY_CHUNK}u) / {CARRY_CHUNK}u;
 {body}
-    }}
 }}
 ",
         prefix = prefix(mode),
@@ -1523,16 +1724,10 @@ fn tail(middle: Middle, mode: Int64Mode) -> String {
 @group(0) @binding({b1}) var<storage, read> fwd{q}: array<{word}>;
 @group(0) @binding({b2}) var<storage, read> inv{q}: array<{word}>;
 
-// Entry i of the inverse table's compact tail part (`ftw{q}`).
+// Entry i of the inverse table's tail part (`ftw{q}`).
 fn itw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
     return ld{q}(inv{q}[t]);
-}}
-// `itw{q}` entry t for any t < b: v^(t + b/2) = -v^t.
-fn itwn{q}(t: u32, b: u32) -> C{q} {{
-    let h = b / 2u;
-    let w = itw{q}(t & (h - 1u));
-    return csel{q}(w, cneg{q}(w), t >= h);
 }}",
                     b1 = b0 + 1,
                     b2 = b0 + 2
@@ -1605,8 +1800,9 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
     // forward stages', reused). The three are one radix-8 butterfly, the forward one mirrored: with
     // a = v^j (v the inverse root of stage s + 2, `itw` entry j 2^(lb - s - 2)), point m of the eight
     // at i0 + m q8 (q8 = 2^(s - 1)) is first multiplied by a^(0, 4, 2, 6, 1, 5, 3, 7)[m], then `dit8`
-    // runs the stages with -i and r^-1 (`cmulni`, `cmulnr`). a^k may lie past the table's half turn
-    // (`itwn`). Stages 1, 2 and 3 have j = 0, no products at all.
+    // runs the stages with -i and r^-1 (`cmulni`, `cmulnr`). the seven a^k are entries b - 2^(s + 2) +
+    // m q8 + j of the tail table (`tail_twiddles`), signs included. Stages 1, 2 and 3 have j = 0, no
+    // products at all.
     s = 1u;
     if (lb % 3u == 1u) {{
         for (var k = lid; k < size / 2u; k = k + {TAIL_WORKGROUP}u) {{
@@ -1659,15 +1855,14 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
                 let kk = k & (b / 8u - 1u);
                 let j = kk & (q8 - 1u);
                 let i0 = ((k >> (lb - 3u)) << lb) + ((kk >> (s - 1u)) << (s + 2u)) + j;
-                let t = j << (lb - s - 2u);
                 let o = dit8_{q}(get{q}(i0),
-                                lcmul{q}(get{q}(i0 + q8), itwn{q}(4u * t, b)),
-                                lcmul{q}(get{q}(i0 + 2u * q8), itwn{q}(2u * t, b)),
-                                lcmul{q}(get{q}(i0 + 3u * q8), itwn{q}(6u * t, b)),
-                                lcmul{q}(get{q}(i0 + 4u * q8), itwn{q}(t, b)),
-                                lcmul{q}(get{q}(i0 + 5u * q8), itwn{q}(5u * t, b)),
-                                lcmul{q}(get{q}(i0 + 6u * q8), itwn{q}(3u * t, b)),
-                                lcmul{q}(get{q}(i0 + 7u * q8), itwn{q}(7u * t, b)));
+                                lcmul{q}(get{q}(i0 + q8), itw{q}(b - (4u << s) + j)),
+                                lcmul{q}(get{q}(i0 + 2u * q8), itw{q}(b - (4u << s) + 1u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 3u * q8), itw{q}(b - (4u << s) + 2u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 4u * q8), itw{q}(b - (4u << s) + 3u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 5u * q8), itw{q}(b - (4u << s) + 4u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 6u * q8), itw{q}(b - (4u << s) + 5u * q8 + j)),
+                                lcmul{q}(get{q}(i0 + 7u * q8), itw{q}(b - (4u << s) + 6u * q8 + j)));
                 put{q}(i0, o.p0);
                 put{q}(i0 + q8, o.p1);
                 put{q}(i0 + 2u * q8, o.p2);
@@ -1688,18 +1883,12 @@ fn other_at{q}(e: u32, ga: u32, gb: u32, lb: u32) -> C{q} {{
             "
 {decls}
 
-// Entry i of the compact tail part of the forward table, after its 2^(lp - 1) powers (see
-// `tail_twiddles`): w^(i 2^(lp - lb)). Stage s's twiddle w^(j 2^(lp - s)) is entry j 2^(lb - s): a
-// few KiB read densely, where the powers' own entries lie 2^(lp - s) apart, a cache line each.
+// Entry i of the tail part of the forward table, after its 2^(lp - 1) powers (see
+// `tail_twiddles`): the radix-8 pass with top stage S multiplies group j by power m of its a at entry
+// b - 2^S + m 2^(S - 3) + j, sign included, so a warp reads neighbouring entries of a few KiB.
 fn ftw{q}(i: u32) -> C{q} {{
     let t = (1u << (prm.lp - 1u)) + i;
     return ld{q}(fwd{q}[t]);
-}}
-// `ftw{q}` entry t for any t < b: w^(t + b/2) = -w^t.
-fn ftwn{q}(t: u32, b: u32) -> C{q} {{
-    let h = b / 2u;
-    let w = ftw{q}(t & (h - 1u));
-    return csel{q}(w, cneg{q}(w), t >= h);
 }}
 
 // The pointwise twiddle of row `row` of three (ROWS): c^row times the row's table entry, a real constant
@@ -1762,7 +1951,8 @@ fn tail{q}(gw: u32, lid: u32) {{
     // butterfly with only r, i and i r (`dif8`), then output m times a^(0, 4, 2, 6, 1, 5, 3, 7)[m]:
     // seven products for eight points and three stages, where radix 4 takes nine (three for four
     // points and two stages), and a full tile's nine stages in three passes, barriers and tile round
-    // trips where radix 4 takes five. a^k = w^(k j) may lie past the table's half turn (`ftwn`). Stages 3, 2 and 1 have j = 0, no products at all. When 3 does not divide lb, the
+    // trips where radix 4 takes five. The seven a^k are entries b - 2^s + m q8 + j of the
+    // tail table (`tail_twiddles`), signs included. Stages 3, 2 and 1 have j = 0, no products at all. When 3 does not divide lb, the
     // last stage or two are the radix-4 (stages 2 and 1) or radix-2 (stage 1) steps below.
     var s = lb;
     for (; s >= 3u; s = s - 3u) {{
@@ -1789,15 +1979,14 @@ fn tail{q}(gw: u32, lid: u32) {{
                 let o = dif8_{q}(get{q}(i0), get{q}(i0 + q8), get{q}(i0 + 2u * q8), get{q}(i0 + 3u * q8),
                                 get{q}(i0 + 4u * q8), get{q}(i0 + 5u * q8), get{q}(i0 + 6u * q8),
                                 get{q}(i0 + 7u * q8));
-                let t = j << (lb - s);
                 put{q}(i0, o.p0);
-                put{q}(i0 + q8, lcmul{q}(o.p1, ftwn{q}(4u * t, b)));
-                put{q}(i0 + 2u * q8, lcmul{q}(o.p2, ftwn{q}(2u * t, b)));
-                put{q}(i0 + 3u * q8, lcmul{q}(o.p3, ftwn{q}(6u * t, b)));
-                put{q}(i0 + 4u * q8, lcmul{q}(o.p4, ftwn{q}(t, b)));
-                put{q}(i0 + 5u * q8, lcmul{q}(o.p5, ftwn{q}(5u * t, b)));
-                put{q}(i0 + 6u * q8, lcmul{q}(o.p6, ftwn{q}(3u * t, b)));
-                put{q}(i0 + 7u * q8, lcmul{q}(o.p7, ftwn{q}(7u * t, b)));
+                put{q}(i0 + q8, lcmul{q}(o.p1, ftw{q}(b - (1u << s) + j)));
+                put{q}(i0 + 2u * q8, lcmul{q}(o.p2, ftw{q}(b - (1u << s) + 1u * q8 + j)));
+                put{q}(i0 + 3u * q8, lcmul{q}(o.p3, ftw{q}(b - (1u << s) + 2u * q8 + j)));
+                put{q}(i0 + 4u * q8, lcmul{q}(o.p4, ftw{q}(b - (1u << s) + 3u * q8 + j)));
+                put{q}(i0 + 5u * q8, lcmul{q}(o.p5, ftw{q}(b - (1u << s) + 4u * q8 + j)));
+                put{q}(i0 + 6u * q8, lcmul{q}(o.p6, ftw{q}(b - (1u << s) + 5u * q8 + j)));
+                put{q}(i0 + 7u * q8, lcmul{q}(o.p7, ftw{q}(b - (1u << s) + 6u * q8 + j)));
             }}
         }}
         workgroupBarrier();
@@ -2508,9 +2697,13 @@ fn carry_steps(w: &Words, r31: impl Fn(u32) -> String) -> String {
 /// Invocations of [`Stage::DitCarry24`]: [`WORKGROUP`] in each field.
 pub const TWO_FIELD_WORKGROUP: u32 = 2 * WORKGROUP;
 
-/// Workgroup memory of [`Stage::DitCarry24`]: a tile of `2^TAIL_LOG2B` points in each field, 8
-/// bytes a GF(M31^2) point and 16 a GF(M61^2) point.
+/// Workgroup memory of both fields' tiles, [`Stage::DifLoad24`]'s: a tile of `2^TAIL_LOG2B` points in
+/// each field, 8 bytes a GF(M31^2) point and 16 a GF(M61^2) point.
 pub const TWO_FIELD_TILE_BYTES: u32 = 24 << TAIL_LOG2B;
+
+/// Workgroup memory of [`Stage::DitCarry24`]: [`TWO_FIELD_TILE_BYTES`] and a `u32` counter, which
+/// lets a workgroup whose carries all settle by speculation skip the rounds that settle the rest.
+pub const DIT_CARRY24_BYTES: u32 = TWO_FIELD_TILE_BYTES + 4;
 
 /// [`Stage::DitCarry24`]: [`Stage::DitCarry`] with both fields' tiles in workgroup memory at once,
 /// so both passes run in parallel, half the invocations in each field.
@@ -2521,7 +2714,9 @@ fn dit_carry24(w: &Words) -> String {
     let tiles = format!(
         "
 var<workgroup> t31: array<u32, {w31}>;
-var<workgroup> t61: array<u32, {w61}>;{access}",
+var<workgroup> t61: array<u32, {w61}>;
+// The invocations of the carry whose speculation did not settle their carry (see parallel_carry).
+var<workgroup> unsettled: atomic<u32>;{access}",
         w31 = 2u32 << TAIL_LOG2B,
         w61 = 4u32 << TAIL_LOG2B,
         access = tile_access(mode, "t31", "t61"),
@@ -2568,6 +2763,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             put31(e, ld31(data31[i]));
         }}
     }}
+    if (lid == 0u) {{ atomicStore(&unsettled, 0u); }}
     workgroupBarrier();
     {run}{carry1}
 }}
@@ -2710,6 +2906,22 @@ const CARRY_LANES: u32 = 4;
 /// `CARRY_LANES` rounds, the invocations of each chunk in turn take the carry left by the one before
 /// (in `t31`, free once the tiles are read), re-split only `d0 + c`, and pass the carry on; the last
 /// stores it in `carries`. The words are written at the end, all invocations at once.
+///
+/// The rounds are the costly part that is left: a chain of `CARRY_CHUNK` re-splits, one invocation
+/// of a chunk at a time. But an invocation's carry out hardly depends on its carry in, whose weight
+/// shrinks by `2^b` a word. The carry out is a nondecreasing function of the carry
+/// in (each re-split's carry is `floor((x + 2^(b - 1)) / 2^b)`, and each step adds it to `k`), and
+/// every carry in is below `B = 2^62` in size (as above; with `±B` in its place every term still
+/// fits an `i64`). So each invocation also runs its words' chain from a carry of `-B` and of `B`: when
+/// the two carries out agree, its carry out is the same for every carry in it can get, and equals the
+/// one from a zero carry, which it shares in `t61`. When that holds for every invocation of a chunk
+/// but its first and last (the first's carry in is zero, and nothing depends on the last's carry
+/// out), each invocation takes the carry out of the one before as its carry in, exactly, and runs its
+/// chain once, all at the same time. A chunk where it does not hold runs the rounds, and only then
+/// does the workgroup wait for them (`unsettled`). At 31 bits a word or more that is rare: the two
+/// chains' carries are within 2 of each other after two words, and their ends differ about once in
+/// `2^60` invocations. With few bits a word it is common, slower but as exact. A nonzero
+/// `prm.rounds` (a test hook) sends every chunk through the rounds.
 fn parallel_carry(w: &Words) -> String {
     let per = CARRY_CHUNK as u32 / CARRY_LANES;
     let emulated = w.emulated();
@@ -2751,7 +2963,8 @@ fn parallel_carry(w: &Words) -> String {
         let r31 = shl31(get31(e1 + {pt}u).{part}, unshift(j, 31u, prm.e31));
         let r61 = shl61(get61(e1 + {pt}u).{part}, unshift(j, 61u, prm.e61));
         let v = crt(r31, r61);
-        let s = {split}(v.hi, v.lo, bits(j));
+        nb[{i}] = bits(j);
+        let s = {split}(v.hi, v.lo, nb[{i}]);
         d[{i}] = s.d;
         k[{i}] = s.carry;
     }}"
@@ -2759,8 +2972,8 @@ fn parallel_carry(w: &Words) -> String {
         fix.push_str(&format!(
             "
             {{
-                let s = {split}({zero}, {add}, bits(j1 + {i}u));
-                d[{i}] = s.d;
+                let s = {split}({zero}, {add}, nb[{i}]);
+                dd[{i}] = s.d;
                 carry = {plus};
             }}",
             zero = w.zero,
@@ -2768,11 +2981,74 @@ fn parallel_carry(w: &Words) -> String {
             plus = plus.replace('I', &i.to_string()),
         ));
     }
+    // The chain of re-splits from carry `cin`, its carry out into `out`, and its digits into `dd`
+    // when `digits`.
+    let chain = |cin: &str, out: &str, digits: bool| -> String {
+        let mut c = format!(
+            "
+    {{
+        var carry = {cin};"
+        );
+        for i in 0..per {
+            c.push_str(&format!(
+                "
+        {{
+            let s = {split}({zero}, {add}, nb[{i}]);{put}
+            carry = {plus};
+        }}",
+                zero = w.zero,
+                add = add.replace('I', &i.to_string()),
+                plus = plus.replace('I', &i.to_string()),
+                put = if digits {
+                    format!(" dd[{i}] = s.d;")
+                } else {
+                    String::new()
+                },
+            ));
+        }
+        c.push_str(&format!(
+            "
+        {out} = carry;
+    }}"
+        ));
+        c
+    };
+    // `B` and `-B` in the carry's type; equality; a carry as two u32 at `t61[q]` and back.
+    let (big, minus_big, same, share, take) = if emulated {
+        (
+            "W(0u, 0x40000000u)",
+            "W(0u, 0xc0000000u)",
+            "hi_out.x == lo_out.x && hi_out.y == lo_out.y",
+            "t61[q] = out0.x; t61[q + 1u] = out0.y;",
+            "W(t61[q], t61[q + 1u])",
+        )
+    } else {
+        (
+            "(i64(1) << 62u)",
+            "-(i64(1) << 62u)",
+            "hi_out == lo_out",
+            "t61[q] = u32(u64(out0)); t61[q + 1u] = u32(u64(out0) >> 32u);",
+            "i64(u64(t61[q]) | (u64(t61[q + 1u]) << 32u))",
+        )
+    };
+    let speculate = format!(
+        "
+    var out0: {carry_t};
+    var lo_out: {carry_t};
+    var hi_out: {carry_t};{c0}{cm}{cp}",
+        carry_t = w.carry,
+        c0 = chain(w.zero, "out0", false),
+        cm = chain(minus_big, "lo_out", false),
+        cp = chain(big, "hi_out", false),
+    );
+    let certain: String = (1..CARRY_LANES - 1)
+        .map(|l| format!(" && t61[3u * (ci * {CARRY_LANES}u + {l}u) + 2u] != 0u"))
+        .collect();
     let store: String = (0..per)
         .map(|i| {
             format!(
                 "
-    words[j1 + {i}u] = d[{i}];"
+    words[j1 + {i}u] = dd[{i}];"
             )
         })
         .collect();
@@ -2785,10 +3061,37 @@ fn parallel_carry(w: &Words) -> String {
     let e1 = e0 + {pts_per}u * r;
     let j1 = j0 + {per}u * r;
     var d: array<{digit}, {per}>;
-    var k: array<{carry_t}, {per}>;{first}
+    var k: array<{carry_t}, {per}>;
+    var nb: array<u32, {per}>;
+    var dd: array<{digit}, {per}>;{first}
+    // The carry out from a zero carry in, and from -B and B (see parallel_carry); `unsettled` counts
+    // the middle invocations whose two carries out differ.{speculate}
+    let settled = {same};
+    if (!settled && r > 0u && r < {lanes_last}u) {{ atomicAdd(&unsettled, 1u); }}
+    // The tiles are read: t61 takes each invocation's carry out and whether it is settled.
     workgroupBarrier();
+    {{
+        let q = 3u * lid;
+        {share}
+        t61[q + 2u] = select(0u, 1u, settled);
+    }}
+    let rounds = workgroupUniformLoad(&unsettled) != 0u || prm.rounds != 0u;
+    let sure = prm.rounds == 0u{certain};
+    if (sure) {{
+        var cin = {zero};
+        if (r > 0u) {{
+            let q = 3u * (lid - 1u);
+            cin = {take};
+        }}
+        var cout: {carry_t};{fin}
+        if (r == {lanes_last}u) {{
+            carries[j0 / {CARRY_CHUNK}u] = cout;
+        }}
+    }}
+    // The chunks whose carries the speculation did not settle: the rounds, when there are any.
+    if (rounds) {{
     for (var turn = 0u; turn < {CARRY_LANES}u; turn = turn + 1u) {{
-        if (r == turn) {{
+        if (!sure && r == turn) {{
             var carry = {zero};
             if (r > 0u) {{ {unstash} }}{fix}
             if (r == {lanes_last}u) {{
@@ -2798,6 +3101,7 @@ fn parallel_carry(w: &Words) -> String {
             }}
         }}
         workgroupBarrier();
+    }}
     }}{store}",
         last = per - 1,
         pts_per = per / 2,
@@ -2805,8 +3109,14 @@ fn parallel_carry(w: &Words) -> String {
         chunk = chunk_of("ci"),
         carry_t = w.carry,
         zero = w.zero,
+        fin = chain("cin", "cout", true),
     )
 }
+
+const _: () = assert!(
+    3 * TWO_FIELD_WORKGROUP <= 4 << TAIL_LOG2B,
+    "parallel_carry shares three u32 an invocation in the GF(M61^2) tile"
+);
 
 const _: () = assert!(
     (CARRY_CHUNK as u32).is_multiple_of(2 * CARRY_LANES)
@@ -2904,6 +3214,14 @@ mod tests {
             let ii = lmul61(a.1, b.1);
             let k = lmul61(ladd(a.0, a.1), ladd(b.0, b.1));
             combine(rr, ii, k)
+        }
+        /// `csq61`: `a` reduced; the products' operands unreduced sums.
+        pub fn csq(a: C) -> C {
+            assert!(a.0 < M && a.1 < M);
+            (
+                mul61(ladd(a.0, a.1), lsubm(a.0, a.1)),
+                mul61(ladd(a.0, a.0), a.1),
+            )
         }
         fn ladd(a: u64, b: u64) -> u64 {
             add(a, b)
@@ -3284,6 +3602,19 @@ mod tests {
         }
     }
 
+    /// `csq61`, its products' operands left as unreduced sums, against the exact square, over the
+    /// extremes and pseudo-random reduced values.
+    #[test]
+    fn the_complex_square_with_unreduced_operands_is_exact() {
+        let vals = reduced_values();
+        for &a0 in &vals {
+            for &a1 in &vals {
+                let a = (a0, a1);
+                assert_eq!(lazy::csq(a), cmul(a, a), "{a:?}");
+            }
+        }
+    }
+
     #[test]
     fn mul61_takes_a_below_2_63_when_b_is_below_2_61() {
         let m = lazy::M;
@@ -3463,54 +3794,78 @@ mod tests {
         assert!(!mul.contains("= pairsq31("));
     }
 
-    /// The tails' twiddle `w^(j 2^(lp - s))` of stage `s` (`j < 2^(s - 1)`) is at
-    /// `2^(lp - 1) + j 2^(b - s)` in the tables [`tail_twiddles`] makes, at every length, with the
-    /// powers before it unchanged.
+    /// Power `m` of group `j` of the tails' radix-8 pass with top stage `S` is `w^(k j 2^(lp - S))`,
+    /// `k` = [`TAIL_POWERS`]`[m]`, at `2^(lp - 1) + 2^b - 2^S + m 2^(S - 3) + j` in the tables
+    /// [`tail_twiddles`] makes, past the half turn with its sign, at every length, with the powers
+    /// before it unchanged. Entries are exponents of `w` here; `neg` adds the half turn.
     #[test]
-    fn the_tail_twiddles_are_the_powers_each_tail_stage_uses() {
+    fn the_tail_twiddles_are_the_powers_each_tail_pass_uses() {
         for lp in 1..=23u32 {
-            let powers: Vec<u32> = (0..1u32 << (lp - 1)).collect();
-            let table = tail_twiddles(&powers, lp);
+            let half = 1usize << (lp - 1);
+            let powers: Vec<usize> = (0..half).collect();
+            let table = tail_twiddles(&powers, lp, |e| e + half);
             let b = tail_log2b(lp);
-            assert_eq!(table.len(), powers.len() + (1 << (b - 1)), "lp {lp}");
-            assert_eq!(table[..powers.len()], powers[..], "lp {lp}");
-            for s in 1..=b {
-                for j in 0..1u32 << (s - 1) {
-                    let t = (1usize << (lp - 1)) + ((j as usize) << (b - s));
-                    assert_eq!(table[t], j << (lp - s), "lp {lp} s {s} j {j}");
+            assert_eq!(table.len(), half + (1 << b), "lp {lp}");
+            assert_eq!(table[..half], powers[..], "lp {lp}");
+            let mut s = b;
+            while s >= 4 {
+                let q8 = 1usize << (s - 3);
+                for (m, &k) in TAIL_POWERS.iter().enumerate() {
+                    for j in 0..q8 {
+                        let at = half + (1 << b) - (1 << s) + m * q8 + j;
+                        assert_eq!(table[at], k * (j << (lp - s)), "lp {lp} s {s} m {m} j {j}");
+                    }
                 }
+                s -= 3;
             }
         }
     }
 
-    /// The tails multiply by stages 1 to 3's twiddles without field products: in the compact part
-    /// of the tables ([`tail_twiddles`]), entry 0 is 1, entry `2^(b - 2)` is `i` in the forward table
-    /// and `-i` in the inverse one, and entry `2^(b - 3)` is `r = 2^k (1 + i)` and `r^-1 =
-    /// 2^k (1 - i)` (`k` = 15 in GF(M31^2), 30 in GF(M61^2)). Checked from 4 to 2^14 points, at 2^18
-    /// and at the largest, 2^23: the roots are one generator squared down, so `w^(2^(lp - 2))` and
-    /// `w^(2^(lp - 3))` are the same roots at every `lp`.
+    /// The tails multiply by stages 1 to 3's twiddles without field products: in the powers,
+    /// `w^(2^(lp - 2))` is `i` in the forward table and `-i` in the inverse one, and `w^(2^(lp - 3))`
+    /// is `r = 2^k (1 + i)` and `r^-1 = 2^k (1 - i)` (`k` = 15 in GF(M31^2), 30 in GF(M61^2)). Checked
+    /// from 8 to 2^14 points, at 2^18 and at the largest, 2^23: the roots are one generator squared
+    /// down, so these are the same roots at every `lp`. And the tail table's entries past the half turn
+    /// are the negated powers.
     #[test]
     fn the_tails_cheap_twiddles_are_one_i_and_r() {
         use crate::arith::gfq::{M31, M61};
         use crate::arith::mersenne::twiddles_of;
         for f in [M31, M61] {
-            for lp in (2..=14).chain([18, 23]) {
+            let m = f.m();
+            let neg = |(re, im): (u64, u64)| ((m - re) % m, (m - im) % m);
+            for lp in (3..=14).chain([18, 23]) {
                 let t = twiddles_of(f, lp);
+                let (fwd, inv) = (&t.forward, &t.inverse);
+                assert_eq!((fwd[0], inv[0]), ((1, 0), (1, 0)), "lp {lp}");
+                let q = 1usize << (lp - 2);
+                assert_eq!(fwd[q], (0, 1), "M{} lp {lp}: i", f.q());
+                assert_eq!(inv[q], (0, m - 1), "M{} lp {lp}: -i", f.q());
+                // r = 2^k (1 + i), k = 15 or 30: the rotation `cmulr` and `cmulnr` use.
+                let e = 1usize << (lp - 3);
+                let k = 1u64 << (f.q() / 2);
+                assert_eq!(fwd[e], (k, k), "M{} lp {lp}: r", f.q());
+                assert_eq!(inv[e], (k, m - k), "M{} lp {lp}: r^-1", f.q());
+                assert_eq!(neg(fwd[q]), inv[q], "M{} lp {lp}: neg i", f.q());
                 let b = tail_log2b(lp);
-                let (fwd, inv) = (tail_twiddles(&t.forward, lp), tail_twiddles(&t.inverse, lp));
-                let at = |i: usize| (1usize << (lp - 1)) + i;
-                assert_eq!((fwd[at(0)], inv[at(0)]), ((1, 0), (1, 0)), "lp {lp}");
-                if b >= 2 {
-                    let q = 1usize << (b - 2);
-                    assert_eq!(fwd[at(q)], (0, 1), "M{} lp {lp}: i", f.q());
-                    assert_eq!(inv[at(q)], (0, f.m() - 1), "M{} lp {lp}: -i", f.q());
-                }
-                if b >= 3 {
-                    // r = 2^k (1 + i), k = 15 or 30: the rotation `cmulr` and `cmulnr` use.
-                    let e = 1usize << (b - 3);
-                    let k = 1u64 << (f.q() / 2);
-                    assert_eq!(fwd[at(e)], (k, k), "M{} lp {lp}: r", f.q());
-                    assert_eq!(inv[at(e)], (k, f.m() - k), "M{} lp {lp}: r^-1", f.q());
+                if b >= 4 {
+                    // The top pass's last entry, power k = 7 of group j = 2^(b - 3) - 1: past the
+                    // half turn from 2^5 points, so the negated power there.
+                    let table = tail_twiddles(fwd, lp, neg);
+                    let e = 7 * (((1usize << (b - 3)) - 1) << (lp - b));
+                    let half = 1usize << (lp - 1);
+                    let want = if e >= half {
+                        neg(fwd[e - half])
+                    } else {
+                        fwd[e]
+                    };
+                    let at = half + (1 << b) - (1 << (b - 3)) - 1;
+                    assert_eq!(
+                        table[at],
+                        want,
+                        "M{} lp {lp}: the top pass's last entry",
+                        f.q()
+                    );
                 }
             }
         }
@@ -3552,18 +3907,22 @@ mod tests {
     #[test]
     fn the_two_field_pass_declares_exactly_its_workgroup_memory() {
         assert_eq!(TWO_FIELD_TILE_BYTES, 24 * 1024);
+        assert_eq!(DIT_CARRY24_BYTES, 24 * 1024 + 4);
         for mode in [Int64Mode::Native, Int64Mode::Emulated] {
             let src = Stage::DitCarry24.source(mode, NARROW);
             let declared: u32 = src
                 .lines()
                 .filter(|l| l.starts_with("var<workgroup>"))
                 .map(|l| {
+                    if l.ends_with(": atomic<u32>;") {
+                        return 4;
+                    }
                     let n = l.rsplit(", ").next().unwrap().trim_end_matches(">;");
                     assert!(l.contains("array<u32, "), "{l}");
                     4 * n.parse::<u32>().unwrap()
                 })
                 .sum();
-            assert_eq!(declared, TWO_FIELD_TILE_BYTES, "{mode:?}");
+            assert_eq!(declared, DIT_CARRY24_BYTES, "{mode:?}");
             assert!(src.contains(&format!("@workgroup_size({TWO_FIELD_WORKGROUP})")));
         }
     }
@@ -3605,19 +3964,21 @@ mod tests {
 
     #[test]
     fn the_dft3_carry_tile_fits_the_default_workgroup_memory() {
-        // 3 DFT3_CARRY_WORDS words a field, in chunks of CARRY_CHUNK words with one spare slot each.
+        // 3 DFT3_CARRY_WORDS words a field, in chunks of CARRY_CHUNK words with one spare slot each:
+        // 4 bytes a slot of s31, 8 of s61 and 4 of the bit counts.
         let chunks = 3 * u64::from(DFT3_CARRY_WORDS) / CARRY_CHUNK as u64;
         let slots = chunks * (CARRY_CHUNK as u64 + 1);
         assert!(
-            12 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size)
+            16 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size)
         );
         assert!(chunks <= u64::from(DFT3_CARRY_WORKGROUP));
         for mode in Int64Mode::ALL {
-            // The carry reads the tile, not the field vectors (its text comes from Carry1's).
+            // The carry reads the tile, not the field vectors, and only split runs word after word.
             for width in [NARROW, WordWidth::Wide] {
                 let src = Stage::Dft3Carry.source_rows(mode, width, 3);
-                assert!(src.contains("s31[lj0 + j - j0]") && src.contains("s61[lj0 + j - j0]"));
+                assert!(src.contains("shl31(s31[s]") && src.contains("shl61(s61[s]"));
                 assert!(!src.contains("f31[j]") && !src.contains("f61[j]"));
+                assert!(src.contains("sb[s] = bits(j);") && src.contains("words[j] = "));
             }
             let src = Stage::Dft3Carry.source_rows(mode, NARROW, 3);
             assert!(
@@ -3634,6 +3995,31 @@ mod tests {
     }
 
     #[test]
+    fn the_load_carry_tile_fits_the_default_workgroup_memory() {
+        // 3 DFT3_CARRY_WORDS words, in chunks of CARRY_CHUNK words with one spare slot each, of at
+        // most 8 bytes.
+        let slots = 3 * u64::from(DFT3_CARRY_WORDS) / CARRY_CHUNK as u64 * (CARRY_CHUNK as u64 + 1);
+        assert!(8 * slots <= u64::from(wgpu::Limits::default().max_compute_workgroup_storage_size));
+        for mode in Int64Mode::ALL {
+            let wide = if mode == N { "i64" } else { "W" };
+            for (width, word) in [(NARROW, "i32"), (WordWidth::Wide, wide)] {
+                let src = Stage::LoadCarry.source_rows(mode, width, 3);
+                assert!(
+                    src.contains(&format!("var<workgroup> tw: array<{word}, {slots}>")),
+                    "{}",
+                    mode.name()
+                );
+                // The load reads the tile, not the words, after carry pass 2.
+                assert!(
+                    src.contains("let d = tw[slot_of(k, lid)];")
+                        && !src.contains("let d = words[j];")
+                );
+                assert!(src.contains(&format!("@workgroup_size({DFT3_CARRY_WORKGROUP})")));
+            }
+        }
+    }
+
+    #[test]
     fn only_the_word_stages_depend_on_the_word_width() {
         for (stage, mode) in Stage::ALL
             .into_iter()
@@ -3646,6 +4032,7 @@ mod tests {
             let word_stage = matches!(
                 stage,
                 Stage::Load
+                    | Stage::LoadCarry
                     | Stage::DifLoad
                     | Stage::DifLoad24
                     | Stage::DitCarry
@@ -3671,6 +4058,7 @@ mod tests {
                     | Stage::DitCarry24
                     | Stage::Carry1
                     | Stage::Dft3Carry
+                    | Stage::LoadCarry
                     | Stage::Carry2
             ) {
                 assert!(wide.contains("splitw"));

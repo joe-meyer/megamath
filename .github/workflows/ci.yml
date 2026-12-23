@@ -89,13 +89,16 @@ jobs:
   # The Windows leg runs Mesa's lavapipe build for Windows; it exists because WARP,
   # the only adapter a Windows runner has otherwise, lacks subgroups.
   gpu-software:
-    name: gpu-software (${{ matrix.os }})
+    name: gpu-software (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - { os: ubuntu-latest, label: ubuntu-latest, slice: 1/1 }
+          - { os: windows-latest, label: windows-latest 1 of 2, slice: 1/2 }
+          - { os: windows-latest, label: windows-latest 2 of 2, slice: 2/2 }
     env:
       MEGAMATH_BACKEND: Vulkan
       # Select lavapipe by name, so a different Vulkan adapter on the runner cannot be
@@ -162,19 +165,19 @@ jobs:
       - run: cargo build --workspace --all-features --locked
       - name: Adapter report
         run: cargo run --locked -q -p megamath --example adapter_report
-      - run: cargo nextest run --workspace --all-features --locked --no-fail-fast
+      - run: cargo nextest run --workspace --all-features --locked --no-fail-fast --partition slice:${{ matrix.slice }}
       - run: cargo test --workspace --all-features --locked --doc
       - name: Summarise skipped tests
         if: always()
         shell: bash
         run: |
           py=$(command -v python3 || command -v python)
-          "$py" .github/scripts/skip_summary.py "$MEGAMATH_SKIP_LOG" "gpu-software (${{ matrix.os }})" \
+          "$py" .github/scripts/skip_summary.py "$MEGAMATH_SKIP_LOG" "gpu-software (${{ matrix.label }})" \
             --fail-on 'no (int64 )?adapter|lacks subgroup|SUBGROUP|SHADER_INT64'
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: junit-gpu-software-${{ matrix.os }}
+          name: junit-gpu-software-${{ matrix.label }}
           path: target/nextest/default/junit.xml
           if-no-files-found: ignore
 
