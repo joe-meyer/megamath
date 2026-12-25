@@ -6,6 +6,7 @@ mod common;
 use megamath::observe::{Event, Observer, Silent};
 use megamath::policy::{AnyPrimalityTest, Backend, Hybrid, Options};
 use megamath::primality::{PrimalityTest, Verdict};
+use megamath::tune::{Cache, MemoryCache};
 use megamath_support::{XorShift64, fermat_base2, random_odd_modulus, random_prp};
 use num_bigint::BigUint;
 use std::sync::{Arc, Mutex};
@@ -194,14 +195,33 @@ fn a_lost_device_is_reported_recovered_and_the_bucket_redone() {
     assert!(lines.iter().any(|l| l.starts_with("Injected")), "{lines:?}");
 }
 
+/// One tuning cache for several policies.
+struct SharedCache(Arc<MemoryCache>);
+
+impl Cache for SharedCache {
+    fn lookup(&self, key: &str) -> Option<String> {
+        self.0.lookup(key)
+    }
+
+    fn store(&self, key: &str, value: &str) {
+        self.0.store(key, value);
+    }
+}
+
 /// With the sieve every odd candidate is either sieved or tested on the GPU, once, also when the bucket
 /// is redone after a lost device; sampling every composite re-checks exactly the ones the GPU tested; and
-/// a run with the Gerbicz check gives the same verdicts and raises no alarm.
+/// a run with the Gerbicz check gives the same verdicts and raises no alarm. Every candidate has at most 48
+/// bits, one limb class, so the kernels are tuned once.
 #[test]
 fn the_sieve_in_front_of_the_gpu_keeps_the_verdicts_and_the_counters() {
     const BOUND: u32 = 100;
-    let mut ns = batch();
-    ns.extend([3u32, 97, 101, 9409, 10_201].map(BigUint::from));
+    let mut rng = XorShift64::new(0x51E7_E000);
+    let mut ns: Vec<BigUint> = [0u32, 1, 2, 3, 4, 97, 100, 101, 9409, 10_201]
+        .map(BigUint::from)
+        .to_vec();
+    ns.extend((0..24).map(|_| random_odd_modulus(&mut rng, 48)));
+    ns.extend((0..4).map(|_| random_prp(&mut rng, 48)));
+    let cache = Arc::new(MemoryCache::new());
     let sieved = ns
         .iter()
         .filter(|n| n.bit(0) && **n > BigUint::from(1u32))
@@ -224,7 +244,11 @@ fn the_sieve_in_front_of_the_gpu_keeps_the_verdicts_and_the_counters() {
             verify_rate: 1,
             ..gpu_options(1)
         };
-        let mut h = pollster::block_on(Hybrid::open(opts, None, Box::new(rec.clone())));
+        let mut h = pollster::block_on(Hybrid::open(
+            opts,
+            Some(Box::new(SharedCache(cache.clone()))),
+            Box::new(rec.clone()),
+        ));
         if !h.gpu_active() {
             common::skip(format!("no usable GPU: {}", h.describe()));
             return;
