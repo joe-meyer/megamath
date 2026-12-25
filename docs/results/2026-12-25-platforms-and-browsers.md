@@ -65,6 +65,9 @@ Full workspace suite, `cargo test --workspace --no-fail-fast -- --test-threads=1
 | llvmpipe | Mesa 26.2.4, Vulkan | #117 | 523 passed, 0 failed, 8 ignored; 110 checks skipped |
 | Quadro P4000 | 580.178.04, Vulkan | #108, `2c3ffdf` | 497 passed, 0 failed; one crash at exit, see below |
 
+The 22 tests in the command line's `engine.rs` and `devloss.rs` ignore `MEGAMATH_ADAPTER` (fixed in #115) and used the
+default GPU in these runs. On the 780M and llvmpipe they were run again with only that driver visible, and all passed.
+
 On the P4000 the `validate` test process died with SIGSEGV after its three tests had passed. 162 further runs of that
 binary ended normally. There is no backtrace, and the cause is unknown.
 
@@ -77,7 +80,7 @@ What the CI runners cover, from the logs of one run (#110, commit `b3aee93`):
 | Windows Server 2025 | llvmpipe (LLVM 23.1.4), Vulkan, subgroup size 8 | 494 passed; 106 checks skipped |
 | Ubuntu 26.04 | llvmpipe (LLVM 22.1.2), Vulkan, subgroup size 8 | 494 passed; 106 checks skipped |
 
-A skipped check counts as passed in CI. WARP offers no subgroups, so the DX12 runner tests almost nothing on the GPU. The
+In the Windows llvmpipe row those 22 tests may have used another adapter. A skipped check counts as passed in CI. WARP offers no subgroups, so the DX12 runner tests almost nothing on the GPU. The
 Metal device is virtual, and subgroups that can be 4 wide rule out every TPI above 4.
 
 ## Not covered
