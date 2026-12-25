@@ -12,7 +12,6 @@ pub use kernel::{Kernel, Mode};
 
 use crate::arith::montgomery::LIMBS;
 use crate::kernel::KernelConfig;
-use crate::reference::{XorShift64, random_below, random_odd_modulus};
 use crate::scheme::{Caps, LimbScheme};
 use num_bigint::BigUint;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -888,18 +887,6 @@ impl Batch {
             b.x.extend(scheme.pack(x, limbs));
         }
         b
-    }
-
-    /// `count` random (odd modulus of exactly `bits` bits, x below modulus) pairs.
-    pub fn random_values(count: u32, bits: u32, seed: u64) -> Vec<(BigUint, BigUint)> {
-        let mut rng = XorShift64::new(seed);
-        (0..count)
-            .map(|_| {
-                let n = random_odd_modulus(&mut rng, bits);
-                let x = random_below(&mut rng, &n);
-                (n, x)
-            })
-            .collect()
     }
 }
 

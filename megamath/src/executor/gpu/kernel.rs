@@ -262,6 +262,15 @@ impl KernelCache {
         }
     }
 
+    #[cfg(feature = "fault-injection")]
+    fn replace(&self, kernel: Kernel) {
+        let mut state = self.lock();
+        state
+            .kernels
+            .retain(|k| k.mode != kernel.mode || k.cfg != kernel.cfg);
+        state.kernels.push(kernel);
+    }
+
     fn note_compile(&self, cfg: KernelConfig, mode: Mode) {
         let mut state = self.lock();
         match state
@@ -290,6 +299,14 @@ impl Gpu {
         let kernel = Kernel::compile_async(self, cfg, mode).await?;
         self.kernels.insert(&kernel);
         Ok(kernel)
+    }
+
+    /// Test only: makes `kernel` the shared kernel of its configuration and mode, so that everything
+    /// that goes through [`Gpu::kernel_async`] runs it (a simulated faulty device).
+    #[doc(hidden)]
+    #[cfg(feature = "fault-injection")]
+    pub fn inject_kernel(&self, kernel: Kernel) {
+        self.kernels.replace(kernel);
     }
 
     /// Drops the shared kernels `keep` rejects. Kernels already handed out stay valid; this only

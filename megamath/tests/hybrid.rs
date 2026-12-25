@@ -217,3 +217,36 @@ fn a_demanded_gpu_that_is_not_there_is_an_error_not_a_cpu_answer() {
         "{err}"
     );
 }
+
+/// `Report::gpu_errors` counts the error, not every later bucket of the length it hit: a runner that
+/// cannot be built (a capacity of 0 is refused) is one error a bit length, however many calls follow.
+#[test]
+fn a_gpu_error_is_counted_once_a_bit_length() {
+    let rec = Recorder::default();
+    let opts = Options {
+        capacity: 0,
+        ..gpu_options(1)
+    };
+    let mut h = pollster::block_on(Hybrid::open(opts, None, Box::new(rec.clone())));
+    if !h.gpu_active() {
+        common::skip(format!("no usable GPU: {}", h.describe()));
+        return;
+    }
+    let six_bits = [33u32, 35, 37].map(BigUint::from).to_vec();
+    let seven_bits = [65u32, 67].map(BigUint::from).to_vec();
+    for (ns, errors) in [
+        (&six_bits, 1),
+        (&six_bits, 1),
+        (&seven_bits, 2),
+        (&six_bits, 2),
+        (&seven_bits, 2),
+    ] {
+        let got = pollster::block_on(h.verdicts(ns)).expect("verdicts");
+        assert_eq!(got, want(ns));
+        assert_eq!(h.report().gpu_errors, errors);
+    }
+    let unusable = |l: &&String| l.starts_with("GpuUnusable");
+    assert_eq!(rec.lines().iter().filter(unusable).count(), 2);
+    let report = h.report();
+    assert_eq!((report.gpu_tests, report.cpu_tests), (0, 13));
+}

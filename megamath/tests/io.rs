@@ -271,3 +271,57 @@ fn flipping_any_single_bit_is_detected_never_silently_accepted() {
         assert!(Results::decode(&bad).is_err(), "results bit {i} flipped");
     }
 }
+
+/// The bytes of a batch and of its results, pinned: byte order, limb order and number order are part of
+/// the format, and a round trip alone would not notice all of them changing together.
+#[test]
+fn the_encoded_bytes_are_the_documented_ones() {
+    let ns = [
+        BigUint::from(0x0403_0201u32),
+        BigUint::from(0x0c0b_0a09_0807_0605u64),
+    ];
+    let batch = Batch::from_numbers(&ns, LimbScheme::Limb32)
+        .with_groups(vec![2, 0])
+        .expect("groups");
+    let raw = batch.encode();
+    #[rustfmt::skip]
+    let head = [
+        b'M', b'E', b'G', b'A', b'M', b'A', b'T', b'H',
+        1, 0, 1, 0, 0, 0, 0, 0,
+        32, 0, 0, 0, 2, 0, 0, 0,
+        2, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    #[rustfmt::skip]
+    let body = [
+        1, 2, 3, 4, 0, 0, 0, 0,
+        5, 6, 7, 8, 9, 10, 11, 12,
+        2, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(raw[..40], head);
+    assert_eq!(raw[72..], body);
+
+    let narrow = Batch::from_numbers(&[BigUint::from((3u32 << 13) | 0x1234)], LimbScheme::Limb13);
+    let raw = narrow.encode();
+    assert_eq!(raw[16..24], [13, 0, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(raw[72..], [0x34, 0x12, 0, 0, 3, 0, 0, 0]);
+
+    let results = Results::new::<PrimalityV1>(
+        batch.hash(),
+        [
+            Entry::Done(Verdict::ProbablePrime),
+            Entry::Done(Verdict::Composite),
+        ],
+    );
+    let raw = results.encode();
+    assert_eq!(
+        raw[..16],
+        [
+            b'M', b'E', b'G', b'A', b'M', b'A', b'T', b'H', 1, 0, 2, 0, 0, 0, 0, 0
+        ]
+    );
+    assert_eq!(raw[16..32], *b"primality/v1\0\0\0\0");
+    assert_eq!(raw[32..64], batch.hash());
+    assert_eq!(raw[64..72], [2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(raw[104..], [1, 0]);
+}

@@ -12,6 +12,7 @@ use crate::executor::gpu::{Batch, Gpu, Mode};
 use crate::kernel::{KernelConfig, Packing, Squaring, Variant};
 use crate::observe::{Event, Observer, Silent};
 use crate::primality::Fermat;
+use crate::reference::random_values;
 use crate::scheme::LimbScheme;
 use crate::validate::{self, KnownAnswers};
 use std::collections::HashMap;
@@ -158,7 +159,7 @@ fn no_candidates_reason(gpu: &Gpu, bits: u32, choice: SchemeChoice) -> String {
             return e;
         }
         let probe = KernelConfig::for_bits_scheme(scheme, bits, TPIS[0], WGS[0], Variant::Unrolled);
-        if let Err(e) = probe.check_caps(gpu.caps()) {
+        if let Err(e) = probe.check_caps(gpu.caps()).and_then(|()| probe.validate()) {
             return e;
         }
     }
@@ -201,7 +202,7 @@ pub async fn measure(gpu: &Gpu, cfg: KernelConfig) -> Result<f64, String> {
         MEASURE_INSTANCES.div_ceil(per_group) * per_group
     };
     let max_work: u64 = if on_cpu { 1 << 18 } else { 1 << 26 };
-    let values = Batch::random_values(count, cfg.r_bits() - 3, 0x5EED_0002);
+    let values = random_values(count, cfg.r_bits() - 3, 0x5EED_0002);
     let batch = Batch::from_values_cfg(&values, &cfg);
 
     let mut squarings = 8u32;
@@ -554,7 +555,7 @@ pub async fn autotune(
     if let (Some(cache), false) = (cache, retune)
         && let Some((cfg, rate)) = cache.lookup(&key).and_then(|v| cache_lookup(&v, &cands))
     {
-        match validate::self_test_with(gpu, cfg, &answers).await {
+        match validate::check_with(gpu, cfg, &answers).await {
             Ok(()) => {
                 return Ok(Tuned {
                     cfg,
@@ -562,7 +563,7 @@ pub async fn autotune(
                     from_cache: true,
                 });
             }
-            Err(e) if gpu.check_health().is_err() => return Err(e),
+            Err(e) if gpu.check_health().is_err() => return Err(validate::named(&cfg, e)),
             Err(e) => observer.event(&Event::CachedFailed {
                 cfg: &cfg,
                 reason: &e,

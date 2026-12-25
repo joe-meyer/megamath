@@ -15,7 +15,7 @@ fn check_size(cfg: KernelConfig, squarings: u32) {
     };
     let limbs = cfg.limbs as usize;
     let bits = limbs as u32 * 13 - 3;
-    let mut values = Batch::random_values(70, bits, 9);
+    let mut values = random_values(70, bits, 9);
     let all_ones = (BigUint::one() << bits) - 1u32;
     values.push((all_ones.clone(), &all_ones - 1u32));
     let sparse = (BigUint::one() << (bits - 1)) + 1u32;
@@ -53,7 +53,7 @@ fn check_size32(gpu: &Gpu, tpi: u32, limbs: u32, squarings: u32) {
         return;
     }
     let bits = limbs * 32 - 3;
-    let mut values = Batch::random_values(70, bits, 9);
+    let mut values = random_values(70, bits, 9);
     let all_ones = (BigUint::one() << bits) - 1u32;
     values.push((all_ones.clone(), &all_ones - 1u32));
     let sparse = (BigUint::one() << (bits - 1)) + 1u32;
@@ -227,9 +227,15 @@ fn batch_limb_mismatch_is_an_error_not_a_panic() {
     let Some(gpu) = common::open_gpu(cfg) else {
         return;
     };
-    let values = Batch::random_values(4, 1019, 1);
+    let values = random_values(4, 1019, 1);
     let batch = Batch::from_values_n(&values, 80);
-    assert!(pollster::block_on(run_async(&gpu, cfg, &batch, 1, 1)).is_err());
+    let err = pollster::block_on(run_async(&gpu, cfg, &batch, 1, 1))
+        .err()
+        .expect("an 80-limb batch on a 160-limb kernel");
+    assert_eq!(
+        err,
+        "batch has 80 limbs per number but the configuration expects 160"
+    );
 }
 
 /// The 13-bit symmetric squaring (both operand packings; odd limb counts per lane leave a half-filled
@@ -291,4 +297,41 @@ fn unrolled_tiny_limbs_per_lane_match_oracle() {
             3,
         );
     }
+}
+
+/// One limb per lane for 128 chained squarings, both schemes: the narrowest lanes there are, where every
+/// carry crosses a lane.
+#[test]
+fn one_limb_per_lane_long_chain_matches_oracle() {
+    for (tpi, limbs) in [(8, 8), (16, 16), (32, 32)] {
+        check_size(
+            KernelConfig::new(tpi, 64, Variant::Unrolled).with_limbs(limbs),
+            128,
+        );
+    }
+}
+
+#[test]
+fn limb32_one_limb_per_lane_long_chain_matches_oracle() {
+    let Some(gpu) = open32() else { return };
+    for (tpi, limbs) in [(4, 4), (8, 8)] {
+        check_size32(&gpu, tpi, limbs, 128);
+    }
+}
+
+/// The largest size [`KernelConfig::validate`] accepts gives right answers too, in both schemes. At 32
+/// threads an instance: with 8 the unrolled 32-bit source is so long that lavapipe's compiler overflows
+/// a test thread's stack.
+#[test]
+fn the_largest_accepted_size_matches_oracle() {
+    check_size(
+        KernelConfig::new(32, 64, Variant::Unrolled).with_limbs(KernelConfig::MAX_LIMBS),
+        3,
+    );
+}
+
+#[test]
+fn limb32_the_largest_accepted_size_matches_oracle() {
+    let Some(gpu) = open32() else { return };
+    check_size32(&gpu, 32, KernelConfig::MAX_LIMBS, 3);
 }

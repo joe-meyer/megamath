@@ -131,9 +131,10 @@ pub struct Report {
     pub prp_disagreements: u64,
     /// GPU said composite, CPU said PRP (the CPU verdict was used).
     pub composite_disagreements: u64,
-    /// Buckets that fell back to the CPU after a GPU error: an ordinary `Err` from autotuning or the
-    /// runner, or the bucket on which the device could not be recovered (the later buckets of a
-    /// policy that has switched to the CPU are not counted again).
+    /// GPU errors that sent a bucket to the CPU: an ordinary `Err` from autotuning or the runner, or a
+    /// device that could not be recovered. Counted once, on the bucket that hit the error: later
+    /// buckets of that bit length, or of a policy that has switched to the CPU, go straight to the
+    /// CPU and are not counted again.
     pub gpu_errors: u64,
     /// Seconds spent in autotuning (inside `verdicts`).
     pub tune_secs: f64,
@@ -710,11 +711,11 @@ impl Hybrid {
                     return GpuRun::DeviceFailure(e.clone());
                 }
                 self.observer.event(&Event::GpuUnusable { bits, error: e });
+                self.report.gpu_errors += 1;
             }
             self.runners.insert(bits, built.ok());
         }
         let Some(runner) = self.runners.get_mut(&bits).and_then(Option::as_mut) else {
-            self.report.gpu_errors += 1;
             return GpuRun::Cpu;
         };
         let run = if self.opts.gec {

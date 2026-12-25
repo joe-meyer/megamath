@@ -236,3 +236,63 @@ fn a_fault_inside_the_blocks_is_detected_and_one_in_the_tail_is_not() {
         assert_ne!(m.result, BigUint::from(2u32).modpow(&(&n - 1u32), &n));
     }
 }
+
+#[test]
+fn fermat_base2_answers_the_degenerate_numbers() {
+    assert!(!fermat_base2(&BigUint::from(0u32)));
+    assert!(fermat_base2(&BigUint::from(3u32)));
+    for even in [4u32, 6, 8, 1 << 20] {
+        assert!(!fermat_base2(&BigUint::from(even)), "{even}");
+    }
+    assert!(!fermat_base2(&(BigUint::one() << 2029u32)));
+}
+
+#[test]
+fn random_prp_finds_one_at_every_small_length() {
+    let mut rng = XorShift64::new(4);
+    assert_eq!(random_prp(&mut rng, 2), BigUint::from(3u32));
+    for bits in 3..=24 {
+        let p = random_prp(&mut rng, bits);
+        assert_eq!(p.bits(), u64::from(bits));
+        assert!(fermat_base2(&p), "{p}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "no 1-bit odd number")]
+fn random_prp_refuses_one_bit_instead_of_searching_forever() {
+    random_prp(&mut XorShift64::new(5), 1);
+}
+
+#[test]
+fn random_values_are_odd_moduli_of_the_exact_size_with_smaller_starting_values() {
+    let values = random_values(20, 300, 6);
+    assert_eq!(values.len(), 20);
+    for (n, x) in &values {
+        assert!(n.bit(0) && n.bits() == 300 && x < n);
+    }
+    assert_eq!(values, random_values(20, 300, 6), "same seed, same values");
+    assert_ne!(values, random_values(20, 300, 7));
+}
+
+#[test]
+fn a_modulus_that_fills_the_limbs_is_accepted() {
+    let n = (BigUint::one() << 52u32) - 1u32;
+    let x = BigUint::from(12_345u32);
+    let y = mont_square_chain_n(&n, &x, 1, 4);
+    assert_eq!((y << 52u32) % &n, (&x * &x) % &n);
+}
+
+#[test]
+#[should_panic(expected = "a 53-bit modulus must be below R = 2^52")]
+fn the_chain_refuses_a_modulus_too_wide_for_its_limbs() {
+    let n = (BigUint::one() << 52u32) + 1u32;
+    mont_square_chain_n(&n, &BigUint::one(), 1, 4);
+}
+
+#[test]
+#[should_panic(expected = "must be below R")]
+fn the_product_refuses_a_modulus_too_wide_for_its_radix() {
+    let n = (BigUint::one() << 64u32) + 1u32;
+    mont_mul_bits(&n, &BigUint::one(), &BigUint::one(), 64);
+}

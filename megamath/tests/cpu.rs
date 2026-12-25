@@ -122,11 +122,7 @@ fn batch_preserves_order_for_any_thread_count() {
         .map(|n| Verdict::from_prp(megamath_support::fermat_base2(n)))
         .collect();
     for threads in [0usize, 1, 3, 64] {
-        assert_eq!(
-            megamath::executor::cpu::fermat_batch(&ns, threads),
-            want,
-            "threads {threads}"
-        );
+        assert_eq!(fermat_batch(&ns, threads), want, "threads {threads}");
     }
 }
 
@@ -134,7 +130,7 @@ fn batch_preserves_order_for_any_thread_count() {
 
 use megamath::arith::montgomery::GEC_BLOCK;
 use megamath::arith::montgomery::cpu::{Mont, MontOps};
-use megamath::executor::cpu::fermat_batch_gec;
+use megamath::executor::cpu::{fermat_batch, fermat_batch_gec};
 use megamath::ntheory::modexp::{fermat_base2_gec, fermat_base2_gec_with};
 use megamath::primality::Verdict;
 use std::cell::Cell;
@@ -566,6 +562,17 @@ fn verdicts_match_the_oracle_at_the_sizes_the_kernel_unrolls_over() {
             fermat_base2_gec(&p),
             Verdict::ProbablePrime,
             "checked PRP at {bits} bits"
+        );
+    }
+}
+
+#[test]
+fn an_empty_batch_gives_no_verdicts_at_any_thread_count() {
+    for threads in [0, 1, 4] {
+        assert!(fermat_batch(&[], threads).is_empty(), "{threads} threads");
+        assert!(
+            fermat_batch_gec(&[], threads).is_empty(),
+            "{threads} threads, checked"
         );
     }
 }
