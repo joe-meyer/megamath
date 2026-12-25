@@ -49,7 +49,10 @@ function modM(v, p) {
   return v === m ? 0n : v;
 }
 
-let allOk = true;
+// A browser caps the size of a BigInt (Firefox at 2^20 bits), and the oracle cannot go past that.
+const oracleFits = (bits) => { try { return 1n << BigInt(bits) > 0n; } catch { return false; } };
+
+let allOk = true, unchecked = 0;
 function record(run, ok) {
   run.ok = ok;
   window.__engines.runs.push(run);
@@ -69,6 +72,12 @@ try {
   const limbs = [[1, 1], [5, 3], [33, 70], [1024, 1025], [5000, 3000], [70000, 65536]];
   if (big) limbs.push([1000000, 1000000]);
   for (const [la, lb] of limbs) {
+    if (!oracleFits(32 * (la + lb))) {
+      unchecked++;
+      window.__engines.runs.push({ what: "huge multiply", la, lb, skipped: "BigInt limit" });
+      log(`multiply ${la} x ${lb} limbs: SKIP, the product is larger than this browser's BigInt`);
+      continue;
+    }
     for (const kind of ["random", "all ones"]) {
       const a = kind === "random" ? rnd(32 * la) | 1n : ones(32 * la);
       const b = kind === "random" ? rnd(32 * lb) | 1n : ones(32 * lb);
@@ -111,7 +120,8 @@ try {
   }
 
   window.__engines.ok = allOk;
-  log(allOk ? "PASS: every result equals the BigInt oracle" : "FAIL");
+  window.__engines.unchecked = unchecked;
+  log(allOk ? `PASS: every result equals the BigInt oracle${unchecked ? ` (sizes not run: ${unchecked})` : ""}` : "FAIL");
 } catch (e) {
   window.__engines.error = String(e && e.message || e);
   log("ERROR: " + window.__engines.error);
