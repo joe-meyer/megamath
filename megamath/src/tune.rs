@@ -476,7 +476,7 @@ pub fn store(
     );
 }
 
-/// How long a kernel's self-test is trusted once it has passed ([`passed_recently`]).
+/// How long a kernel's self-test is trusted once it has passed (see [`autotune`]).
 pub const SELF_TEST_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Everything that decides what the device runs for `cfg`: the adapter and its driver, and a hash over
