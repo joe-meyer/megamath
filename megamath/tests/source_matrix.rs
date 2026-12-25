@@ -301,3 +301,75 @@ fn symmetric_squaring_is_rejected_for_the_rolled_variant() {
     assert!(cfg.validate().is_err(), "{cfg:?}");
     assert!(cfg.try_wgsl_for(Target::Native).is_err(), "{cfg:?}");
 }
+
+#[test]
+fn a_configuration_validate_refuses_has_no_source_in_any_mode() {
+    let base = KernelConfig::new(8, 64, Variant::Unrolled);
+    let with = |change: fn(&mut KernelConfig)| {
+        let mut cfg = base;
+        change(&mut cfg);
+        cfg
+    };
+    for cfg in [
+        with(|c| c.tpi = 0),
+        with(|c| c.tpi = 5),
+        with(|c| c.wg = 0),
+        with(|c| c.wg = 60),
+        with(|c| c.wg = 512),
+        with(|c| c.limbs = 0),
+        with(|c| c.limbs = 4),
+        with(|c| c.limbs = 81),
+        with(|c| c.limbs = KernelConfig::MAX_LIMBS + 8),
+        with(|c| c.packing = Packing::Pairs),
+    ] {
+        let want = cfg.validate().expect_err("an invalid configuration");
+        for target in [Target::Native, Target::Browser] {
+            assert_eq!(cfg.try_wgsl_for(target).unwrap_err(), want, "{cfg:?}");
+            assert_eq!(
+                cfg.try_fermat_wgsl_for(target).unwrap_err(),
+                want,
+                "{cfg:?}"
+            );
+            assert_eq!(cfg.try_mul_wgsl_for(target).unwrap_err(), want, "{cfg:?}");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "81 limbs must be a multiple of tpi 8 and at most 1024")]
+fn wgsl_for_panics_with_the_reason_a_configuration_is_invalid() {
+    KernelConfig::new(8, 64, Variant::Unrolled)
+        .with_limbs(81)
+        .wgsl_for(Target::Native);
+}
+
+#[test]
+fn the_limb_cap_is_inclusive_and_its_sources_validate() {
+    let native = Caps {
+        subgroups: true,
+        int64: true,
+    };
+    for scheme in [LimbScheme::Limb13, LimbScheme::Limb32] {
+        let mut cfg = KernelConfig::new(32, 64, Variant::Unrolled);
+        cfg.scheme = scheme;
+        assert!(
+            cfg.with_limbs(KernelConfig::MAX_LIMBS + 32)
+                .validate()
+                .is_err()
+        );
+        for squaring in [Squaring::Fused, Squaring::Symmetric] {
+            let cfg = cfg
+                .with_limbs(KernelConfig::MAX_LIMBS)
+                .with_squaring(squaring);
+            cfg.validate().unwrap_or_else(|e| panic!("{e}"));
+            for src in [
+                cfg.try_wgsl_for(Target::Native),
+                cfg.try_fermat_wgsl_for(Target::Native),
+                cfg.try_mul_wgsl_for(Target::Native),
+            ] {
+                let src = src.unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
+                validate(&src, native).unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
+            }
+        }
+    }
+}

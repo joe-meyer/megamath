@@ -228,6 +228,16 @@ pub struct KernelConfig {
 }
 
 impl KernelConfig {
+    /// The most limbs a configuration may have: 13,308-bit numbers in the 13-bit scheme and
+    /// 32,764-bit ones in the 32-bit scheme.
+    ///
+    /// A policy bound, not one the arithmetic needs: the unrolled sources grow with the limbs per lane
+    /// and a squaring's work with the square of the limbs, so this refuses a size out of all proportion
+    /// before it reaches a shader compiler. `tests/sizes.rs` checks both schemes at this size with 32
+    /// threads an instance. Being accepted does not promise that every driver compiles it: with 8
+    /// threads the 32-bit source at this size overflowed the stack of lavapipe's compiler.
+    pub const MAX_LIMBS: u32 = 1024;
+
     /// The Phase 0 size class: 160 limbs (2,029-bit numbers).
     pub const fn new(tpi: u32, wg: u32, variant: Variant) -> Self {
         Self {
@@ -330,14 +340,21 @@ impl KernelConfig {
         }
     }
 
+    /// `Ok` when the kernels can be generated for this configuration, else an error saying which
+    /// field is out of range. Every source generator below checks it first.
     pub fn validate(&self) -> Result<(), String> {
         if !matches!(self.tpi, 1 | 4 | 8 | 16 | 32) {
             return Err(format!("tpi {} not supported (1, 4, 8, 16, 32)", self.tpi));
         }
-        if self.limbs < self.tpi || !self.limbs.is_multiple_of(self.tpi) || self.limbs > 1024 {
+        if self.limbs < self.tpi
+            || !self.limbs.is_multiple_of(self.tpi)
+            || self.limbs > Self::MAX_LIMBS
+        {
             return Err(format!(
-                "{} limbs must be a multiple of tpi {} and at most 1024",
-                self.limbs, self.tpi
+                "{} limbs must be a multiple of tpi {} and at most {}",
+                self.limbs,
+                self.tpi,
+                Self::MAX_LIMBS
             ));
         }
         if self.wg == 0 || !self.wg.is_multiple_of(self.tpi) || self.wg > 256 {
@@ -384,12 +401,13 @@ impl KernelConfig {
         self.limbs / self.tpi
     }
 
-    /// The complete squaring-mode WGSL source for native wgpu.
+    /// The complete squaring-mode WGSL source for native wgpu. Panics like [`KernelConfig::wgsl_for`].
     pub fn wgsl(&self) -> String {
         self.wgsl_for(Target::Native)
     }
 
-    /// The complete squaring-mode WGSL source for this configuration.
+    /// The complete squaring-mode WGSL source for this configuration. Panics when there is none:
+    /// an invalid configuration ([`KernelConfig::validate`]), or a scheme `target` cannot run.
     pub fn wgsl_for(&self, target: Target) -> String {
         self.try_wgsl_for(target).unwrap_or_else(|e| panic!("{e}"))
     }
@@ -397,10 +415,8 @@ impl KernelConfig {
     /// [`KernelConfig::wgsl_for`], or the reason this configuration has no source for `target`.
     pub fn try_wgsl_for(&self, target: Target) -> Result<String, String> {
         self.check_target(target)?;
+        self.validate()?;
         if self.scheme == LimbScheme::Limb32 {
-            if self.variant != Variant::Unrolled {
-                return Err("32-bit limbs are generated for the unrolled variant only".to_string());
-            }
             if self.squaring == Squaring::Symmetric {
                 return limb32sq::wgsl(self, unrolled::Mode::Squarings);
             }
@@ -411,11 +427,6 @@ impl KernelConfig {
                 return unrolledsq::wgsl(self, target, unrolled::Mode::Squarings);
             }
             return Ok(unrolled::wgsl(self, target, unrolled::Mode::Squarings));
-        }
-        if self.squaring == Squaring::Symmetric {
-            return Err(
-                "symmetric squaring is generated for the unrolled variant only".to_string(),
-            );
         }
         let (enable, sgparam, sglet, helpers) = if self.needs_subgroups() {
             (
@@ -439,7 +450,8 @@ impl KernelConfig {
 
     /// The complete Fermat-ladder WGSL source (unrolled variant only): bindings 0..3 as in squaring
     /// mode plus `@binding(4) e_words` (`n - 1` as u32 words, read-only storage) and `@binding(5) fp`
-    /// (uniform: first iteration, nbits, words per instance). Needs R > 16n (see `for_bits`).
+    /// (uniform: first iteration, nbits, words per instance). Needs R > 16n (see `for_bits`). Panics
+    /// when there is no source, like [`KernelConfig::wgsl_for`].
     pub fn fermat_wgsl_for(&self, target: Target) -> String {
         self.try_fermat_wgsl_for(target)
             .unwrap_or_else(|e| panic!("{e}"))
@@ -448,6 +460,7 @@ impl KernelConfig {
     /// [`KernelConfig::fermat_wgsl_for`], or the reason this configuration has no source for `target`.
     pub fn try_fermat_wgsl_for(&self, target: Target) -> Result<String, String> {
         self.check_target(target)?;
+        self.validate()?;
         if self.variant != Variant::Unrolled {
             return Err("the Fermat ladder is generated for the unrolled variant only".to_string());
         }
@@ -468,6 +481,7 @@ impl KernelConfig {
     /// times, with the result in `[0, 2n)` for `x, b < 4n` (needs R > 16n, see `for_bits`).
     pub fn try_mul_wgsl_for(&self, target: Target) -> Result<String, String> {
         self.check_target(target)?;
+        self.validate()?;
         if self.variant != Variant::Unrolled {
             return Err(
                 "the multiply kernel is generated for the unrolled variant only".to_string(),

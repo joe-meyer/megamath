@@ -3,8 +3,8 @@
 //! The test crate `megamath-support` holds the same ground truth for the suites. They are two
 //! copies by design, so this test pins them together: same random streams, same chains, same
 //! verdicts. If one drifts, the self-test's inputs and the suites' inputs would silently differ.
+//! (`random_values` is private to the library, so its test sits next to it in `src/reference.rs`.)
 
-use megamath::executor::gpu::Batch;
 use megamath::scheme::LimbScheme;
 use megamath::validate::KnownAnswers;
 use megamath_support::{
@@ -32,24 +32,6 @@ fn the_known_answers_verdicts_are_the_ground_truth_verdicts() {
         let answers = KnownAnswers::for_bits(bits).unwrap();
         for (n, &want) in answers.numbers().iter().zip(answers.expected()) {
             assert_eq!(fermat_base2(n), want, "{bits} bits: {n}");
-        }
-    }
-}
-
-#[test]
-fn random_values_follow_the_ground_truth_generators() {
-    for (count, bits, seed) in [
-        (5u32, 64u32, 0x5EED_0001u64),
-        (24, 1019, 0x5EED_0002),
-        (3, 2077, 7),
-    ] {
-        let mut rng = XorShift64::new(seed);
-        let got = Batch::random_values(count, bits, seed);
-        assert_eq!(got.len(), count as usize);
-        for (i, (n, x)) in got.iter().enumerate() {
-            let want_n = random_odd_modulus(&mut rng, bits);
-            let want_x = random_below(&mut rng, &want_n);
-            assert_eq!((n, x), (&want_n, &want_x), "{bits} bits, pair {i}");
         }
     }
 }

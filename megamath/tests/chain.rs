@@ -22,7 +22,7 @@ fn check_chain(cfg: KernelConfig, random: u32, squarings: u32) {
 
     // 131 random + 2 special = 133 instances: spans many workgroups (wid.x > 0) and leaves a
     // partial last workgroup for every configuration used here.
-    let mut values = Batch::random_values(random, 2029, 7);
+    let mut values = random_values(random, 2029, 7);
     // Carry-ripple stress: n = 2^2029 - 1 (every limb all ones) and n = 2^2028 + 1 (long zero runs).
     let all_ones = (BigUint::one() << 2029u32) - 1u32;
     values.push((all_ones.clone(), &all_ones - 1u32));
@@ -182,7 +182,7 @@ fn a_compiled_kernel_runs_many_times_like_run_async() {
         let kernel =
             pollster::block_on(Kernel::compile_async(&gpu, cfg, Mode::Squaring)).expect("compile");
         assert_eq!(kernel.config(), cfg);
-        let values = Batch::random_values(70, 2029, 11);
+        let values = random_values(70, 2029, 11);
         let batch = Batch::from_values(&values);
         for squarings in [1u32, 3, 8, 3] {
             let run = pollster::block_on(kernel.run_squarings_async(&gpu, &batch, squarings, 2))
@@ -201,7 +201,7 @@ fn a_compiled_kernel_runs_many_times_like_run_async() {
             }
         }
         // A batch for another limb count is an error, not a panic.
-        let other = Batch::from_values_n(&Batch::random_values(4, 1000, 13), 80);
+        let other = Batch::from_values_n(&random_values(4, 1000, 13), 80);
         assert!(pollster::block_on(kernel.run_squarings_async(&gpu, &other, 1, 1)).is_err());
     }
 }
@@ -222,7 +222,7 @@ fn a_compiled_kernel_refuses_another_device() {
             return;
         }
     };
-    let batch = Batch::from_values(&Batch::random_values(8, 2029, 12));
+    let batch = Batch::from_values(&random_values(8, 2029, 12));
     let err = pollster::block_on(kernel.run_squarings_async(&other, &batch, 1, 1))
         .err()
         .expect("a run on another device must fail");
@@ -253,7 +253,7 @@ fn a_shared_kernel_is_compiled_once() {
         vec![(cfg, Mode::Squaring, 2), (cfg, Mode::Multiply, 1)]
     );
     // Both clones run the same compilation.
-    let batch = Batch::from_values(&Batch::random_values(8, 2029, 14));
+    let batch = Batch::from_values(&random_values(8, 2029, 14));
     let a = pollster::block_on(first.run_squarings_async(&gpu, &batch, 2, 1)).expect("first");
     let b = pollster::block_on(second.run_squarings_async(&gpu, &batch, 2, 1)).expect("second");
     assert_eq!(a.x, b.x);
@@ -274,7 +274,7 @@ fn a_kernel_refuses_another_mode() {
         return;
     };
     let kernel = pollster::block_on(gpu.kernel_async(cfg, Mode::Multiply)).expect("compile");
-    let batch = Batch::from_values(&Batch::random_values(8, 2029, 15));
+    let batch = Batch::from_values(&random_values(8, 2029, 15));
     let err = pollster::block_on(kernel.run_squarings_async(&gpu, &batch, 1, 1))
         .err()
         .expect("a multiply kernel cannot square");

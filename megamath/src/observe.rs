@@ -40,7 +40,7 @@ pub enum Event<'a> {
     CachedFailed {
         /// The cached configuration.
         cfg: &'a KernelConfig,
-        /// The self-test failure.
+        /// The self-test failure, without the configuration's name (`cfg` has it).
         reason: &'a str,
     },
     /// Some candidates of a bucket failed the Gerbicz check (`count` of `of`, all `bits`-bit).

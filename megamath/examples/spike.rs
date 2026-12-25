@@ -25,7 +25,7 @@ mod gpu_env;
 use megamath::arith::montgomery::{LIMB_MASK, LIMBS, unpack_limbs};
 use megamath::executor::gpu::{Batch, Gpu, Run, run_async};
 use megamath::kernel::{KernelConfig, Variant};
-use megamath_support::mont_square_chain;
+use megamath_support::{mont_square_chain, random_values};
 use num_bigint::BigUint;
 
 const BITS: u32 = 2029;
@@ -41,7 +41,7 @@ enum Failure {
 
 /// Validates one configuration on 50 random instances (3 squarings). Returns Err with details.
 fn validate(gpu: &Gpu, cfg: KernelConfig) -> Result<(), Failure> {
-    let values = Batch::random_values(50, BITS, 11);
+    let values = random_values(50, BITS, 11);
     let batch = Batch::from_values(&values);
     let out = pollster::block_on(run_async(gpu, cfg, &batch, 3, 1)).map_err(Failure::Rejected)?;
     for (i, (n, x0)) in values.iter().enumerate() {
@@ -187,7 +187,7 @@ fn bench(
         None => ((1024 / per_wg).max(1) * per_wg).min(cap),
     };
     loop {
-        let values = Batch::random_values(count, BITS, 99);
+        let values = random_values(count, BITS, 99);
         let batch = Batch::from_values(&values);
         let probe =
             pollster::block_on(run_async(gpu, cfg, &batch, 2, 1)).map_err(Failure::Rejected)?;

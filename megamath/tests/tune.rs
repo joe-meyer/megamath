@@ -188,3 +188,69 @@ fn autotune_compiles_each_kernel_once_and_the_winners_runner_reuses_it() {
         "the winner's runner compiled nothing"
     );
 }
+
+/// A cached winner whose kernel now gives wrong answers is reported once, with the configuration in the
+/// event's `cfg` and not again in its reason, and the class is tuned again without it.
+#[test]
+fn a_cached_winner_that_fails_its_self_test_is_reported_and_replaced() {
+    use megamath::executor::gpu::{Kernel, Mode};
+    use megamath::kernel::Target;
+    use megamath::tune::SchemeChoice::Only;
+    let bits = tune::class_bits(tune::limb_class(20));
+    let choice = Only(LimbScheme::Limb13);
+    let shape = KernelConfig::for_bits(bits, 4, 64, Variant::Unrolled);
+    let Some(gpu) = common::open_gpu(shape) else {
+        return;
+    };
+    let source = shape.try_wgsl_for(Target::host()).expect("source");
+    let faulty = pollster::block_on(Kernel::compile_with_source_async(
+        &gpu,
+        shape,
+        Mode::Squaring,
+        common::faults::mul_path_flip(&source, shape.scheme, 0),
+    ))
+    .expect("the faulty kernel compiles");
+    gpu.inject_kernel(faulty);
+    let cache = MemoryCache::new();
+    let key = tune::cache_key(&gpu, bits, choice);
+    cache.store(&key, &tune::cache_value(&shape, 1e12));
+
+    let rec = Recorder::default();
+    let tuned = pollster::block_on(tune::autotune(
+        &gpu,
+        bits,
+        Some(&cache as &dyn Cache),
+        false,
+        choice,
+        &rec,
+    ))
+    .expect("another candidate wins");
+    assert!(!tuned.from_cache);
+    assert_ne!(tuned.cfg, shape);
+    let events = rec.0.lock().unwrap().clone();
+    let failed: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("CachedFailed"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{events:?}");
+    assert!(
+        failed[0].contains("squaring instance 0") && failed[0].matches("KernelConfig").count() == 1,
+        "{}",
+        failed[0]
+    );
+    let stored = cache.lookup(&key).expect("the new winner is stored");
+    assert_eq!(
+        stored,
+        tune::cache_value(&tuned.cfg, tuned.squarings_per_sec)
+    );
+}
+
+#[test]
+fn numbers_past_the_limb_cap_are_refused_naming_the_cap() {
+    let Some(gpu) = common::open_gpu(KernelConfig::new(4, 64, Variant::Unrolled)) else {
+        return;
+    };
+    let err = pollster::block_on(tune::autotune(&gpu, 40_000, None, false, Auto, &Silent))
+        .expect_err("no configuration has room for 40,000 bits");
+    assert!(err.contains("at most 1024"), "{err}");
+}

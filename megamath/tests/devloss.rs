@@ -12,7 +12,7 @@ use megamath::executor::gpu::runner::Runner;
 use megamath::executor::gpu::{Batch, Gpu, Kernel, Mode, run_async};
 use megamath::kernel::{KernelConfig, Variant};
 use megamath::primality::Verdict;
-use megamath_support::{XorShift64, fermat_base2, random_odd_modulus};
+use megamath_support::{XorShift64, fermat_base2, random_odd_modulus, random_values};
 use num_bigint::BigUint;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ fn cfg() -> KernelConfig {
 
 /// A squaring-mode batch for `cfg` (moduli with R > 4n, as the self-test uses).
 fn squaring_batch(cfg: KernelConfig, count: u32, seed: u64) -> Batch {
-    let values = Batch::random_values(count, cfg.limbs * 13 - 3, seed);
+    let values = random_values(count, cfg.limbs * 13 - 3, seed);
     Batch::from_values_n(&values, cfg.limbs as usize)
 }
 
