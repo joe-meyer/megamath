@@ -6,8 +6,8 @@
 //!
 //! Verdicts: `n < 2` or even `n != 2` is 0 (composite), `n == 2` is 1, everything else comes from
 //! a backend, or with `Options::sieve` from trial division. The engine returns 2 (a Gerbicz alarm)
-//! only with `Options::gec`. The policy itself (bucketing by bit length, GPU or CPU, the CPU re-checks, device-loss recovery) is `Hybrid`'s;
-//! see its module docs.
+//! only with `Options::gec`. The policy itself (bucketing by bit length, GPU or CPU, the CPU re-checks,
+//! device-loss recovery) is `Hybrid`'s; see its module docs.
 
 use crate::cache::FileCache;
 use crate::log::StderrObserver;
