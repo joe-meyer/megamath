@@ -4,7 +4,7 @@ What issue #21's two costs come to, and what overlapping and remembering them ga
 `2026-12-25-engine-overhead.md` ("before" below is that state).
 
 RTX 4070 Laptop GPU (Vulkan, NVIDIA 620.73.04), Ryzen 7 7840HS (16 threads), Linux. "Plain" is 131,075 odd candidates of
-2,029 bits, 185 probable primes. "Early exit" is 32,000 candidates of 2,048 bits run with `--ee`, `--chunk 6 --growth 1.15`: 5,360
+2,029 bits, 184 probable primes. "Early exit" is 32,000 candidates of 2,048 bits run with `--ee`, `--chunk 6 --growth 1.15`: 5,360
 tested in two waves, 2,560 probable primes.
 
 ## Whole process
