@@ -54,8 +54,10 @@ const sampleIdx = (count, k) => { const s = new Set([0, 1, 2, 3, count - 1, coun
 
 // ---- WebGPU plumbing ----
 // Why the adapter cannot run a kernel of `tpi` lanes per number (the rule of the Rust engine), or null.
-const misfit = (a, tpi) => tpi === 1 ? null : !a.hasSubgroups ? "the adapter has no 'subgroups' feature" :
-  a.subgroupMin % tpi || a.subgroupMax % tpi ? "subgroup size " + a.subgroupMin + ".." + a.subgroupMax + " is not a multiple of TPI " + tpi : null;
+// A browser that does not report its subgroup sizes gets WebGPU's defaults for unknown sizes, 4 to 128.
+const misfit = ({ hasSubgroups, subgroupMin: lo = 4, subgroupMax: hi = 128 }, tpi) => tpi === 1 ? null :
+  !hasSubgroups ? "the adapter has no 'subgroups' feature" :
+  lo % tpi || hi % tpi ? "subgroup size " + lo + ".." + hi + " is not a multiple of TPI " + tpi : null;
 async function main(kname) {
   const params = new URLSearchParams(location.search);
   Object.assign(result, { kernel: null, adapter: null, compile: null, tests: [], timing: null, error: null, skipped: null, pass: false, done: false });
