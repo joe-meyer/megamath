@@ -343,6 +343,37 @@ fn write_cache_is_atomic_creates_parents_and_replaces_its_own_key() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_damaged_line_of_a_key_does_not_hide_a_later_valid_one() {
+    let (dir, cache) = temp_cache("lines");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = FileCache::new(&cache);
+    let looked_up = |lines: &[&str]| {
+        std::fs::write(&cache, lines.join("\n") + "\n").unwrap();
+        file.lookup("k")
+    };
+    let (one, two) = ("unrolled 4 64|1", "unrolled32 8 128|2");
+    let (k_one, k_two) = (format!("k|{one}"), format!("k|{two}"));
+    assert_eq!(looked_up(&["k|garbage", &k_two]).as_deref(), Some(two));
+    assert_eq!(looked_up(&[&k_two, "k|garbage"]).as_deref(), Some(two));
+    assert_eq!(
+        looked_up(&["k|garbage", &k_one, &k_two]).as_deref(),
+        Some(one)
+    );
+    assert_eq!(
+        looked_up(&["k2|unrolled 16 64|9", "k|unrolled 4 64|nan", &k_one]).as_deref(),
+        Some(one)
+    );
+    assert_eq!(
+        looked_up(&["k|garbage", "k|worse"]).as_deref(),
+        Some("garbage")
+    );
+    assert_eq!(looked_up(&["k2|unrolled 16 64|9", "k"]), None);
+    file.store("k", two);
+    assert_eq!(file.lookup("k").as_deref(), Some(two));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---- limb classes: tuning is shared by every bit length with the same kernel shape ----
 
 #[test]
