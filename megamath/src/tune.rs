@@ -59,13 +59,13 @@ fn symmetric_tpis(scheme: LimbScheme) -> &'static [u32] {
 }
 
 /// The tuning class of `bits`-bit numbers: the minimum 13-bit limb count `limbs_for_bits(bits)`
-/// (R > 16n), at least 4 (`MIN_LIMBS`: every bit length that needs four limbs or fewer, up to 48 bits
-/// and down to the 2-bit number 3, builds the same kernels). For the 13-bit scheme every bit length of a class builds the same kernel for
-/// each cooperative width (the limb count is that minimum rounded up to a multiple of `tpi`), so the
-/// tuned configuration, the cache entry and the self-test are shared by the whole class. A 32-bit
-/// kernel's limb count can differ between lengths of one class (it is smaller below the class's
-/// representative length): the tuned (scheme, tpi, wg) shape is shared, but the kernel built for an
-/// exact length is a different program; see the note on `autotune` and the engine's extra self-test.
+/// (R > 16n), at least `MIN_LIMBS` = 4, so every length up to 48 bits (down to the 2-bit number 3) is
+/// one class. For the 13-bit scheme every bit length of a class builds the same kernel for each width
+/// (the limb count is that minimum rounded up to a multiple of `tpi`), so the tuned configuration, the
+/// cache entry and the self-test are shared by the whole class. A 32-bit kernel's limb count can differ
+/// between lengths of one class (it is smaller below the class's representative length): the tuned
+/// (scheme, tpi, wg) shape is shared, but the kernel built for an exact length is a different program;
+/// see the note on `autotune` and the engine's extra self-test.
 pub fn limb_class(bits: u32) -> u32 {
     (limbs_for_bits(bits) as u32).max(MIN_LIMBS)
 }
@@ -169,8 +169,9 @@ fn no_candidates_reason(gpu: &Gpu, bits: u32, choice: SchemeChoice) -> String {
 
 /// Why a device offering `have` can never run the limb scheme `choice` forces, or `None`: `Auto`, and a
 /// forced scheme the device has the capabilities for, are fine. A forced scheme the device lacks (32-bit
-/// limbs without `SHADER_INT64`, or without subgroups, which every 32-bit kernel uses) fails every autotune, so [`crate::policy::Hybrid`] refuses it once,
-/// when it opens the device, instead of once per bucket.
+/// limbs without `SHADER_INT64`, or without subgroups, which every 32-bit kernel uses) fails every
+/// autotune, so [`crate::policy::Hybrid`] refuses it once, when it opens the device, instead of once per
+/// bucket.
 pub fn scheme_refusal(have: Caps, choice: SchemeChoice) -> Option<String> {
     let SchemeChoice::Only(scheme) = choice else {
         return None;
@@ -191,11 +192,12 @@ pub fn scheme_refusal(have: Caps, choice: SchemeChoice) -> Option<String> {
 
 /// Verified squarings per second for `cfg` (one squaring = one Montgomery squaring of one number).
 /// Work grows from a small dispatch, so no single submission runs long enough to trip a driver
-/// watchdog (one squaring per number for the one-lane kernels, which run at a fraction of the
-/// cooperative rate at large sizes, on the slowest adapters). The kernel is the device's shared
-/// squaring kernel for `cfg` ([`Gpu::kernel_async`]): compiled once, every timed dispatch reuses it, and so does the self-test that follows (compiling
-/// used to be repeated for each of the ten or so dispatches, which dominated tuning on a software
-/// rasteriser).
+/// watchdog. The one-lane kernels start at one squaring per number: at large sizes they run at a
+/// fraction of the cooperative rate.
+///
+/// The kernel is the device's shared squaring kernel for `cfg` ([`Gpu::kernel_async`]): compiled once,
+/// every timed dispatch reuses it, and so does the self-test that follows (compiling used to be
+/// repeated for each of the ten or so dispatches, which dominated tuning on a software rasteriser).
 pub async fn measure(gpu: &Gpu, cfg: KernelConfig) -> Result<f64, String> {
     // Validates `cfg` and checks the device's health before compiling.
     let kernel = gpu.kernel_async(cfg, Mode::Squaring).await?;
