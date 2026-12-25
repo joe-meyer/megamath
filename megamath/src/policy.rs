@@ -16,7 +16,7 @@
 //! Everything it would otherwise print goes to the [`Observer`] it was opened with.
 
 use crate::error::Error;
-use crate::executor::gpu::runner::{DEFAULT_CAPACITY, Runner};
+use crate::executor::gpu::runner::{DEFAULT_CAPACITY, Runner, capacity_for};
 use crate::executor::gpu::{AdapterSelector, Gpu, is_device_error, same_adapter};
 use crate::kernel::KernelConfig;
 use crate::observe::{AlarmSource, Event, Observer};
@@ -32,7 +32,8 @@ use web_time::Instant;
 /// Where [`Hybrid`] is allowed to run its tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    /// GPU when one opens (and has subgroups), otherwise the CPU.
+    /// GPU when one opens (and has subgroups), otherwise the CPU. Candidates of at most
+    /// [`Options::cpu_max_bits`] bits run on the CPU even then, because it is faster at them.
     Auto,
     /// GPU only: `verdicts` fails if no adapter opens at [`Hybrid::open`]. Buckets still fall back
     /// to the CPU when autotuning or the runner returns an ordinary `Err` (counted in
@@ -42,6 +43,13 @@ pub enum Backend {
     /// CPU only.
     Cpu,
 }
+
+/// The default [`Options::cpu_max_bits`]: one 64-bit word natively. A GPU run has to work out `R mod n`,
+/// `2R mod n` and `-n^-1` for every candidate on the CPU first, and up to one word that costs the CPU
+/// about as much as the whole Fermat test does. On an RTX 4070 Laptop with a 16-thread CPU, the CPU
+/// was faster up to 64 bits and the GPU from 96. A browser page, which has one thread and was not
+/// measured, keeps every length on the GPU.
+pub const DEFAULT_CPU_MAX_BITS: u32 = if cfg!(target_arch = "wasm32") { 0 } else { 64 };
 
 /// What [`Hybrid`] was asked to do.
 #[derive(Clone, Debug)]
@@ -59,10 +67,14 @@ pub struct Options {
     /// probable prime is always re-checked.
     pub verify_rate: u32,
     /// Bit-length buckets with fewer candidates than this run on the CPU (tuning and dispatch
-    /// overhead is not worth it). This is the only size-based reason a bucket skips the GPU: the bit
-    /// length itself does not matter, the GPU is used from 2-bit numbers (n = 3) up. (A failed
-    /// autotune or runner `Err` also sends a bucket to the CPU; see [`Backend::Gpu`].)
+    /// overhead is not worth it). Under [`Backend::Gpu`] this is the only size-based reason a bucket
+    /// skips the GPU, which is then used from 2-bit numbers (n = 3) up; under [`Backend::Auto`] see also
+    /// [`Options::cpu_max_bits`]. (A failed autotune or runner `Err` also sends a bucket to the CPU;
+    /// see [`Backend::Gpu`].)
     pub min_gpu_batch: usize,
+    /// Under [`Backend::Auto`], candidates of at most this many bits run on the CPU whatever the size
+    /// of their bucket (0 = none; [`DEFAULT_CPU_MAX_BITS`] by default). The other backends ignore it.
+    pub cpu_max_bits: u32,
     /// Most candidates per GPU dispatch ([`DEFAULT_CAPACITY`] by default).
     pub capacity: u32,
     /// CPU worker threads, 0 = all cores.
@@ -104,6 +116,7 @@ impl Default for Options {
             scheme: tune::SchemeChoice::Auto,
             verify_rate: 4096,
             min_gpu_batch: 64,
+            cpu_max_bits: DEFAULT_CPU_MAX_BITS,
             capacity: DEFAULT_CAPACITY,
             threads: 0,
             device_retries: 2,
@@ -202,7 +215,7 @@ fn count_alarms(
 /// What one GPU attempt at a bucket gave.
 enum GpuRun {
     Done(Vec<Verdict>),
-    /// Use the CPU: no GPU, a small bucket, or an ordinary error (already counted).
+    /// Use the CPU: no GPU, a small bucket, small numbers, or an ordinary error (already counted).
     Cpu,
     /// The device failed; re-open it and re-run the bucket.
     DeviceFailure(String),
@@ -248,6 +261,12 @@ fn adapter_refusal(
         return Some(format!("{adapter} lacks subgroup support"));
     }
     tune::scheme_refusal(caps, scheme).map(|why| format!("{adapter}: {why}"))
+}
+
+/// Whether a bucket of `count` candidates of `bits` bits goes to the GPU when there is one.
+fn worth_the_gpu(opts: &Options, bits: u32, count: usize) -> bool {
+    let small_numbers = opts.backend == Backend::Auto && bits <= opts.cpu_max_bits;
+    count >= opts.min_gpu_batch && !small_numbers
 }
 
 /// How a recovery attempt ended.
@@ -313,8 +332,8 @@ pub struct Hybrid {
     gpu_err: Option<String>,
     /// Set when a device-level failure could not be recovered: CPU-only from then on.
     cpu_only: Option<String>,
-    /// One runner per bit length (a runner bakes its exact `bits`); `None` records that building it
-    /// failed.
+    /// One runner per bit length (a runner bakes its exact `bits`), sized for the largest bucket of that
+    /// length so far; `None` records that building it failed.
     runners: HashMap<u32, Option<Runner>>,
     /// The tuned kernel shape per limb class (`tune::limb_class`), shared by every bit length in the
     /// class; the error is why tuning the class failed. Kept across device re-opens.
@@ -652,12 +671,18 @@ impl Hybrid {
         let Some(gpu) = self.gpu.as_ref() else {
             return GpuRun::Cpu;
         };
-        // The only size rule: a bucket under min_gpu_batch is not worth the GPU. Any bit length from 2
-        // (n = 3) up is fine; buckets only hold odd n >= 3.
-        if nums.len() < self.opts.min_gpu_batch {
+        // The GPU can run any bit length from 2 (n = 3) up; buckets only hold odd n >= 3.
+        if !worth_the_gpu(&self.opts, bits, nums.len()) {
             return GpuRun::Cpu;
         }
-        if !self.runners.contains_key(&bits) {
+        let capacity = capacity_for(nums.len(), self.opts.capacity);
+        let usable = match self.runners.get(&bits) {
+            Some(Some(runner)) => !runner.outgrown_by(capacity),
+            Some(None) => true,
+            None => false,
+        };
+        if !usable {
+            self.runners.remove(&bits);
             let t = Instant::now();
             // Tune once per limb class, not per bit length; the Runner is still per exact length.
             let class = tune::limb_class(bits);
@@ -698,7 +723,7 @@ impl Hybrid {
                     )
                     .await
                     {
-                        Ok(()) => self.build_runner(gpu, cfg, bits).await,
+                        Ok(()) => self.build_runner(gpu, cfg, bits, capacity).await,
                         Err(e) => Err(e),
                     }
                 }
@@ -750,15 +775,16 @@ impl Hybrid {
         ))
     }
 
-    /// The runner for `bits`-bit candidates with kernel configuration `cfg` (the Gerbicz state too
+    /// The runner for `bits`-bit candidates, `capacity` a dispatch, with kernel configuration `cfg` (the Gerbicz state too
     /// with `Options::gec`).
     async fn build_runner(
         &self,
         gpu: &Gpu,
         cfg: KernelConfig,
         bits: u32,
+        capacity: u32,
     ) -> Result<Runner, String> {
-        let mut runner = Runner::new_async(gpu, cfg, bits, self.opts.capacity).await?;
+        let mut runner = Runner::new_async(gpu, cfg, bits, capacity).await?;
         runner.set_threads(self.opts.threads);
         if self.opts.gec {
             runner.enable_gec_async(gpu).await?;
@@ -956,6 +982,26 @@ mod tests {
             adapter_refusal(Backend::Gpu, false, Caps::BROWSER, Auto, "g"),
             None
         );
+    }
+
+    #[test]
+    fn auto_keeps_small_numbers_on_the_cpu_and_a_demanded_gpu_takes_them() {
+        let opts = |backend, cpu_max_bits| Options {
+            backend,
+            cpu_max_bits,
+            min_gpu_batch: 10,
+            ..Options::default()
+        };
+        let auto = opts(Backend::Auto, 64);
+        assert!(!worth_the_gpu(&auto, 2, 1 << 20));
+        assert!(!worth_the_gpu(&auto, 64, 1 << 20));
+        assert!(worth_the_gpu(&auto, 65, 10));
+        assert!(!worth_the_gpu(&auto, 65, 9), "a small bucket");
+        assert!(worth_the_gpu(&opts(Backend::Auto, 0), 2, 10), "rule off");
+        let gpu = opts(Backend::Gpu, 64);
+        assert!(worth_the_gpu(&gpu, 2, 10), "the caller asked for the GPU");
+        assert!(!worth_the_gpu(&gpu, 2, 9));
+        assert_eq!(Options::default().cpu_max_bits, DEFAULT_CPU_MAX_BITS);
     }
 
     /// Runs `integrity_pass` with a fake CPU that calls exactly the candidates in `primes` probable

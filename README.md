@@ -89,7 +89,8 @@ cargo run --release -p megamath-cli --example make_candidates -- --bits 2029 131
 
 Useful flags: `--backend auto|gpu|cpu`, `--adapter SUBSTR` and `--vk-backend SUBSTR` to pick a device, `--limbs
 auto|13|32`, `--retune`, `--cache PATH | --no-cache`, `--verify-rate N`, `--capacity N`, `--gec`, `--repeat N`. Run `megamath` with no
-arguments for the full usage. The tuning cache lives at `$MEGAMATH_CACHE`, else `%LOCALAPPDATA%\megamath\tune.cache`
+arguments for the full usage. `--backend auto` uses the GPU when there is one, except for candidates of at most 64 bits, which
+the CPU tests faster. The tuning cache lives at `$MEGAMATH_CACHE`, else `%LOCALAPPDATA%\megamath\tune.cache`
 (Windows) or `$XDG_CACHE_HOME/megamath/tune.cache` / `~/.cache/megamath/tune.cache`.
 
 ## Error checking (Gerbicz)

@@ -498,3 +498,85 @@ fn a_chunk_prepared_without_a_device_runs_to_the_same_verdicts() {
         []
     );
 }
+
+/// A runner's first call ramps up from one iteration a dispatch (the watchdog protection); later calls
+/// start at the length it learned, shortened for a dispatch larger than the one it learned from. A new
+/// runner starts over.
+#[test]
+fn the_dispatch_ramp_runs_once_per_runner() {
+    let cfg = KernelConfig::new(8, 64, Variant::Unrolled);
+    let Some(gpu) = common::open_gpu(cfg) else {
+        return;
+    };
+    let bits = 300u32;
+    let cfg = KernelConfig::for_bits_scheme(LimbScheme::Limb13, bits, 8, 64, Variant::Unrolled);
+    let per_group = cfg.instances_per_workgroup();
+    let ns = mixed(bits, 3 * per_group - 3, 3, 0x9ACE_0001);
+    let want: Vec<Verdict> = ns
+        .iter()
+        .map(|n| Verdict::from_prp(fermat_base2(n)))
+        .collect();
+    let few = &ns[..per_group as usize];
+    let new_runner = || {
+        let mut r = pollster::block_on(Runner::new_async(&gpu, cfg, bits, 3 * per_group)).unwrap();
+        // No dispatch reaches the target, so the length doubles every time.
+        r.target_secs = 1e9;
+        r
+    };
+    let mut runner = new_runner();
+    let mut dispatches = |ns: &[BigUint], want: &[Verdict]| {
+        let before = runner.stats.dispatches;
+        let got = pollster::block_on(runner.fermat_async(&gpu, ns)).expect("fermat");
+        assert_eq!(got, want);
+        runner.stats.dispatches - before
+    };
+    // 299 iterations: 1 + 2 + ... + 128 = 255 in eight dispatches, then the remaining 44.
+    assert_eq!(dispatches(few, &want[..few.len()]), 9, "the first call");
+    // Learned: 512 iterations for one workgroup, so 170 for three.
+    assert_eq!(dispatches(&ns, &want), 2, "three times the workgroups");
+    assert_eq!(dispatches(&ns, &want), 1);
+    assert_eq!(dispatches(few, &want[..few.len()]), 1);
+    let mut fresh = new_runner();
+    pollster::block_on(fresh.fermat_async(&gpu, few)).expect("fermat");
+    assert_eq!(
+        fresh.stats.dispatches, 9,
+        "a new runner has learned nothing"
+    );
+}
+
+/// Host work overlaps the GPU in a call of several chunks: the verdicts keep their order at every number
+/// of host threads, plain and checked, and a bad candidate in a later chunk is still named by its index.
+#[test]
+fn overlapped_chunks_keep_their_order_and_report_a_bad_candidate_by_its_index() {
+    let cfg = KernelConfig::new(8, 64, Variant::Unrolled);
+    let Some(gpu) = common::open_gpu(cfg) else {
+        return;
+    };
+    let bits = 255u32;
+    let mut ns = mixed(bits, 70, 9, 0x9ACE_0002);
+    // Spread the probable primes over the chunks.
+    for i in 0..9 {
+        ns.swap(70 + i, i * 8);
+    }
+    let want: Vec<Verdict> = ns
+        .iter()
+        .map(|n| Verdict::from_prp(fermat_base2(n)))
+        .collect();
+    let cfg = KernelConfig::for_bits_scheme(LimbScheme::Limb13, bits, 8, 64, Variant::Unrolled);
+    let mut runner = pollster::block_on(Runner::new_async(&gpu, cfg, bits, 16)).expect("runner");
+    pollster::block_on(runner.enable_gec_async(&gpu)).expect("gec");
+    for threads in [0, 1, 3] {
+        runner.set_threads(threads);
+        let plain = pollster::block_on(runner.fermat_async(&gpu, &ns)).expect("plain");
+        assert_eq!(plain, want, "{threads} threads");
+        let checked = pollster::block_on(runner.fermat_checked_async(&gpu, &ns)).expect("checked");
+        assert_eq!(checked, want, "{threads} threads, checked");
+    }
+    assert_eq!(runner.stats.tests, 6 * ns.len() as u64);
+    let mut bad = ns.clone();
+    bad[60] += 1u32;
+    let err = pollster::block_on(runner.fermat_async(&gpu, &bad)).expect_err("an even candidate");
+    assert!(err.contains("candidate 60 must be odd"), "{err}");
+    let again = pollster::block_on(runner.fermat_async(&gpu, &ns)).expect("the runner still works");
+    assert_eq!(again, want);
+}

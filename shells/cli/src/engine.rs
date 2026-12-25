@@ -39,6 +39,8 @@ pub struct Options {
     pub verify_rate: u32,
     /// Bit-length buckets with fewer candidates than this run on the CPU.
     pub min_gpu_batch: usize,
+    /// With `Backend::Auto`, candidates of at most this many bits run on the CPU (0 = none).
+    pub cpu_max_bits: u32,
     /// Most candidates per GPU dispatch ([`DEFAULT_CAPACITY`] by default).
     pub capacity: u32,
     /// CPU worker threads, 0 = all cores.
@@ -69,6 +71,7 @@ impl Default for Options {
             scheme: p.scheme,
             verify_rate: p.verify_rate,
             min_gpu_batch: p.min_gpu_batch,
+            cpu_max_bits: p.cpu_max_bits,
             capacity: p.capacity,
             threads: p.threads,
             device_retries: p.device_retries,
@@ -91,6 +94,7 @@ impl Options {
             scheme: self.scheme,
             verify_rate: self.verify_rate,
             min_gpu_batch: self.min_gpu_batch,
+            cpu_max_bits: self.cpu_max_bits,
             capacity: self.capacity,
             threads: self.threads,
             device_retries: self.device_retries,
