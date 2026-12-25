@@ -24,6 +24,17 @@
 //! above `Thresholds::default().gpu` limbs when an adapter is found (with 64-bit integers emulated
 //! where it lacks `SHADER_INT64`).
 //!
+//! A checked engine run can be stopped and continued:
+//!
+//!   cargo run --release -p megamath --example mersenne_prp -- 1257787 --engine --checkpoint m1257787.ckpt
+//!   cargo run --release -p megamath --example mersenne_prp -- 1257787 --engine --checkpoint m1257787.ckpt --resume
+//!
+//! `--checkpoint FILE` writes a verified checkpoint to FILE every `--save-every MINUTES` (default 10)
+//! and when the run stops: on Ctrl-C (a second one quits without saving), after `--iters N` squarings or
+//! after `--seconds S`, each at the end of a block of `--block N` squarings (default 1,000; a resumed run
+//! keeps the checkpoint's). `--resume` continues from FILE, on any device, or starts the test if there is
+//! no such file; without it an existing FILE is an error, not overwritten. FILE stays when the test ends.
+//!
 //! `--engine` computes and prints `3^(2^p) mod N` (a probable prime gives 9); the other paths
 //! compute `3^(N-1) mod N` (a probable prime gives 1).
 
@@ -31,8 +42,18 @@
 mod gpu_env;
 
 use megamath::arith::hugeint::{Thresholds, mul_limbs};
+use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::hugemul::HugeMul;
-use std::time::Instant;
+use megamath::executor::gpu::mersenne::{
+    CheckOptions, Checkpoint, Control, Progress, Prp3Outcome, Prp3Report, StopAt, prp3_async,
+    prp3_run_async,
+};
+use std::fs::File;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// `v >> bits`, as limbs.
 fn shift_right(v: &[u32], bits: usize) -> Vec<u32> {
@@ -104,63 +125,273 @@ fn times_three(x: &[u32]) -> Vec<u32> {
     out
 }
 
+fn fail(msg: String) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(1)
+}
+
+/// The command line: the exponent, the flags, and the options that take a value.
+struct Args {
+    p: usize,
+    flags: Vec<String>,
+    values: Vec<(String, String)>,
+}
+
+const FLAGS: [&str; 6] = [
+    "--cpu",
+    "--gpu",
+    "--engine",
+    "--no-check",
+    "--emulated",
+    "--resume",
+];
+const VALUES: [&str; 5] = [
+    "--checkpoint",
+    "--save-every",
+    "--iters",
+    "--seconds",
+    "--block",
+];
+
+impl Args {
+    fn parse() -> Result<Args, String> {
+        let (mut p, mut flags, mut values) = (None, Vec::new(), Vec::new());
+        let mut args = std::env::args().skip(1);
+        while let Some(a) = args.next() {
+            if FLAGS.contains(&a.as_str()) {
+                flags.push(a);
+            } else if VALUES.contains(&a.as_str()) {
+                let v = args.next().ok_or_else(|| format!("{a} needs a value"))?;
+                values.push((a, v));
+            } else if p.is_none() {
+                p = Some(a.parse().map_err(|_| format!("unknown argument {a}"))?);
+            } else {
+                return Err(format!("unknown argument {a}"));
+            }
+        }
+        let p = p.ok_or(
+            "usage: mersenne_prp <odd exponent p >= 5> [--cpu | --gpu | --engine [--no-check | \
+             --emulated] [--checkpoint FILE [--resume] [--save-every MINUTES]] [--iters N] \
+             [--seconds S] [--block N]]",
+        )?;
+        let args = Args { p, flags, values };
+        if !args.has("--engine") || args.has("--no-check") {
+            for name in VALUES.iter().chain(&["--resume"]) {
+                if args.has(name) || args.value(name).is_some() {
+                    return Err(format!("{name} needs a checked engine run (--engine)"));
+                }
+            }
+        }
+        if args.value("--checkpoint").is_none() {
+            for name in ["--resume", "--save-every"] {
+                if args.has(name) || args.value(name).is_some() {
+                    return Err(format!("{name} needs --checkpoint FILE"));
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
+        let found = self.values.iter().rev().find(|(n, _)| n == name)?;
+        Some(&found.1)
+    }
+
+    fn number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, String> {
+        self.value(name)
+            .map(|v| v.parse().map_err(|_| format!("{name}: bad number {v}")))
+            .transpose()
+    }
+
+    /// A length of time given in units of `unit` seconds.
+    fn duration(&self, name: &str, unit: f64) -> Result<Option<Duration>, String> {
+        self.number::<f64>(name)?
+            .map(|v| Duration::try_from_secs_f64(v * unit).map_err(|e| format!("{name}: {e}")))
+            .transpose()
+    }
+}
+
+/// The file a checkpoint for `path` is written to before it replaces `path`.
+fn beside(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    name.into()
+}
+
+/// `Err` when no checkpoint can be written for `path`, so that a run fails before it does any work.
+fn check_writable(path: &Path) -> std::io::Result<()> {
+    File::create(beside(path))?;
+    std::fs::remove_file(beside(path))
+}
+
+/// Replaces `path` with the checkpoint, whole or not at all: written beside it, then renamed onto it.
+fn write_checkpoint(path: &Path, c: &Checkpoint) -> std::io::Result<()> {
+    let mut file = File::create(beside(path))?;
+    file.write_all(&c.to_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(beside(path), path)
+}
+
+/// The checkpoint to continue from: `None` to start the test.
+fn read_checkpoint(path: &Path, resume: bool) -> Result<Option<Checkpoint>, String> {
+    let name = path.display();
+    match std::fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{name}: {e}")),
+        Ok(_) if !resume => Err(format!(
+            "{name} exists; add --resume to continue from it, or move it away"
+        )),
+        Ok(bytes) => Checkpoint::from_bytes(&bytes)
+            .map(Some)
+            .map_err(|e| format!("{name}: {e}")),
+    }
+}
+
+/// The checked engine run. `None` when it was stopped (and saved, with `--checkpoint`).
+fn checked_run(gpu: &Gpu, p: u32, args: &Args) -> Result<Option<Prp3Report>, String> {
+    let file = args.value("--checkpoint").map(PathBuf::from);
+    let from = match &file {
+        Some(path) => {
+            let from = read_checkpoint(path, args.has("--resume"))?;
+            check_writable(path)
+                .map_err(|e| format!("cannot write beside {}: {e}", path.display()))?;
+            from
+        }
+        None => None,
+    };
+    let mut opts = from.as_ref().map_or_else(CheckOptions::default, |c| {
+        println!(
+            "  resuming after {} squarings, {} verifications passed, {} errors",
+            c.iterations(),
+            c.verifications(),
+            c.errors()
+        );
+        c.options()
+    });
+    if let Some(block) = args.number("--block")? {
+        opts.block = block;
+    }
+    if args.has("--emulated") {
+        opts.int64 = Some(megamath::kernel::Int64Mode::Emulated);
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut rules = vec![StopAt::Flag(flag.clone())];
+    rules.extend(args.number("--iters")?.map(StopAt::Iterations));
+    rules.extend(args.duration("--seconds", 1.0)?.map(StopAt::Elapsed));
+    let every = args
+        .duration("--save-every", 60.0)?
+        .unwrap_or(Duration::from_secs(600));
+    if file.is_some() {
+        ctrlc::set_handler(move || {
+            if flag.swap(true, Ordering::Relaxed) {
+                std::process::exit(130);
+            }
+            eprintln!("  stopping after this block; Ctrl-C again quits without saving");
+        })
+        .map_err(|e| format!("no Ctrl-C handler: {e}"))?;
+    }
+
+    let mut last_save = Duration::ZERO;
+    let mut last_line = from.as_ref().map_or(0, Checkpoint::iterations) / 100_000;
+    let hook = |at: &Progress| {
+        let line = at.done / 100_000;
+        if line > last_line || at.done == at.total {
+            last_line = line;
+            let secs = at.elapsed.as_secs_f64();
+            println!("  {} / {}, {secs:.1} s", at.done, at.total);
+        }
+        if file.is_some() && at.elapsed - last_save >= every {
+            last_save = at.elapsed;
+            return Control::Save.max(StopAt::any(&rules, at));
+        }
+        StopAt::any(&rules, at)
+    };
+    let save = |c: Checkpoint| {
+        if let Some(path) = &file
+            && let Err(e) = write_checkpoint(path, &c)
+        {
+            eprintln!(
+                "warning: {}: {e}; going on without this save",
+                path.display()
+            );
+        }
+    };
+    let run = prp3_run_async(gpu, p, from.as_ref(), &opts, hook, save);
+    let outcome =
+        pollster::block_on(run).map_err(|e| format!("the Mersenne engine failed: {e}"))?;
+    match outcome {
+        Prp3Outcome::Finished(report) => Ok(Some(report)),
+        Prp3Outcome::Stopped(c) => {
+            println!(
+                "2^{p} - 1: stopped after {} of {p} squarings, {} verifications passed, {} errors",
+                c.iterations(),
+                c.verifications(),
+                c.errors()
+            );
+            match &file {
+                Some(path) => {
+                    write_checkpoint(path, &c).map_err(|e| format!("{}: {e}", path.display()))?;
+                    println!("  saved to {}; --resume continues", path.display());
+                }
+                None => println!("  not saved (no --checkpoint FILE)"),
+            }
+            Ok(None)
+        }
+    }
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let p: usize = args.iter().find_map(|a| a.parse().ok()).expect(
-        "usage: mersenne_prp <odd exponent p >= 5> [--cpu | --gpu | --engine [--no-check | --emulated]]",
-    );
+    let args = Args::parse().unwrap_or_else(|e| fail(e));
+    let p = args.p;
     assert!(p >= 5 && p % 2 == 1, "p must be odd and at least 5");
-    if args.iter().any(|a| a == "--engine") {
-        let fail = |msg: String| -> ! {
-            eprintln!("error: {msg}");
-            std::process::exit(1)
-        };
+    if args.has("--engine") {
         let Ok(p32) = u32::try_from(p) else {
             fail(format!("p = {p} does not fit a u32"))
         };
-        let gpu = gpu_env::open().unwrap_or_else(|e| fail(format!("no adapter: {e}")));
-        println!("p = {p}: Mersenne engine on {}", gpu.describe());
-        let unchecked = args.iter().any(|a| a == "--no-check");
-        let emulated = args.iter().any(|a| a == "--emulated");
-        if unchecked && emulated {
+        let unchecked = args.has("--no-check");
+        if unchecked && args.has("--emulated") {
             fail("--emulated runs the checked engine; drop --no-check".to_string());
         }
+        let gpu = gpu_env::open().unwrap_or_else(|e| fail(format!("no adapter: {e}")));
+        println!("p = {p}: Mersenne engine on {}", gpu.describe());
         let start = Instant::now();
-        let report = |done: u64, total: u64| {
-            if done.is_multiple_of(100_000) || done == total {
-                println!("  {done} / {total}, {:.1} s", start.elapsed().as_secs_f64());
-            }
-        };
-        use megamath::executor::gpu::mersenne::{CheckOptions, prp3_async, prp3_checked_async};
         let (v, checked) = if unchecked {
-            let v = pollster::block_on(prp3_async(&gpu, p32, report));
+            let report = |done: u64, total: u64| {
+                if done.is_multiple_of(100_000) || done == total {
+                    println!("  {done} / {total}, {:.1} s", start.elapsed().as_secs_f64());
+                }
+            };
+            let v = pollster::block_on(prp3_async(&gpu, p32, report))
+                .unwrap_or_else(|e| fail(format!("the Mersenne engine failed: {e}")));
             (v, None)
         } else {
-            match pollster::block_on(prp3_checked_async(
-                &gpu,
-                p32,
-                &CheckOptions {
-                    int64: emulated.then_some(megamath::kernel::Int64Mode::Emulated),
-                    ..CheckOptions::default()
-                },
-                report,
-            )) {
-                Ok(r) => (Ok(r.residue), Some((r.verifications, r.errors))),
-                Err(e) => (Err(e), None),
+            match checked_run(&gpu, p32, &args) {
+                Ok(Some(r)) => (r.residue, Some((r.verifications, r.errors))),
+                Ok(None) => return,
+                Err(e) => fail(e),
             }
         };
-        let v = v.unwrap_or_else(|e| fail(format!("the Mersenne engine failed: {e}")));
         let secs = start.elapsed().as_secs_f64();
         let digits = v.to_u64_digits();
+        let pace = if args.has("--resume") {
+            String::new()
+        } else {
+            format!(", {:.3} ms per squaring", secs * 1000.0 / p as f64)
+        };
         println!(
-            "2^{p} - 1: {} (3^(2^p) mod N low 64 bits = {:016x}), {secs:.1} s, {:.3} ms per squaring",
+            "2^{p} - 1: {} (3^(2^p) mod N low 64 bits = {:016x}), {secs:.1} s{pace}",
             if v == num_bigint::BigUint::from(9u32) {
                 "probably prime"
             } else {
                 "composite"
             },
             digits.first().copied().unwrap_or(0),
-            secs * 1000.0 / p as f64
         );
         match checked {
             Some((verifications, errors)) => println!(
@@ -173,7 +404,7 @@ fn main() {
         }
         return;
     }
-    let cpu_only = args.iter().any(|a| a == "--cpu");
+    let cpu_only = args.has("--cpu");
     let thresholds = Thresholds::default();
     let width = p.div_ceil(32);
 
@@ -183,7 +414,7 @@ fn main() {
             .ok()
             .map(|m| (g, m))
     });
-    let force_gpu = args.iter().any(|a| a == "--gpu");
+    let force_gpu = args.has("--gpu");
     let on_gpu = gpu_mul.is_some() && (force_gpu || width >= thresholds.gpu);
     match (&gpu, on_gpu) {
         (Some(g), true) => println!(
