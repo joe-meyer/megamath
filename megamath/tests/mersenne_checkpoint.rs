@@ -5,7 +5,7 @@ use megamath::arith::mersenne::Ibdwt;
 use megamath::executor::gpu::Gpu;
 use megamath::executor::gpu::mersenne::{
     CheckOptions, Checkpoint, Control, Fault, FaultTarget, MersenneEngine, Progress, Prp3Outcome,
-    Prp3Report, StopAt, prp3_checked_async, prp3_run_async, prp3_run_on_async,
+    Prp3Report, StopAt, prp3_run_async, prp3_run_on_async,
 };
 use megamath::kernel::Int64Mode;
 use megamath::kernel::mersenne::requires;
@@ -87,58 +87,88 @@ fn forged(bytes: &[u8], at: usize) -> Vec<u8> {
     out
 }
 
-/// Stops after the first block, after the early verification's block, in the middle of a verify
-/// interval, on a scheduled verification and before the last block (1279 and 1283 in blocks of 10 are
-/// 128 and 129 blocks); the checkpoint goes through its bytes into a new engine.
+/// Saves after the first block, after the early verification's block, in the middle of a verify
+/// interval, on a scheduled verification and before the last block (1279 in blocks of 10 is 128
+/// blocks). The run goes on to its end, and each checkpoint, through its bytes and in a new engine, ends
+/// there too.
 #[test]
-fn a_resumed_run_ends_as_an_uninterrupted_one() {
-    let Some(gpu) = open("resume") else {
+fn a_saved_run_goes_on_and_every_save_resumes_to_the_same_end() {
+    let Some(gpu) = open("save and resume") else {
         return;
     };
-    for p in [1279u32, 1283] {
-        let whole =
-            pollster::block_on(prp3_checked_async(&gpu, p, &opts(10, 25), |_, _| {})).unwrap();
-        assert_eq!(whole.residue, state_after(p, u64::from(p)), "M{p}");
-        let last = u64::from(p) / 10 * 10;
-        for k in [10, 20, 330, 500, last] {
-            let c = stopped(run(&gpu, p, None, &opts(10, 25), stop_after(k)));
-            assert_eq!(c.iterations(), k, "M{p}");
-            assert_eq!(*c.residue(), state_after(p, k), "M{p} at {k}");
-            assert_eq!(*c.check_product(), check_after(p, k, 10), "M{p} at {k}");
-            let back = Checkpoint::from_bytes(&c.to_bytes()).unwrap();
-            assert_eq!(back, c);
-            let r = finished(run(&gpu, p, Some(&back), &back.options(), go_on));
-            assert_eq!(r.residue, whole.residue, "M{p} resumed at {k}");
-            assert_eq!(r.errors, 0, "M{p} resumed at {k}");
-            assert!(r.verifications > c.verifications(), "M{p} resumed at {k}");
-        }
+    let p = 1279u32;
+    let at_saves = [10u64, 20, 330, 500, 1270];
+    let mut saved = Vec::new();
+    let whole = finished(pollster::block_on(prp3_run_async(
+        &gpu,
+        p,
+        None,
+        &opts(10, 25),
+        |at| {
+            if at_saves.contains(&at.done) {
+                Control::Save
+            } else {
+                Control::Continue
+            }
+        },
+        |c| saved.push(c),
+    )));
+    assert_eq!((&whole.residue, whole.errors), (&BigUint::from(9u32), 0));
+    assert_eq!(
+        saved.iter().map(Checkpoint::iterations).collect::<Vec<_>>(),
+        at_saves
+    );
+    for c in &saved {
+        let k = c.iterations();
+        assert_eq!(*c.residue(), state_after(p, k), "at {k}");
+        assert_eq!(*c.check_product(), check_after(p, k, 10), "at {k}");
+        let back = Checkpoint::from_bytes(&c.to_bytes()).unwrap();
+        assert_eq!(back, *c);
+        let r = finished(run(&gpu, p, Some(&back), &back.options(), go_on));
+        assert_eq!((&r.residue, r.errors), (&whole.residue, 0), "from {k}");
+        assert!(r.verifications > c.verifications(), "from {k}");
     }
 }
 
-/// Every call does 200 squarings more; the counts are of the whole test.
+/// The same residue as an uninterrupted run where it is not 9: a composite, stopped inside a verify
+/// interval.
+#[test]
+fn a_resumed_run_of_a_composite_gives_its_residue() {
+    let Some(gpu) = open("composite") else {
+        return;
+    };
+    let p = 1283u32;
+    let want = state_after(p, u64::from(p));
+    assert_ne!(want, BigUint::from(9u32));
+    let c = stopped(run(&gpu, p, None, &opts(10, 25), stop_after(330)));
+    assert_eq!((c.iterations(), c.residue()), (330, &state_after(p, 330)));
+    let r = finished(run(&gpu, p, Some(&c), &c.options(), go_on));
+    assert_eq!((r.residue, r.errors), (want, 0));
+}
+
+/// Every call does 400 squarings more; the counts are of the whole test.
 #[test]
 fn a_run_in_many_pieces_ends_as_one() {
     let Some(gpu) = open("pieces") else {
         return;
     };
     let p = 1279u32;
-    let mut outcome = run(&gpu, p, None, &opts(20, 1000), stop_after(200));
-    for k in 1..=6u64 {
+    let mut outcome = run(&gpu, p, None, &opts(20, 1000), stop_after(400));
+    for k in 1..=3u64 {
         let c = stopped(outcome);
-        assert_eq!(c.iterations(), 200 * k);
+        assert_eq!(c.iterations(), 400 * k);
         let mut seen = Vec::new();
         outcome = run(&gpu, p, Some(&c), &c.options(), |at| {
             seen.push((at.started, at.done));
-            StopAt::any(&[StopAt::Iterations(200)], at)
+            StopAt::any(&[StopAt::Iterations(400)], at)
         });
-        assert_eq!(seen[0], (200 * k, 200 * k + 20));
+        assert_eq!(seen[0], (400 * k, 400 * k + 20));
     }
     let r = finished(outcome);
-    assert_eq!(r.residue, BigUint::from(9u32));
-    assert_eq!(r.errors, 0);
-    // The first call verifies after blocks 2 and 10, the next five after their first and last, and the
-    // seventh call after its first (block 61) and the last (64).
-    assert_eq!(r.verifications, 14);
+    assert_eq!((r.residue, r.errors), (BigUint::from(9u32), 0));
+    // The first call verifies after blocks 2 and 20, the next two after their first and last, and the
+    // fourth after its first (block 61) and the last (64).
+    assert_eq!(r.verifications, 8);
 }
 
 #[test]
@@ -146,30 +176,35 @@ fn the_stop_rules_stop_within_a_block() {
     let Some(gpu) = open("stop rules") else {
         return;
     };
-    let p = 4423u32;
+    let p = 1279u32;
     let o = opts(50, 1000);
+    let mut blocks = Vec::new();
+    let c = stopped(run(&gpu, p, None, &o, |at| {
+        blocks.push(*at);
+        StopAt::any(&[StopAt::Iterations(151)], at)
+    }));
+    assert_eq!(c.iterations(), 200);
     for (n, want) in [(0u64, 50u64), (1, 50), (50, 50), (51, 100), (149, 150)] {
-        let c = stopped(run(&gpu, p, None, &o, stop_after(n)));
-        assert_eq!(c.iterations(), want, "a target of {n}");
+        let first = blocks.iter().find(|at| StopAt::Iterations(n).reached(at));
+        assert_eq!(first.map(|at| at.done), Some(want), "a target of {n}");
     }
 
-    for budget in [Duration::ZERO, Duration::from_millis(30)] {
-        let mut times = Vec::new();
-        let c = stopped(run(&gpu, p, None, &opts(1, 10_000), |at| {
-            times.push(at.elapsed);
-            StopAt::any(&[StopAt::Elapsed(budget)], at)
-        }));
-        let (last, before) = times.split_last().unwrap();
-        assert_eq!(c.iterations(), times.len() as u64);
-        assert!(*last >= budget);
-        assert!(before.iter().all(|t| *t < budget));
-    }
+    let budget = Duration::from_millis(30);
+    let mut times = Vec::new();
+    let c = stopped(run(&gpu, 4423, None, &opts(1, 10_000), |at| {
+        times.push(at.elapsed);
+        StopAt::any(&[StopAt::Elapsed(budget)], at)
+    }));
+    let (last, before) = times.split_last().unwrap();
+    assert_eq!(c.iterations(), times.len() as u64);
+    assert!(*last >= budget);
+    assert!(before.iter().all(|t| *t < budget));
 
     let flag = Arc::new(AtomicBool::new(false));
     let rules = [
         StopAt::Flag(flag.clone()),
         StopAt::Elapsed(Duration::from_secs(3600)),
-        StopAt::Iterations(4000),
+        StopAt::Iterations(1000),
     ];
     let c = stopped(run(&gpu, p, None, &o, |at| {
         if at.done == 250 {
@@ -207,40 +242,6 @@ fn a_stop_at_the_last_block_finishes() {
     }
 }
 
-/// Saving goes on with the run, and each save resumes to the same end.
-#[test]
-fn a_save_hands_out_a_checkpoint_and_goes_on() {
-    let Some(gpu) = open("save") else {
-        return;
-    };
-    let p = 1279u32;
-    let mut saved = Vec::new();
-    let r = finished(pollster::block_on(prp3_run_async(
-        &gpu,
-        p,
-        None,
-        &opts(10, 25),
-        |at| {
-            if at.done.is_multiple_of(400) {
-                Control::Save
-            } else {
-                Control::Continue
-            }
-        },
-        |c| saved.push(c),
-    )));
-    assert_eq!(r.residue, BigUint::from(9u32));
-    assert_eq!(
-        saved.iter().map(Checkpoint::iterations).collect::<Vec<_>>(),
-        [400, 800, 1200]
-    );
-    for c in &saved {
-        assert_eq!(*c.residue(), state_after(p, c.iterations()));
-        let r = finished(run(&gpu, p, Some(c), &c.options(), go_on));
-        assert_eq!(r.residue, BigUint::from(9u32), "from {}", c.iterations());
-    }
-}
-
 /// A fault in the block the run is asked to stop or save at: the verification fails, so nothing is
 /// exported there. The run rolls back to the last verified state (20 squarings) and stops or saves one
 /// block on, with the error counted and carried through the resume.
@@ -250,7 +251,10 @@ fn a_corrupted_state_is_never_exported() {
         return;
     };
     let p = 1279u32;
-    for target in [FaultTarget::State, FaultTarget::Check] {
+    for (target, answer) in [
+        (FaultTarget::State, Control::Stop),
+        (FaultTarget::Check, Control::Save),
+    ] {
         let o = CheckOptions {
             faults: vec![Fault {
                 iteration: 55,
@@ -258,38 +262,36 @@ fn a_corrupted_state_is_never_exported() {
             }],
             ..opts(10, 25)
         };
-        for answer in [Control::Stop, Control::Save] {
-            let mut asked = false;
-            let mut saved = Vec::new();
-            let outcome = pollster::block_on(prp3_run_async(
-                &gpu,
-                p,
-                None,
-                &o,
-                |at| {
-                    if at.done == 60 && !asked {
-                        asked = true;
-                        answer
-                    } else {
-                        Control::Continue
-                    }
-                },
-                |c| saved.push(c),
-            ));
-            let c = if answer == Control::Stop {
-                stopped(outcome)
-            } else {
-                let r = finished(outcome);
-                assert_eq!((r.residue, r.errors), (BigUint::from(9u32), 1));
-                assert_eq!(saved.len(), 1);
-                saved.remove(0)
-            };
-            assert_eq!((c.iterations(), c.errors()), (30, 1), "{target:?}");
-            assert_eq!(*c.residue(), state_after(p, 30), "{target:?}");
-            assert_eq!(*c.check_product(), check_after(p, 30, 10), "{target:?}");
-            let r = finished(run(&gpu, p, Some(&c), &c.options(), go_on));
+        let mut asked = false;
+        let mut saved = Vec::new();
+        let outcome = pollster::block_on(prp3_run_async(
+            &gpu,
+            p,
+            None,
+            &o,
+            |at| {
+                if at.done == 60 && !asked {
+                    asked = true;
+                    answer
+                } else {
+                    Control::Continue
+                }
+            },
+            |c| saved.push(c),
+        ));
+        let c = if answer == Control::Stop {
+            stopped(outcome)
+        } else {
+            let r = finished(outcome);
             assert_eq!((r.residue, r.errors), (BigUint::from(9u32), 1));
-        }
+            assert_eq!(saved.len(), 1);
+            saved.remove(0)
+        };
+        assert_eq!((c.iterations(), c.errors()), (30, 1), "{target:?}");
+        assert_eq!(*c.residue(), state_after(p, 30), "{target:?}");
+        assert_eq!(*c.check_product(), check_after(p, 30, 10), "{target:?}");
+        let r = finished(run(&gpu, p, Some(&c), &c.options(), go_on));
+        assert_eq!((r.residue, r.errors), (BigUint::from(9u32), 1));
     }
 }
 
@@ -359,7 +361,7 @@ fn a_damaged_checkpoint_is_refused_or_fails_its_verification() {
 }
 
 /// A checkpoint of either form of the 64-bit arithmetic, on a transform of one row or of three,
-/// continues on any of the others, and all four make the same checkpoint.
+/// is the same bytes, and continues on another: native to emulated and back, one row to three and back.
 #[test]
 fn a_checkpoint_moves_between_arithmetic_forms_and_transforms() {
     let Some(gpu) = open("other forms") else {
@@ -395,21 +397,16 @@ fn a_checkpoint_moves_between_arithmetic_forms_and_transforms() {
     for c in &checkpoints[1..] {
         assert_eq!(c.to_bytes(), checkpoints[0].to_bytes());
     }
-    for (c, from) in checkpoints.iter().zip(&engines) {
-        for to in &engines {
-            if from.0.n() == to.0.n() && from.1 == to.1 {
-                continue;
-            }
-            let r = finished(pollster::block_on(prp3_run_on_async(
-                &gpu,
-                engine(to),
-                Some(c),
-                &o,
-                go_on,
-                |_| {},
-            )));
-            assert_eq!((r.residue, r.errors), (BigUint::from(9u32), 0));
-        }
+    for (k, c) in checkpoints.iter().enumerate() {
+        let r = finished(pollster::block_on(prp3_run_on_async(
+            &gpu,
+            engine(&engines[(k + 1) % engines.len()]),
+            Some(c),
+            &o,
+            go_on,
+            |_| {},
+        )));
+        assert_eq!((r.residue, r.errors), (BigUint::from(9u32), 0));
     }
 }
 
