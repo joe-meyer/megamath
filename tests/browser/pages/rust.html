@@ -128,7 +128,34 @@ function candidates(bits) {
 const oracle = (ns) => ns.map((n) => (fermat(n) ? 1 : 0));
 
 const { gpu, cpu } = window.__rust;
-const gpuFailed = (e) => { gpu.ok = false; gpu.error = message(e); log("GPU ERROR: " + gpu.error); };
+const failed = (name, part, e) => { part.ok = false; part.error = message(e); log(`${name} ERROR: ${part.error}`); };
+
+function cpuPart(what, ns, want) {
+  if (cpu.error) return;
+  cpu.ran = true;
+  try {
+    if (!checkCpu(what, ns, want)) cpu.ok = false;
+  } catch (e) { failed("CPU", cpu, e); }
+}
+
+async function gpuPart(engine, bits, ns, want) {
+  if (gpu.error) return;
+  gpu.ran = true;
+  try {
+    if (!(await checkGpu(engine, bits, ns, want))) gpu.ok = false;
+  } catch (e) { failed("GPU", gpu, e); }
+}
+
+function refusesMalformed() {
+  const accepted = [];
+  for (const f of [cpu_fermat_hex, cpu_fermat_checked_hex]) {
+    for (const h of ["", "xyz", "-5", "0x1f"]) {
+      try { f(h); accepted.push(`${f.name}("${h}")`); } catch (e) { if (!(message(e).includes("not a hex number"))) throw e; }
+    }
+  }
+  log(`CPU malformed numbers: ${accepted.length ? "ACCEPTED " + accepted.join(", ") : "refused"}`);
+  return accepted.length === 0;
+}
 
 try {
   await init();
@@ -140,31 +167,29 @@ try {
     log("adapter: " + window.__rust.adapter);
     log(`kernel: 13-bit limbs, ${squaring} squaring, tpi ${tpi}, workgroup ${wg}${gec ? ", Gerbicz check on" : ""}`);
     gpu.ok = true;
-  } catch (e) { gpuFailed(e); }
+  } catch (e) { failed("GPU", gpu, e); }
 
   cpu.ok = true;
+  try {
+    if (!refusesMalformed()) cpu.ok = false;
+  } catch (e) { failed("CPU", cpu, e); }
   const small = Array.from({ length: SMALL_LIMIT }, (_, i) => BigInt(i)), edges = limbEdges();
-  if (!checkCpu(`every number below ${SMALL_LIMIT}`, small, oracle(small))) cpu.ok = false;
+  cpuPart(`every number below ${SMALL_LIMIT}`, small, oracle(small));
   await nextFrame();
-  if (!checkCpu("64-bit limb edges", edges, oracle(edges))) cpu.ok = false;
+  cpuPart("64-bit limb edges", edges, oracle(edges));
   for (const bits of bitList) {
     await nextFrame();
     const ns = candidates(bits), want = oracle(ns);
-    if (!checkCpu(`${bits} bits`, ns, want)) cpu.ok = false;
-    if (gpu.error) continue;
-    try {
-      gpu.ran = true;
-      if (!(await checkGpu(engine, bits, ns, want))) gpu.ok = false;
-    } catch (e) { gpuFailed(e); }
+    cpuPart(`${bits} bits`, ns, want);
+    await gpuPart(engine, bits, ns, want);
   }
-  cpu.ran = true;
 } catch (e) {
-  cpu.ok = false;
-  cpu.error = message(e);
-  log("ERROR: " + cpu.error);
+  failed("PAGE", window.__rust, e);
+  gpu.ok = cpu.ok = false;
 }
-gpu.ok = gpu.ok && gpu.ran && cpu.error === null;
-window.__rust.error = gpu.error ?? cpu.error;
+gpu.ok = gpu.ok && gpu.ran;
+cpu.ok = cpu.ok && cpu.ran;
+window.__rust.error = [window.__rust.error, gpu.error, cpu.error].filter(Boolean).join("; ") || null;
 window.__rust.ok = gpu.ok && cpu.ok;
 const verdict = (part) => (part.ok ? "PASS" : part.ran ? "FAIL" : "NOT RUN");
 log(`GPU: ${verdict(gpu)}; CPU: ${verdict(cpu)}`);
