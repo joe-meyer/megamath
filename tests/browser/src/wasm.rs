@@ -48,7 +48,8 @@ pub struct Engine {
 
 #[wasm_bindgen]
 impl Engine {
-    /// Opens the page's WebGPU adapter and device (13-bit kernels need subgroups).
+    /// Opens the page's WebGPU adapter and device (13-bit kernels need subgroups, except at one lane
+    /// per number, `tpi` 1).
     pub async fn open() -> Result<Engine, JsError> {
         let gpu = Gpu::open_async(&AdapterSelector::default())
             .await

@@ -67,7 +67,7 @@ async function one(kname, params, gpu) {
   if (need(/const TPI: u32 = (\d+)u;/) !== TPI) throw new Error("TPI in the file name differs from the source");
   const words = Math.ceil(bits / 32);
   log("kernel " + kname + ": " + bits + " bits, TPI " + TPI + ", workgroup " + WG + ", " + limbs + " limbs, " + src0.length + " chars of WGSL");
-  const code = (src0.startsWith("enable subgroups;") ? "" : "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n") + src0;
+  const code = (src0.startsWith("enable subgroups;") || !src0.includes("subgroup") ? "" : "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n") + src0;
   const device = gpu.device;
   const errors = [];
   device.pushErrorScope("validation");
