@@ -6,6 +6,10 @@
 //! [`Verdict::Retest`] (a Gerbicz alarm) only with [`Options::gec`], for a candidate whose checked run
 //! (on the GPU or on the CPU) or whose CPU re-check failed the check.
 //!
+//! With [`Options::sieve`] an odd candidate that has a small prime factor is composite by trial division
+//! on the CPU and reaches no backend. This is the one option that changes verdicts: a base-2 pseudoprime
+//! with a small factor (341 = 11 * 31) is a probable prime to the Fermat test and composite to the sieve.
+//!
 //! Device-level GPU failures (a lost device, a GPU wait longer than the poll timeout, an uncaptured
 //! wgpu error; see [`Gpu::check_health`]) are recovered: the device and its runners are dropped, the
 //! device is re-opened and the whole bucket is re-run. After [`Options::device_retries`] re-opens
@@ -16,9 +20,11 @@
 //! Everything it would otherwise print goes to the [`Observer`] it was opened with.
 
 use crate::error::Error;
+use crate::executor::cpu::factor_batch;
 use crate::executor::gpu::runner::{DEFAULT_CAPACITY, Runner};
 use crate::executor::gpu::{AdapterSelector, Gpu, is_device_error, same_adapter};
 use crate::kernel::KernelConfig;
+use crate::ntheory::sieve::SmallPrimes;
 use crate::observe::{AlarmSource, Event, Observer};
 use crate::primality::{Fermat, PrimalityTest, Verdict};
 use crate::scheme::Caps;
@@ -89,6 +95,15 @@ pub struct Options {
     /// re-check that alarms turns the candidate into an alarm too, since neither computation can then
     /// be trusted. Off by default; with it off nothing changes.
     pub gec: bool,
+    /// Trial-divides every odd candidate by the odd primes up to this bound (at most
+    /// [`SmallPrimes::MAX_BOUND`]) on the CPU first. One with such a factor, other than itself, is
+    /// [`Verdict::Composite`] without a Fermat test and is counted in [`Report::sieved`] only: no GPU
+    /// run, no Gerbicz check (there is no exponentiation to check) and no part in the `verify_rate`
+    /// sampling. Buckets are formed from what is left, so a bucket can fall below `min_gpu_batch` and
+    /// run on the CPU. A base-2 pseudoprime with a small factor, a probable prime without the sieve, is
+    /// composite with it; no other verdict changes. Below 3 there is no odd prime and the sieve is off;
+    /// 0, off, is the default.
+    pub sieve: u32,
     /// Test only: destroy the next N freshly opened devices (the first one and re-opened ones)
     /// right after opening, which makes wgpu report them lost.
     #[cfg(feature = "fault-injection")]
@@ -110,6 +125,7 @@ impl Default for Options {
             device_retries_total: 8,
             poll_timeout: None,
             gec: false,
+            sieve: 0,
             #[cfg(feature = "fault-injection")]
             inject_loss_on_open: 0,
         }
@@ -119,6 +135,9 @@ impl Default for Options {
 /// What [`Hybrid`] did, in counts.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// Odd candidates of at least 3 found composite by trial division ([`Options::sieve`]). They are in
+    /// no other count.
+    pub sieved: u64,
     /// Odd candidates of at least 3 tested on the GPU. Degenerate inputs resolved by the verdict
     /// rules (below 2, even, 2) are in neither count. A bucket counts once, when its GPU run
     /// succeeded (a run lost with its device and redone does not count twice).
@@ -306,6 +325,8 @@ async fn retarget_check(
 /// The hybrid policy: GPU first, CPU re-checks, CPU fallback. See the module docs.
 pub struct Hybrid {
     opts: Options,
+    /// The primes of `Options::sieve`; none when it is off.
+    small_primes: SmallPrimes,
     cache: Option<Box<dyn Cache>>,
     observer: Box<dyn Observer>,
     gpu: Option<Gpu>,
@@ -356,6 +377,7 @@ impl Hybrid {
             reopens_done: 0,
             #[cfg(feature = "fault-injection")]
             inject_adapter_change: false,
+            small_primes: SmallPrimes::new(opts.sieve),
             opts,
             cache,
             observer,
@@ -515,10 +537,13 @@ impl Hybrid {
         self.reopens_left = self.opts.device_retries;
         let two = BigUint::from(2u32);
         let mut out = vec![Verdict::Composite; ns.len()];
+        let factors = factor_batch(&self.small_primes, ns, self.opts.threads);
         let mut buckets: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (i, n) in ns.iter().enumerate() {
             if n < &two || !n.bit(0) {
                 out[i] = Verdict::from_prp(n == &two);
+            } else if factors[i].is_some() {
+                self.report.sieved += 1;
             } else {
                 buckets
                     .entry(u32::try_from(n.bits()).unwrap_or(u32::MAX))
@@ -1339,6 +1364,66 @@ mod tests {
             4,
             "3, 9, 341 and 65537 reached the backend"
         );
-        assert_eq!(h.report().gpu_tests, 0);
+        assert_eq!((h.report().gpu_tests, h.report().sieved), (0, 0));
+    }
+
+    #[test]
+    fn the_sieve_is_off_by_default_and_below_the_first_odd_prime() {
+        assert_eq!(Options::default().sieve, 0);
+        for sieve in [0, 1, 2] {
+            let (got, report) = sieved_cpu_run(sieve, false, &[9, 15, 341]);
+            assert_eq!(got, [Composite, Composite, Prp], "sieve {sieve}");
+            assert_eq!((report.cpu_tests, report.sieved), (3, 0), "sieve {sieve}");
+        }
+    }
+
+    /// The verdicts and the report of a CPU policy with this sieve bound.
+    fn sieved_cpu_run(sieve: u32, gec: bool, ns: &[u32]) -> (Vec<Verdict>, Report) {
+        let ns: Vec<BigUint> = ns.iter().copied().map(BigUint::from).collect();
+        let mut h = pollster::block_on(Hybrid::open(
+            Options {
+                backend: Backend::Cpu,
+                sieve,
+                gec,
+                ..Options::default()
+            },
+            None,
+            Box::new(Silent),
+        ));
+        let got = pollster::block_on(h.verdicts(&ns)).expect("cpu verdicts");
+        (got, h.report())
+    }
+
+    #[test]
+    fn the_sieve_removes_composites_and_no_small_prime_and_counts_each_candidate_once() {
+        let ns = [0, 1, 2, 3, 4, 6, 9, 11, 31, 33, 35, 97, 101, 10_201, 65_537];
+        let want = [
+            Composite, Composite, Prp, Prp, Composite, Composite, Composite, Prp, Prp, Composite,
+            Composite, Prp, Prp, Composite, Prp,
+        ];
+        for gec in [false, true] {
+            let (got, report) = sieved_cpu_run(97, gec, &ns);
+            assert_eq!(got, want);
+            assert_eq!(report.sieved, 3, "9, 33 and 35; 10201 = 101^2 is tested");
+            assert_eq!(report.cpu_tests, 7);
+            assert_eq!(report.cpu_checked, if gec { 7 } else { 0 });
+            assert_eq!((report.gec_alarms, report.rechecks), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_pseudoprime_with_a_factor_within_the_bound_is_composite_only_with_the_sieve() {
+        // 341 = 11 * 31, 561 = 3 * 11 * 17 and 1387 = 19 * 73 pass the base-2 Fermat test.
+        let ns = [341, 561, 1387];
+        for (sieve, want, sieved) in [
+            (0, [Prp, Prp, Prp], 0),
+            (7, [Prp, Composite, Prp], 1),
+            (11, [Composite, Composite, Prp], 2),
+            (19, [Composite, Composite, Composite], 3),
+        ] {
+            let (got, report) = sieved_cpu_run(sieve, false, &ns);
+            assert_eq!(got, want, "sieve {sieve}");
+            assert_eq!(report.sieved, sieved, "sieve {sieve}");
+        }
     }
 }

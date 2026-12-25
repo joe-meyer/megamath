@@ -27,6 +27,18 @@ fn a_cpu_run_passes_without_gpu_tests() {
 }
 
 #[test]
+fn a_gpu_run_whose_candidates_were_all_sieved_fails() {
+    // The sieve answered everything, so the run says nothing about the GPU.
+    let r = EngineReport {
+        sieved: 400,
+        ..EngineReport::default()
+    };
+    let f = failures(&[0, 0], &[0, 0], &r, true);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].contains("gpu tests 0"), "{f:?}");
+}
+
+#[test]
 fn a_differing_verdict_fails_and_names_the_index() {
     let f = failures(&[0, 1, 0], &[0, 0, 0], &healthy_gpu_report(), true);
     assert_eq!(f.len(), 1, "{f:?}");

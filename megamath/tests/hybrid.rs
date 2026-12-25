@@ -194,6 +194,67 @@ fn a_lost_device_is_reported_recovered_and_the_bucket_redone() {
     assert!(lines.iter().any(|l| l.starts_with("Injected")), "{lines:?}");
 }
 
+/// With the sieve every odd candidate is either sieved or tested on the GPU, once, also when the bucket
+/// is redone after a lost device; sampling every composite re-checks exactly the ones the GPU tested; and
+/// a run with the Gerbicz check gives the same verdicts and raises no alarm.
+#[test]
+fn the_sieve_in_front_of_the_gpu_keeps_the_verdicts_and_the_counters() {
+    const BOUND: u32 = 100;
+    let mut ns = batch();
+    ns.extend([3u32, 97, 101, 9409, 10_201].map(BigUint::from));
+    let sieved = ns
+        .iter()
+        .filter(|n| n.bit(0) && **n > BigUint::from(1u32))
+        .filter(|n| {
+            (3..=BOUND)
+                .step_by(2)
+                .any(|d| *n % d == BigUint::ZERO && **n != BigUint::from(d))
+        })
+        .count() as u64;
+    let odd = ns
+        .iter()
+        .filter(|n| n.bit(0) && **n > BigUint::from(1u32))
+        .count() as u64;
+    assert!(sieved > 0 && sieved < odd, "{sieved} of {odd}");
+    for gec in [false, true] {
+        let rec = Recorder::default();
+        let opts = Options {
+            sieve: BOUND,
+            gec,
+            verify_rate: 1,
+            ..gpu_options(1)
+        };
+        let mut h = pollster::block_on(Hybrid::open(opts, None, Box::new(rec.clone())));
+        if !h.gpu_active() {
+            common::skip(format!("no usable GPU: {}", h.describe()));
+            return;
+        }
+        for call in 1..=2 {
+            let got = pollster::block_on(h.verdicts(&ns)).expect("verdicts");
+            assert_eq!(got, want(&ns), "gec {gec}, call {call}");
+            if skip_when_the_gpu_cannot_run_the_kernels(&rec) {
+                return;
+            }
+            let report = h.report();
+            assert_eq!(report.sieved, call * sieved, "gec {gec}, call {call}");
+            assert_eq!(report.gpu_tests, call * (odd - sieved));
+            assert_eq!(report.cpu_tests, 0);
+            assert_eq!(report.rechecks, report.gpu_tests);
+            assert_eq!(
+                report.rechecks_checked,
+                if gec { report.rechecks } else { 0 }
+            );
+            assert_eq!(report.gec_alarms, 0);
+            assert_eq!(
+                (report.prp_disagreements, report.composite_disagreements),
+                (0, 0)
+            );
+            assert_eq!(report.device_losses, call - 1);
+            h.inject_device_loss();
+        }
+    }
+}
+
 #[test]
 fn a_demanded_gpu_that_is_not_there_is_an_error_not_a_cpu_answer() {
     // Under Backend::Gpu an adapter that cannot be opened fails the call.

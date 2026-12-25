@@ -1,10 +1,11 @@
-//! The CPU executor: batches of base-2 Fermat tests spread over worker threads.
+//! The CPU executor: batches of base-2 Fermat tests, and of trial divisions, spread over worker threads.
 //!
 //! Native builds split a batch over up to `threads` workers (`0` means every core). A browser
 //! build has one thread and spawning one traps there (issue #48), so on wasm32 every batch runs
 //! inline on the caller.
 
 use crate::ntheory::modexp::{fermat_base2, fermat_base2_gec};
+use crate::ntheory::sieve::SmallPrimes;
 use crate::verdict::Verdict;
 use num_bigint::BigUint;
 
@@ -69,6 +70,24 @@ pub fn fermat_batch_gec(ns: &[BigUint], threads: usize) -> Vec<Verdict> {
     map_batch(ns, threads, Verdict::Composite, fermat_base2_gec)
 }
 
+/// A batch of trial divisions with at most this many word passes in all runs on the calling thread:
+/// starting the workers would take longer than the work.
+const INLINE_PASSES: usize = 1 << 13;
+
+/// [`SmallPrimes::factor`] for every `n`, in order, with the threading of [`fermat_batch`]
+/// (`threads == 0` uses all cores), except that a small batch runs on the calling thread.
+pub fn factor_batch(primes: &SmallPrimes, ns: &[BigUint], threads: usize) -> Vec<Option<u32>> {
+    if primes.is_empty() {
+        return vec![None; ns.len()];
+    }
+    let threads = if ns.len().saturating_mul(primes.passes()) <= INLINE_PASSES {
+        1
+    } else {
+        threads
+    };
+    map_batch(ns, threads, None, |n| primes.factor(n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +150,26 @@ mod tests {
             );
         }
         assert!(fermat_batch(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn the_factor_batch_agrees_with_the_scalar_one_on_either_side_of_the_inline_limit() {
+        let primes = SmallPrimes::new(1000);
+        let limit = INLINE_PASSES / primes.passes();
+        assert_eq!(
+            factor_batch(&SmallPrimes::new(0), &[9u32.into()], 0),
+            [None]
+        );
+        for len in [0, 1, limit, limit + 1, 3 * limit] {
+            let ns: Vec<BigUint> = (0..len as u32).map(|i| BigUint::from(2 * i + 3)).collect();
+            let want: Vec<Option<u32>> = ns.iter().map(|n| primes.factor(n)).collect();
+            for threads in [0usize, 1, 3] {
+                assert_eq!(
+                    factor_batch(&primes, &ns, threads),
+                    want,
+                    "{len} numbers, {threads} threads"
+                );
+            }
+        }
     }
 }
