@@ -3,7 +3,13 @@
 //! Each call to [`Runner::fermat_async`] prepares the Montgomery inputs on the host (`R mod n`, the start
 //! value `2R mod n`, `-n^-1 mod 2^limb_bits`, and the exponent `n - 1`), uploads them into the persistent
 //! buffers and runs the `bits - 1` ladder iterations as a sequence of short dispatches ("segments"),
-//! so no single submission runs long enough to trip a driver watchdog (Windows TDR).
+//! so no single submission runs long enough to trip a driver watchdog (Windows TDR). The segment length
+//! ramps up from one iteration the first time a runner runs, and the runner remembers what it learned
+//! (its `Pace`) for its later chunks and calls.
+//!
+//! A call that needs several dispatches splits its candidates evenly over them and, natively, keeps
+//! the GPU busy: the next chunk is prepared, and the last one's results are turned into verdicts, on
+//! host threads while the GPU runs the chunk between them.
 //!
 //! [`Runner::fermat_checked_async`] (after [`Runner::enable_gec_async`]) adds the Gerbicz-Li error check: every
 //! block of [`GEC_BLOCK`] ladder iterations ends with `A <- A * y_prev`, `B <- B * x`, `y_prev <- x`,
@@ -13,9 +19,9 @@
 //!
 //! Every ladder-kernel submission of either path runs at most one segment, so the checked path
 //! splits its blocks, its tail and its check passes the same way (a block's boundary multiplies go
-//! into the submission of its last segment). The checked path keeps its adapted segment length
-//! across blocks, passes and chunks, so a device fast enough for a whole block per submission makes
-//! one submission per block.
+//! into the submission of its last segment). The checked path has a pace of its own, kept across
+//! blocks, passes and chunks, so a device fast enough for a whole block per submission makes one
+//! submission per block.
 //!
 //! Every ladder dispatch gets `fp = [first iteration, bits, words, role]`. The generated kernels
 //! ignore the role (`fp.w`): 0 for the primary computation on `x`, 1 for the tail recomputation's
@@ -36,8 +42,15 @@ use web_time::Instant;
 pub struct RunStats {
     /// Wall time of the ladder dispatches (submit to completion).
     pub gpu_secs: f64,
-    /// Host-side Montgomery preparation (`R mod n`, `2R mod n`, packing).
+    /// Host-side Montgomery preparation (`R mod n`, `2R mod n`, packing). In a call of several
+    /// chunks it overlaps the GPU's work.
     pub host_prep_secs: f64,
+    /// Handing the prepared inputs to the queue.
+    pub upload_secs: f64,
+    /// Reading the results back: the copy, the mapping and the wait for both.
+    pub readback_secs: f64,
+    /// Turning the results into verdicts on the host; overlaps the GPU like `host_prep_secs`.
+    pub verdict_secs: f64,
     /// Candidates tested.
     pub tests: u64,
     /// Submissions containing the ladder kernel (plain and checked runs).
@@ -51,9 +64,26 @@ pub struct RunStats {
 pub const MIN_BITS: u32 = 2;
 
 /// The default number of candidates per dispatch for callers that do not choose one (the engine's
-/// `Options::capacity`). The tuner times every candidate on this many instances, so it measures the
-/// batch size the runner will really use.
-pub const DEFAULT_CAPACITY: u32 = 16384;
+/// `Options::capacity`): enough to fill a discrete GPU and to make the work around a dispatch small
+/// next to it. A runner allocates its buffers for this many (at 2,029 bits about 8 MB each with
+/// 32-bit limbs and 21 MB with 13-bit ones).
+pub const DEFAULT_CAPACITY: u32 = 32768;
+
+/// The capacity to build a runner with for `count` candidates of one bit length, when at most `most` may
+/// go into a dispatch. Callers keep a runner per length, so a length with few candidates must not hold
+/// the buffers of a full dispatch; rounding up to a power of two keeps a growing length from outgrowing
+/// its runner ([`Runner::outgrown_by`]) more than a few times.
+pub(crate) fn capacity_for(count: usize, most: u32) -> u32 {
+    const LEAST: usize = 1024;
+    let rounded = count.max(LEAST).checked_next_power_of_two();
+    rounded
+        .and_then(|c| u32::try_from(c).ok())
+        .map_or(most, |c| c.min(most))
+}
+
+/// Fewest candidates worth a host thread of their own when verdicts are worked out: about a
+/// microsecond each, against the tens of microseconds a thread costs to start.
+const VERDICTS_PER_THREAD: usize = 1024;
 
 /// The error of a checked run on a runner without the Gerbicz state.
 const NO_GEC: &str = "checked runs need Runner::enable_gec first";
@@ -100,6 +130,8 @@ pub struct Runner {
     cfg: KernelConfig,
     bits: u32,
     cap: u32,
+    /// The capacity asked for, before the device's limits clamped it to `cap`.
+    asked: u32,
     /// Host threads the candidates' preparation may use, 0 = every core ([`Runner::set_threads`]).
     threads: usize,
     words: u32,
@@ -122,32 +154,86 @@ pub struct Runner {
     pub stats: RunStats,
     /// Device state for checked runs; `None` until [`Runner::enable_gec_async`].
     gec: Option<Gec>,
-    /// The checked path's adapted segment length, kept across blocks, passes and chunks.
-    checked_segment: u32,
-    /// Host vectors that [`Runner::upload_chunk`] refills for every chunk.
-    upload_bufs: UploadBufs,
-    /// Host vectors that the checked path refills for every chunk.
-    check_bufs: CheckBufs,
+    /// What the plain path's dispatches taught, kept across chunks and calls.
+    pace: Pace,
+    /// The checked path's own, kept across blocks, passes, chunks and calls.
+    checked_pace: Pace,
 }
 
-/// The host-side arrays of one chunk's uploads, kept between chunks so that each chunk clears and
-/// refills them instead of allocating new ones (and so the vectors keep the capacity of the
-/// largest chunk seen, about the size of the device buffers they are copied into).
+/// The ladder's adapted segment length and the size of the dispatches it was measured on. A new runner
+/// starts at one iteration per submission, so a configuration, bit length or device that was never
+/// timed always ramps up from the shortest dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pace {
+    /// Ladder iterations per submission.
+    seg: u32,
+    /// Workgroups in the dispatches that `seg` was measured on.
+    groups: u32,
+}
+
+impl Pace {
+    /// Nothing learned yet.
+    const NEW: Pace = Pace { seg: 1, groups: 1 };
+
+    /// The segment length to start a dispatch of `groups` workgroups with. A dispatch no larger than the
+    /// measured one takes no longer; a larger one takes at most proportionally longer, so its segment
+    /// is shortened by that much.
+    fn start(self, groups: u32) -> u32 {
+        if groups <= self.groups {
+            return self.seg;
+        }
+        let scaled = u64::from(self.seg) * u64::from(self.groups) / u64::from(groups);
+        (scaled as u32).max(1)
+    }
+
+    /// The pace once a dispatch of `groups` workgroups has moved the segment length to `seg`. What a
+    /// smaller dispatch than the measured one says about longer segments is kept out of it, so small
+    /// calls between large ones do not send the large ones back up the ramp.
+    fn learn(self, seg: u32, groups: u32) -> Pace {
+        if groups < self.groups && seg >= self.seg {
+            return self;
+        }
+        Pace { seg, groups }
+    }
+}
+
+/// The segment length after a submission of `ran` iterations (at most `len`, the current length) took
+/// `secs`: what would take `target_secs`, at most double the current length, so one odd measurement
+/// cannot overshoot far. The remainder of a range (`ran < len`) is mostly fixed cost, so unless it ran
+/// past the target itself it never shortens the segment.
+fn next_segment(len: u32, ran: u32, secs: f64, target_secs: f64) -> u32 {
+    let ideal = (target_secs * f64::from(ran) / secs) as u32;
+    let floor = if ran < len && secs <= target_secs {
+        len
+    } else {
+        1
+    };
+    ideal.clamp(floor, len.saturating_mul(2).max(2))
+}
+
+/// The shape of the host work around a dispatch: a copy of the runner's numbers, so that it can move
+/// to another thread while the runner itself is busy with the GPU.
+#[derive(Clone, Copy)]
+struct Host {
+    scheme: LimbScheme,
+    limbs: usize,
+    words: usize,
+    bits: u32,
+    /// Threads to use, 0 = every core ([`Runner::set_threads`]).
+    threads: usize,
+}
+
+/// What the device computed for one chunk, read back: `count * limbs` words each, empty where the run
+/// has no such result.
 #[derive(Default)]
-struct UploadBufs {
-    n: Vec<u32>,
+struct Outputs {
+    /// The ladder's final state.
     x: Vec<u32>,
-    ninv: Vec<u32>,
-    e: Vec<u32>,
-}
-
-/// The checked path's per-chunk host arrays, kept between chunks like [`UploadBufs`]: `R mod n`
-/// (the start of `A` and `B`), the start values `2R mod n`, and the exponent sums as two words each.
-#[derive(Default)]
-struct CheckBufs {
-    one: Vec<u32>,
-    x0: Vec<u32>,
-    sum: Vec<u32>,
+    /// The tail recomputation's final state (checked runs with a tail).
+    tail_copy: Vec<u32>,
+    /// `A^(2^GEC_BLOCK) * 2^(sum V)` of every candidate, then `B` of every candidate (checked runs with
+    /// at least one block).
+    ab: Vec<u32>,
 }
 
 /// One ladder pass of a segmented submission: the bind group, the `fp` uniform it reads and that
@@ -164,8 +250,8 @@ struct Segmented {
     secs: f64,
     /// Its submissions.
     dispatches: u64,
-    /// The adapted segment length to start the next range with.
-    seg: u32,
+    /// The pace to start the next range with.
+    pace: Pace,
 }
 
 /// One dispatch-sized chunk of candidates, prepared on the host: the Montgomery inputs of each
@@ -174,7 +260,7 @@ struct Segmented {
 /// so a caller can do the host work outside whatever lock guards the GPU.
 pub struct Prepared<'a> {
     ns: &'a [BigUint],
-    preps: Vec<Prep>,
+    inputs: Inputs,
     /// Seconds the host preparation took (added to the runner's stats when the chunk runs).
     prep_secs: f64,
 }
@@ -191,14 +277,20 @@ impl Prepared<'_> {
     }
 }
 
-/// Host-side inputs for one candidate.
-struct Prep {
+/// The host-side inputs of some candidates, one after another.
+#[derive(Default)]
+struct Inputs {
+    /// The moduli, `limbs` words each.
     n: Vec<u32>,
+    /// The start values `2R mod n`, `limbs` words each.
     x0: Vec<u32>,
-    ninv: u32,
+    /// `-n^-1 mod 2^limb_bits`.
+    ninv: Vec<u32>,
+    /// The exponents `n - 1`, `words` words each.
     e: Vec<u32>,
-    /// `R mod n`: the Montgomery form of 1, which the ladder result must equal for a pass.
-    r: BigUint,
+    /// `R mod n`, `limbs` words each: the Montgomery form of 1, which the ladder result must equal for
+    /// a pass.
+    r: Vec<u32>,
 }
 
 impl Runner {
@@ -372,6 +464,7 @@ impl Runner {
             cfg,
             bits,
             cap,
+            asked: capacity,
             threads: 0,
             words,
             kernel,
@@ -387,15 +480,20 @@ impl Runner {
             target_secs: 0.1,
             stats: RunStats::default(),
             gec: None,
-            checked_segment: 1,
-            upload_bufs: UploadBufs::default(),
-            check_bufs: CheckBufs::default(),
+            pace: Pace::NEW,
+            checked_pace: Pace::NEW,
         })
     }
 
     /// Most candidates per dispatch (after clamping to the device limits).
     pub fn capacity(&self) -> u32 {
         self.cap
+    }
+
+    /// Whether a runner built for `capacity` would take more candidates a dispatch than this one, as far
+    /// as what was asked for goes (the device clamps both alike).
+    pub(crate) fn outgrown_by(&self, capacity: u32) -> bool {
+        capacity > self.asked
     }
 
     /// Limits the host threads that prepare the candidates (the Montgomery inputs of a chunk) to
@@ -410,23 +508,142 @@ impl Runner {
     /// `capacity()`. A lost device, a timed-out wait or an uncaptured wgpu error is an `Err` (see
     /// `Gpu::check_health`); the runner's buffers are then in an unknown state and it should be
     /// dropped.
+    ///
+    /// Natively the future blocks the thread that polls it until the run is over, as every GPU wait does
+    /// ([`Gpu::wait_async`]), and a call of several chunks runs two more host threads meanwhile. In an async
+    /// executor, give it a thread that may block. In a browser it yields while the GPU runs.
     pub async fn fermat_async(
         &mut self,
         gpu: &Gpu,
         ns: &[BigUint],
     ) -> Result<Vec<Verdict>, String> {
+        self.run(gpu, ns, false).await
+    }
+
+    /// The host work's parameters.
+    fn host(&self) -> Host {
+        Host {
+            scheme: self.cfg.scheme,
+            limbs: self.cfg.limbs as usize,
+            words: self.words as usize,
+            bits: self.bits,
+            threads: self.threads,
+        }
+    }
+
+    /// Verdicts for any number of candidates, in chunks of at most `capacity()`.
+    async fn run(
+        &mut self,
+        gpu: &Gpu,
+        ns: &[BigUint],
+        checked: bool,
+    ) -> Result<Vec<Verdict>, String> {
         gpu.check_health()?;
+        let per = chunk_len(ns.len(), self.cap as usize);
+        #[cfg(not(target_arch = "wasm32"))]
+        if ns.len() > per {
+            return self
+                .run_overlapped(gpu, ns, per, checked)
+                .map_err(|e| gpu.explain(e));
+        }
+        let host = self.host();
         let mut out = Vec::with_capacity(ns.len());
-        for (k, chunk) in ns.chunks(self.cap as usize).enumerate() {
+        for (k, chunk) in ns.chunks(per).enumerate() {
             let verdicts = async {
-                let prepared = self.prepare_at(chunk, k * self.cap as usize)?;
-                self.fermat_chunk(gpu, &prepared).await
+                let prepared = host.prepare(chunk, k * per)?;
+                self.run_prepared(gpu, &prepared, checked).await
             }
             .await
             .map_err(|e| gpu.explain(e))?;
             out.extend(verdicts);
         }
         Ok(out)
+    }
+
+    /// Several chunks of `per` candidates, with the host work overlapping the GPU's: while chunk `k`
+    /// runs, one thread prepares chunk `k + 1` and another turns the results of chunk `k - 1` into
+    /// verdicts (each may split its work over [`Runner::set_threads`] threads). Both are joined before
+    /// their successors start, so at most two chunks are in memory besides the one that runs.
+    ///
+    /// It blocks, which changes nothing natively: every GPU wait does ([`Gpu::wait_async`]). An error
+    /// stops the run once the host threads have finished the chunk they are on.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_overlapped(
+        &mut self,
+        gpu: &Gpu,
+        ns: &[BigUint],
+        per: usize,
+        checked: bool,
+    ) -> Result<Vec<Verdict>, String> {
+        use std::thread::ScopedJoinHandle;
+        fn join<T>(handle: ScopedJoinHandle<'_, T>) -> T {
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }
+        let host = self.host();
+        std::thread::scope(|s| {
+            let mut out = Vec::with_capacity(ns.len());
+            let mut chunks = ns.chunks(per).enumerate();
+            let mut prepare_next = || {
+                chunks
+                    .next()
+                    .map(|(k, chunk)| s.spawn(move || host.prepare(chunk, k * per)))
+            };
+            let mut preparing = prepare_next();
+            let mut finishing: Option<ScopedJoinHandle<'_, (Vec<Verdict>, f64)>> = None;
+            while let Some(handle) = preparing.take() {
+                let prepared = join(handle)?;
+                preparing = prepare_next();
+                let outputs = pollster::block_on(self.run_on_device(gpu, &prepared, checked))?;
+                if let Some(handle) = finishing.take() {
+                    self.collect(&mut out, join(handle));
+                }
+                finishing = Some(s.spawn(move || host.finish(&prepared, &outputs)));
+            }
+            if let Some(handle) = finishing {
+                self.collect(&mut out, join(handle));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Appends one chunk's verdicts, which took `secs` to work out, to `out`.
+    fn collect(&mut self, out: &mut Vec<Verdict>, (verdicts, secs): (Vec<Verdict>, f64)) {
+        self.stats.verdict_secs += secs;
+        self.stats.tests += verdicts.len() as u64;
+        out.extend(verdicts);
+    }
+
+    /// One prepared chunk from upload to verdicts.
+    async fn run_prepared(
+        &mut self,
+        gpu: &Gpu,
+        prepared: &Prepared<'_>,
+        checked: bool,
+    ) -> Result<Vec<Verdict>, String> {
+        let outputs = self.run_on_device(gpu, prepared, checked).await?;
+        let mut out = Vec::new();
+        self.collect(&mut out, self.host().finish(prepared, &outputs));
+        Ok(out)
+    }
+
+    /// The device's part of one prepared chunk: uploads, runs the plain or the checked ladder and reads
+    /// the results back.
+    async fn run_on_device(
+        &mut self,
+        gpu: &Gpu,
+        prepared: &Prepared<'_>,
+        checked: bool,
+    ) -> Result<Outputs, String> {
+        if prepared.is_empty() {
+            return Ok(Outputs::default());
+        }
+        if checked {
+            self.checked_chunk(gpu, prepared).await
+        } else {
+            self.fermat_chunk(gpu, prepared).await
+        }
     }
 
     /// The host half of a chunk: validates `ns` (at most [`Runner::capacity`] candidates, each odd with
@@ -440,25 +657,7 @@ impl Runner {
                 self.cap
             ));
         }
-        self.prepare_at(ns, 0)
-    }
-
-    /// [`Runner::prepare`] for the chunk that starts at index `base` of the caller's slice (for errors).
-    fn prepare_at<'a>(&self, ns: &'a [BigUint], base: usize) -> Result<Prepared<'a>, String> {
-        self.validate_chunk(ns, base)?;
-        let t = Instant::now();
-        let preps = prepare(
-            ns,
-            self.cfg.scheme,
-            self.cfg.limbs as usize,
-            self.words as usize,
-            self.threads,
-        );
-        Ok(Prepared {
-            ns,
-            preps,
-            prep_secs: t.elapsed().as_secs_f64(),
-        })
+        self.host().prepare(ns, 0)
     }
 
     /// The GPU half of [`Runner::fermat_async`] for one prepared chunk: uploads, runs the ladder and
@@ -469,82 +668,42 @@ impl Runner {
         prepared: &Prepared<'_>,
     ) -> Result<Vec<Verdict>, String> {
         gpu.check_health()?;
-        self.fermat_chunk(gpu, prepared)
+        self.run_prepared(gpu, prepared, false)
             .await
             .map_err(|e| gpu.explain(e))
     }
 
-    /// One prepared chunk, on the device.
+    /// One prepared chunk through the plain ladder.
     async fn fermat_chunk(
         &mut self,
         gpu: &Gpu,
         prepared: &Prepared<'_>,
-    ) -> Result<Vec<Verdict>, String> {
+    ) -> Result<Outputs, String> {
         let count = prepared.ns.len() as u32;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
         self.upload_prepared(gpu, prepared);
         self.ladder_range(gpu, count, 0, self.bits - 1).await?;
-        let x = self.read_x(gpu, count).await?;
-        let limbs = self.cfg.limbs as usize;
-        let scheme = self.cfg.scheme;
-        let verdicts = prepared
-            .ns
-            .iter()
-            .zip(&prepared.preps)
-            .enumerate()
-            .map(|(i, (n, p))| {
-                Verdict::from_prp(scheme.unpack(&x[i * limbs..(i + 1) * limbs]) % n == p.r)
-            })
-            .collect();
-        self.stats.tests += u64::from(count);
-        Ok(verdicts)
-    }
-
-    /// Every candidate must be odd with exactly `bits` bits; `base` is the index of `ns[0]` in the
-    /// caller's slice (for errors).
-    fn validate_chunk(&self, ns: &[BigUint], base: usize) -> Result<(), String> {
-        let bits = self.bits;
-        for (i, n) in ns.iter().enumerate() {
-            if !n.bit(0) || n.bits() != u64::from(bits) {
-                return Err(format!(
-                    "candidate {} must be odd with exactly {bits} bits (has {} bits, odd = {})",
-                    base + i,
-                    n.bits(),
-                    n.bit(0)
-                ));
-            }
-        }
-        Ok(())
+        Ok(Outputs {
+            x: self.read_x(gpu, count).await?,
+            ..Outputs::default()
+        })
     }
 
     /// The uploads of `n`, the start values, `ninv` and the exponents of a prepared chunk.
     fn upload_prepared(&mut self, gpu: &Gpu, prepared: &Prepared<'_>) {
+        self.stats.host_prep_secs += prepared.prep_secs;
         let t = Instant::now();
-        let bufs = &mut self.upload_bufs;
-        bufs.n.clear();
-        bufs.x.clear();
-        bufs.ninv.clear();
-        bufs.e.clear();
-        for p in &prepared.preps {
-            bufs.n.extend_from_slice(&p.n);
-            bufs.x.extend_from_slice(&p.x0);
-            bufs.ninv.push(p.ninv);
-            bufs.e.extend_from_slice(&p.e);
-        }
-        self.stats.host_prep_secs += prepared.prep_secs + t.elapsed().as_secs_f64();
-
-        let queue = &gpu.queue;
-        queue.write_buffer(&self.n_buf, 0, bytemuck::cast_slice(&bufs.n));
-        queue.write_buffer(&self.x_buf, 0, bytemuck::cast_slice(&bufs.x));
-        queue.write_buffer(&self.ninv_buf, 0, bytemuck::cast_slice(&bufs.ninv));
-        queue.write_buffer(&self.e_buf, 0, bytemuck::cast_slice(&bufs.e));
+        let (queue, inputs) = (&gpu.queue, &prepared.inputs);
+        queue.write_buffer(&self.n_buf, 0, bytemuck::cast_slice(&inputs.n));
+        queue.write_buffer(&self.x_buf, 0, bytemuck::cast_slice(&inputs.x0));
+        queue.write_buffer(&self.ninv_buf, 0, bytemuck::cast_slice(&inputs.ninv));
+        queue.write_buffer(&self.e_buf, 0, bytemuck::cast_slice(&inputs.e));
+        self.stats.upload_secs += t.elapsed().as_secs_f64();
     }
 
     /// Ladder iterations `from..to` on the first `count` candidates of `x_buf`, as a sequence of
-    /// short dispatches whose length adapts so each takes about `target_secs`. Every call starts
-    /// with one iteration per dispatch: the first timing is cheap even on a CPU adapter.
+    /// short dispatches whose length adapts so each takes about `target_secs`. A runner's first
+    /// one is a single iteration (cheap even on a CPU adapter); later chunks and calls start at the
+    /// length learned so far.
     async fn ladder_range(
         &mut self,
         gpu: &Gpu,
@@ -554,9 +713,10 @@ impl Runner {
     ) -> Result<(), String> {
         let pass = self.primary_pass();
         let done = self
-            .ladder_segments(gpu, count, (from, to), &[pass], false, 1)
+            .ladder_segments(gpu, count, (from, to), &[pass], false, self.pace)
             .await?;
         self.record(&done);
+        self.pace = done.pace;
         Ok(())
     }
 
@@ -575,8 +735,8 @@ impl Runner {
     /// ends with `A <- A * y_prev`, `B <- B * x` and `y_prev <- x` (in that order: the multiplies use
     /// the old `y_prev`, the copy comes last).
     ///
-    /// The segment length is `segment_override` if set; otherwise it starts at `seg` and after each
-    /// submission moves toward `target_secs` from the measured time per iteration, at most doubling.
+    /// The segment length is `segment_override` if set (then `pace` comes back unchanged); otherwise it
+    /// starts where `pace` says and after each submission moves toward `target_secs` ([`next_segment`]).
     async fn ladder_segments(
         &self,
         gpu: &Gpu,
@@ -584,7 +744,7 @@ impl Runner {
         (from, to): (u32, u32),
         passes: &[LadderPass<'_>],
         boundary: bool,
-        seg: u32,
+        pace: Pace,
     ) -> Result<Segmented, String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
         let groups = count.div_ceil(self.cfg.instances_per_workgroup());
@@ -595,9 +755,12 @@ impl Runner {
         let mut out = Segmented {
             secs: 0.0,
             dispatches: 0,
-            seg: seg.max(1),
+            pace,
         };
-        let mut len = self.segment_override.unwrap_or(out.seg).max(1);
+        let mut len = self
+            .segment_override
+            .unwrap_or_else(|| pace.start(groups))
+            .max(1);
         let mut done = from;
         while done < to {
             let this = len.min(to - done);
@@ -633,10 +796,8 @@ impl Runner {
             out.dispatches += 1;
             done += this;
             if self.segment_override.is_none() {
-                let per_iter = dt / f64::from(this);
-                // Grow by at most 2x per dispatch so one slow measurement cannot overshoot far.
-                len = ((self.target_secs / per_iter) as u32).clamp(1, len.saturating_mul(2).max(2));
-                out.seg = len;
+                len = next_segment(len, this, dt, self.target_secs);
+                out.pace = out.pace.learn(len, groups);
             }
         }
         Ok(out)
@@ -648,21 +809,23 @@ impl Runner {
         self.stats.dispatches += done.dispatches;
     }
 
-    /// [`Runner::record`] for the checked path, which also keeps the adapted segment length.
+    /// [`Runner::record`] for the checked path, which also keeps the pace.
     fn record_checked(&mut self, done: &Segmented) {
         self.record(done);
-        self.checked_segment = done.seg;
+        self.checked_pace = done.pace;
     }
 
     /// Reads back the ladder state of the first `count` candidates (`count * limbs` words) and
     /// checks that every limb is normalised.
-    async fn read_x(&self, gpu: &Gpu, count: u32) -> Result<Vec<u32>, String> {
+    async fn read_x(&mut self, gpu: &Gpu, count: u32) -> Result<Vec<u32>, String> {
+        let t = Instant::now();
         let (device, queue) = (&gpu.device, &gpu.queue);
         let bytes = u64::from(count) * u64::from(self.cfg.limbs) * 4;
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&self.x_buf, 0, &self.staging, 0, bytes);
         queue.submit([enc.finish()]);
         let x = gpu.read_back_async(&self.staging, bytes).await?;
+        self.stats.readback_secs += t.elapsed().as_secs_f64();
         if !self.cfg.scheme.normalised(&x) {
             return Err("kernel returned an unnormalised limb".into());
         }
@@ -825,19 +988,7 @@ impl Runner {
         if self.gec.is_none() {
             return Err(NO_GEC.into());
         }
-        gpu.check_health()?;
-        let cap = self.cap as usize;
-        let mut out = Vec::with_capacity(ns.len());
-        for (k, chunk) in ns.chunks(cap).enumerate() {
-            let verdicts = async {
-                let prepared = self.prepare_at(chunk, k * cap)?;
-                self.checked_chunk(gpu, &prepared).await
-            }
-            .await
-            .map_err(|e| gpu.explain(e))?;
-            out.extend(verdicts);
-        }
-        Ok(out)
+        self.run(gpu, ns, true).await
     }
 
     /// The GPU half of [`Runner::fermat_checked_async`] for one prepared chunk (see
@@ -851,53 +1002,44 @@ impl Runner {
             return Err(NO_GEC.into());
         }
         gpu.check_health()?;
-        self.checked_chunk(gpu, prepared)
+        self.run_prepared(gpu, prepared, true)
             .await
             .map_err(|e| gpu.explain(e))
     }
 
-    /// One prepared chunk, checked.
+    /// One prepared chunk through the checked ladder.
     async fn checked_chunk(
         &mut self,
         gpu: &Gpu,
         prepared: &Prepared<'_>,
-    ) -> Result<Vec<Verdict>, String> {
-        let (ns, preps) = (prepared.ns, &prepared.preps);
-        let count = ns.len() as u32;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
+    ) -> Result<Outputs, String> {
+        let inputs = &prepared.inputs;
+        let count = prepared.ns.len() as u32;
         let bits = self.bits;
-        let limbs = self.cfg.limbs as usize;
         let scheme = self.cfg.scheme;
         let nb = gec_blocks(bits, GEC_BLOCK);
         let tail = bits - 1 - nb * GEC_BLOCK;
-        let bytes = u64::from(count) * limbs as u64 * 4;
+        let bytes = u64::from(count) * u64::from(self.cfg.limbs) * 4;
 
         // 1. Upload: the ladder inputs, A = B = 1~, y_prev = x0, and sum V.
         self.upload_prepared(gpu, prepared);
         let t = Instant::now();
-        // The vectors are taken out of `self` because the later steps borrow `self` mutably while
-        // `one` is still needed; they go back at the end. An `Err` return drops them (the runner
-        // should be dropped then, see `fermat_async`), and the next chunk allocates new ones.
-        let mut bufs = std::mem::take(&mut self.check_bufs);
-        bufs.one.clear();
-        bufs.x0.clear();
-        bufs.sum.clear();
-        for p in preps {
-            scheme.pack_into(&p.r, limbs, &mut bufs.one);
-            bufs.x0.extend_from_slice(&p.x0);
-            let sum = gec_window_sum_words(&p.e, bits, GEC_BLOCK);
-            bufs.sum.extend([sum as u32, (sum >> 32) as u32]);
-        }
+        let sums: Vec<u32> = inputs
+            .e
+            .chunks(self.words as usize)
+            .flat_map(|e| {
+                let sum = gec_window_sum_words(e, bits, GEC_BLOCK);
+                [sum as u32, (sum >> 32) as u32]
+            })
+            .collect();
         self.stats.host_prep_secs += t.elapsed().as_secs_f64();
         {
             let gec = self.gec.as_ref().ok_or(NO_GEC)?;
             let queue = &gpu.queue;
-            queue.write_buffer(&gec.a_buf, 0, bytemuck::cast_slice(&bufs.one));
-            queue.write_buffer(&gec.b_buf, 0, bytemuck::cast_slice(&bufs.one));
-            queue.write_buffer(&gec.y_buf, 0, bytemuck::cast_slice(&bufs.x0));
-            queue.write_buffer(&gec.sumv, 0, bytemuck::cast_slice(&bufs.sum));
+            queue.write_buffer(&gec.a_buf, 0, bytemuck::cast_slice(&inputs.r));
+            queue.write_buffer(&gec.b_buf, 0, bytemuck::cast_slice(&inputs.r));
+            queue.write_buffer(&gec.y_buf, 0, bytemuck::cast_slice(&inputs.x0));
+            queue.write_buffer(&gec.sumv, 0, bytemuck::cast_slice(&sums));
             queue.write_buffer(
                 &gec.mul_params,
                 0,
@@ -926,7 +1068,7 @@ impl Runner {
         }
 
         // 4. The span check: A^(2^GEC_BLOCK) * 2^(sum V) == B (mod n).
-        let mut alarm = vec![false; ns.len()];
+        let mut ab = Vec::new();
         if nb > 0 {
             // a. A <- A^(2^GEC_BLOCK): exponent bits 40..1 of the all-zero `zero_e`, so no doubling.
             self.check_pass(gpu, count, |g| &g.bg_lad_a, GEC_BLOCK, GEC_BLOCK + 2)
@@ -935,7 +1077,7 @@ impl Runner {
             // L = 40 + bitlen(nb) bounds the bit length of sum V < nb * 2^40 (and is at most 64).
             let gec = self.gec.as_ref().ok_or(NO_GEC)?;
             gpu.queue
-                .write_buffer(&gec.y_buf, 0, bytemuck::cast_slice(&bufs.one));
+                .write_buffer(&gec.y_buf, 0, bytemuck::cast_slice(&inputs.r));
             let l = GEC_BLOCK + (32 - nb.leading_zeros());
             self.check_pass(gpu, count, |g| &g.bg_lad_y, l, l + 1)
                 .await?;
@@ -953,45 +1095,24 @@ impl Runner {
             gpu.queue.submit([enc.finish()]);
             gpu.wait_async().await?;
             let dt = t.elapsed().as_secs_f64();
-            // d. Read A and B back and compare them (both are in [0, 2n)).
+            // d. Read A and B back, to be compared (both are in [0, 2n)).
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(&gec.a_buf, 0, &gec.staging2, 0, bytes);
             enc.copy_buffer_to_buffer(&gec.b_buf, 0, &gec.staging2, bytes, bytes);
             gpu.queue.submit([enc.finish()]);
-            let ab = gpu.read_back_async(&gec.staging2, 2 * bytes).await?;
+            ab = gpu.read_back_async(&gec.staging2, 2 * bytes).await?;
             if !scheme.normalised(&ab) {
                 return Err("kernel returned an unnormalised limb".into());
-            }
-            let (a, b) = ab.split_at(ab.len() / 2);
-            for (i, n) in ns.iter().enumerate() {
-                let range = i * limbs..(i + 1) * limbs;
-                alarm[i] |= !same_mod_n(&a[range.clone()], &b[range], n, scheme);
             }
             self.stats.gpu_secs += dt;
         }
 
-        // 5. The verdicts, with the tail recomputation's comparison.
-        let x = self.read_x(gpu, count).await?;
-        let verdicts = ns
-            .iter()
-            .zip(preps)
-            .enumerate()
-            .map(|(i, (n, p))| {
-                let range = i * limbs..(i + 1) * limbs;
-                let tail_differs = tail > 0
-                    && !same_mod_n(&x[range.clone()], &tail_copy[range.clone()], n, scheme);
-                if alarm[i] || tail_differs {
-                    Verdict::Retest
-                } else if scheme.unpack(&x[range]) % n == p.r {
-                    Verdict::ProbablePrime
-                } else {
-                    Verdict::Composite
-                }
-            })
-            .collect();
-        self.stats.tests += u64::from(count);
-        self.check_bufs = bufs;
-        Ok(verdicts)
+        // 5. The ladder's result; `Host::finish` does the comparisons.
+        Ok(Outputs {
+            x: self.read_x(gpu, count).await?,
+            tail_copy,
+            ab,
+        })
     }
 
     /// The [`GEC_BLOCK`] ladder iterations of the block starting at iteration `first` on `x`, then
@@ -1001,7 +1122,7 @@ impl Runner {
         let pass = self.primary_pass();
         let range = (first, first + GEC_BLOCK);
         let done = self
-            .ladder_segments(gpu, count, range, &[pass], true, self.checked_segment)
+            .ladder_segments(gpu, count, range, &[pass], true, self.checked_pace)
             .await?;
         self.record_checked(&done);
         Ok(())
@@ -1025,7 +1146,7 @@ impl Runner {
         let passes = [self.primary_pass(), copy];
         let range = (first, first + iters);
         let done = self
-            .ladder_segments(gpu, count, range, &passes, false, self.checked_segment)
+            .ladder_segments(gpu, count, range, &passes, false, self.checked_pace)
             .await?;
         self.record_checked(&done);
         Ok(())
@@ -1049,7 +1170,7 @@ impl Runner {
             fp_yzw: [bits, 2, ROLE_CHECK],
         };
         let done = self
-            .ladder_segments(gpu, count, (0, iters), &[pass], false, self.checked_segment)
+            .ladder_segments(gpu, count, (0, iters), &[pass], false, self.checked_pace)
             .await?;
         self.record_checked(&done);
         Ok(())
@@ -1091,61 +1212,145 @@ fn clamp_capacity(
     Ok(cap)
 }
 
-/// Host threads to prepare `items` candidates with: `requested` (0 = every one of the `available`
-/// cores), at most one a candidate, at least one.
-#[cfg(not(target_arch = "wasm32"))]
+/// Host threads for `items` pieces of work: `requested` (0 = every one of the `available` cores), at
+/// most one a piece, at least one.
 fn host_threads(requested: usize, available: usize, items: usize) -> usize {
     let wanted = if requested == 0 { available } else { requested };
     wanted.min(items).max(1)
 }
 
-/// Montgomery inputs for every candidate, split across `threads` host threads (0 = every core) in
-/// contiguous slices (results stay in input order).
-fn prepare(
-    ns: &[BigUint],
-    scheme: LimbScheme,
-    limbs: usize,
-    words: usize,
+/// Candidates per chunk when `total` of them go to a runner that takes `cap` a dispatch: as few chunks as
+/// possible, evenly filled. A dispatch of a handful of candidates takes nearly as long as one that
+/// fills the GPU, so a small last chunk would waste most of its time.
+fn chunk_len(total: usize, cap: usize) -> usize {
+    let chunks = total.div_ceil(cap).max(1);
+    total.div_ceil(chunks).max(1)
+}
+
+/// `work` on contiguous ranges that cover `0..items`, on `threads` host threads; the results are in the
+/// ranges' order. A browser page has no worker threads here: one range on the thread it has.
+fn split_work<T: Send>(
+    items: usize,
     threads: usize,
-) -> Vec<Prep> {
-    let r_pow = BigUint::one() << scheme.r_bits(limbs as u32);
-    let one = |n: &BigUint| {
-        let r = &r_pow % n;
-        let x0 = (&r << 1u32) % n;
-        let mut e = (n - 1u32).to_u32_digits();
-        e.resize(words, 0);
-        Prep {
-            n: scheme.pack(n, limbs),
-            x0: scheme.pack(&x0, limbs),
-            ninv: scheme.neg_inv(n),
-            e,
-            r,
-        }
-    };
-    // A browser page has no worker threads here: prepare on the one it has.
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = threads;
-        ns.iter().map(one).collect()
+    work: impl Fn(std::ops::Range<usize>) -> T + Sync,
+) -> Vec<T> {
+    if threads <= 1 || cfg!(target_arch = "wasm32") {
+        return vec![work(0..items)];
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
+    let per = items.div_ceil(threads).max(1);
+    let work = &work;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..items)
+            .step_by(per)
+            .map(|from| s.spawn(move || work(from..(from + per).min(items))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+impl Host {
+    /// Threads for `items` candidates, at least `per_thread` of them each.
+    fn threads_for(self, items: usize, per_thread: usize) -> usize {
         let available = std::thread::available_parallelism().map_or(1, |t| t.get());
-        let threads = host_threads(threads, available, ns.len());
-        if threads == 1 {
-            return ns.iter().map(one).collect();
+        host_threads(self.threads, available, items.div_ceil(per_thread))
+    }
+
+    /// Every candidate must be odd with exactly `bits` bits; `base` is the index of `ns[0]` in the
+    /// caller's slice (for errors).
+    fn validate(self, ns: &[BigUint], base: usize) -> Result<(), String> {
+        let bits = self.bits;
+        for (i, n) in ns.iter().enumerate() {
+            if !n.bit(0) || n.bits() != u64::from(bits) {
+                return Err(format!(
+                    "candidate {} must be odd with exactly {bits} bits (has {} bits, odd = {})",
+                    base + i,
+                    n.bits(),
+                    n.bit(0)
+                ));
+            }
         }
-        let per = ns.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = ns
-                .chunks(per)
-                .map(|part| s.spawn(|| part.iter().map(one).collect::<Vec<_>>()))
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().expect("host prep thread panicked"))
-                .collect()
+        Ok(())
+    }
+
+    /// [`Runner::prepare`] for the chunk that starts at index `base` of the caller's slice.
+    fn prepare(self, ns: &[BigUint], base: usize) -> Result<Prepared<'_>, String> {
+        self.validate(ns, base)?;
+        let t = Instant::now();
+        let r_pow = BigUint::one() << self.scheme.r_bits(self.limbs as u32);
+        let parts = split_work(ns.len(), self.threads_for(ns.len(), 1), |range| {
+            self.inputs(&ns[range], &r_pow)
+        });
+        let mut parts = parts.into_iter();
+        let mut inputs = parts.next().unwrap_or_default();
+        for part in parts {
+            inputs.n.extend_from_slice(&part.n);
+            inputs.x0.extend_from_slice(&part.x0);
+            inputs.ninv.extend_from_slice(&part.ninv);
+            inputs.e.extend_from_slice(&part.e);
+            inputs.r.extend_from_slice(&part.r);
+        }
+        Ok(Prepared {
+            ns,
+            inputs,
+            prep_secs: t.elapsed().as_secs_f64(),
         })
+    }
+
+    /// The Montgomery inputs of `ns`; `r_pow` is `R`.
+    fn inputs(self, ns: &[BigUint], r_pow: &BigUint) -> Inputs {
+        let limb_words = ns.len() * self.limbs;
+        let mut out = Inputs {
+            n: Vec::with_capacity(limb_words),
+            x0: Vec::with_capacity(limb_words),
+            ninv: Vec::with_capacity(ns.len()),
+            e: Vec::with_capacity(ns.len() * self.words),
+            r: Vec::with_capacity(limb_words),
+        };
+        for n in ns {
+            let r = r_pow % n;
+            let x0 = (&r << 1u32) % n;
+            self.scheme.pack_into(n, self.limbs, &mut out.n);
+            self.scheme.pack_into(&x0, self.limbs, &mut out.x0);
+            self.scheme.pack_into(&r, self.limbs, &mut out.r);
+            out.ninv.push(self.scheme.neg_inv(n));
+            let start = out.e.len();
+            out.e.extend((n - 1u32).iter_u32_digits());
+            out.e.resize(start + self.words, 0);
+        }
+        out
+    }
+
+    /// The verdicts of a chunk from what the device computed for it, and the seconds that took. A
+    /// candidate whose check values or tail recomputation disagree (checked runs only) is a
+    /// [`Verdict::Retest`]; otherwise it passes when the ladder's state equals `R mod n`, mod n.
+    fn finish(self, prepared: &Prepared<'_>, outputs: &Outputs) -> (Vec<Verdict>, f64) {
+        let t = Instant::now();
+        let (limbs, scheme) = (self.limbs, self.scheme);
+        let (a, b) = outputs.ab.split_at(outputs.ab.len() / 2);
+        let verdict = |i: usize| {
+            let n = &prepared.ns[i];
+            let at = i * limbs..(i + 1) * limbs;
+            let differ = |a: &[u32], b: &[u32]| {
+                !a.is_empty() && !same_mod_n(&a[at.clone()], &b[at.clone()], n, scheme)
+            };
+            if differ(a, b) || differ(&outputs.tail_copy, &outputs.x) {
+                return Verdict::Retest;
+            }
+            let (x, r) = (&outputs.x[at.clone()], &prepared.inputs.r[at.clone()]);
+            Verdict::from_prp(x == r || scheme.unpack(x) % n == scheme.unpack(r))
+        };
+        let count = prepared.ns.len();
+        let threads = self.threads_for(count, VERDICTS_PER_THREAD);
+        let parts = split_work(count, threads, |range| {
+            range.map(verdict).collect::<Vec<_>>()
+        });
+        (parts.concat(), t.elapsed().as_secs_f64())
     }
 }
 
@@ -1166,7 +1371,6 @@ mod tests {
         assert!(clamp_capacity(16_384, 0, 1 << 30, 8, 7).is_err());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn host_preparation_uses_the_requested_threads_or_every_core() {
         assert_eq!(host_threads(0, 8, 100), 8);
@@ -1175,5 +1379,131 @@ mod tests {
         assert_eq!(host_threads(0, 8, 3), 3);
         assert_eq!(host_threads(4, 8, 1), 1);
         assert_eq!(host_threads(0, 8, 0), 1);
+    }
+
+    #[test]
+    fn a_new_pace_starts_at_one_iteration_and_a_larger_dispatch_shortens_a_learned_one() {
+        assert_eq!(Pace::NEW.start(1), 1);
+        assert_eq!(Pace::NEW.start(4096), 1);
+        let learned = Pace {
+            seg: 900,
+            groups: 1024,
+        };
+        assert_eq!(learned.start(1024), 900);
+        assert_eq!(learned.start(3), 900, "a smaller dispatch is no slower");
+        assert_eq!(learned.start(4096), 225);
+        assert_eq!(learned.start(u32::MAX), 1, "never zero");
+    }
+
+    #[test]
+    fn a_smaller_dispatch_only_ever_shortens_what_a_larger_one_learned() {
+        let large = Pace {
+            seg: 900,
+            groups: 1024,
+        };
+        assert_eq!(large.learn(1800, 3), large);
+        assert_eq!(
+            large.learn(100, 3),
+            Pace {
+                seg: 100,
+                groups: 3
+            }
+        );
+        let slower = Pace {
+            seg: 700,
+            groups: 1024,
+        };
+        assert_eq!(large.learn(700, 1024), slower);
+        let larger = Pace {
+            seg: 300,
+            groups: 4096,
+        };
+        assert_eq!(large.learn(300, 4096), larger);
+    }
+
+    #[test]
+    fn the_segment_moves_to_the_target_at_most_doubling() {
+        assert_eq!(next_segment(1, 1, 1e-6, 0.1), 2);
+        assert_eq!(next_segment(100, 100, 0.08, 0.1), 125);
+        assert_eq!(next_segment(100, 100, 0.4, 0.1), 25, "too slow: shorter");
+        assert_eq!(next_segment(8, 8, 60.0, 0.1), 1);
+        assert_eq!(next_segment(100, 100, 0.0, 0.1), 200, "a clock too coarse");
+    }
+
+    #[test]
+    fn a_ranges_remainder_never_shortens_the_segment_unless_it_ran_past_the_target() {
+        assert_eq!(next_segment(100, 2, 0.01, 0.1), 100, "mostly fixed cost");
+        assert_eq!(next_segment(100, 90, 0.04, 0.1), 200, "it may lengthen it");
+        assert_eq!(next_segment(100, 50, 0.2, 0.1), 25);
+    }
+
+    #[test]
+    fn a_runner_is_sized_for_its_candidates_and_never_above_the_limit() {
+        assert_eq!(capacity_for(0, 32_768), 1024);
+        assert_eq!(capacity_for(64, 32_768), 1024);
+        assert_eq!(capacity_for(1025, 32_768), 2048);
+        assert_eq!(capacity_for(20_000, 32_768), 32_768);
+        assert_eq!(capacity_for(32_769, 32_768), 32_768);
+        assert_eq!(capacity_for(usize::MAX, 32_768), 32_768);
+        assert_eq!(capacity_for(20_000, 30_000), 30_000);
+        assert_eq!(capacity_for(10, 5), 5);
+    }
+
+    #[test]
+    fn chunks_are_as_few_as_possible_and_evenly_filled() {
+        assert_eq!(chunk_len(0, 16), 1, "no candidates: any positive length");
+        assert_eq!(chunk_len(5, 16), 5);
+        assert_eq!(chunk_len(16, 16), 16);
+        assert_eq!(chunk_len(17, 16), 9);
+        assert_eq!(chunk_len(131_075, 65_536), 43_692);
+        for total in 1..200usize {
+            for cap in 1..20usize {
+                let per = chunk_len(total, cap);
+                assert!((1..=cap).contains(&per), "{total} over {cap}");
+                assert_eq!(
+                    total.div_ceil(per),
+                    total.div_ceil(cap),
+                    "{total} over {cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_work_covers_every_item_once_in_order() {
+        for (items, threads) in [(0, 4), (1, 4), (10, 1), (10, 3), (10, 10)] {
+            let got = split_work(items, threads, |r| r.collect::<Vec<_>>()).concat();
+            assert_eq!(got, (0..items).collect::<Vec<_>>(), "{items} on {threads}");
+        }
+    }
+
+    #[test]
+    fn preparation_is_the_same_on_any_number_of_threads() {
+        let ns: Vec<BigUint> = (0..23u32).map(|i| BigUint::from(0x8001 + 2 * i)).collect();
+        for scheme in LimbScheme::ALL.iter().copied() {
+            let host = |threads| Host {
+                scheme,
+                limbs: 4,
+                words: 1,
+                bits: 16,
+                threads,
+            };
+            let one = host(1).prepare(&ns, 0).unwrap().inputs;
+            let many = host(5).prepare(&ns, 0).unwrap().inputs;
+            assert_eq!(
+                (one.n, one.x0, one.ninv, one.e, one.r),
+                (many.n, many.x0, many.ninv, many.e, many.r)
+            );
+        }
+        let bad = [BigUint::from(0x8001u32), BigUint::from(10u32)];
+        let host = Host {
+            scheme: LimbScheme::Limb13,
+            limbs: 4,
+            words: 1,
+            bits: 16,
+            threads: 1,
+        };
+        let err = host.prepare(&bad, 40).err().unwrap();
+        assert!(err.contains("candidate 41 "), "{err}");
     }
 }

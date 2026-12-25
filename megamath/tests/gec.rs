@@ -171,10 +171,10 @@ fn checked_and_unchecked_runs_agree_and_chunking_keeps_the_order() {
     );
 }
 
-/// The runner keeps its host vectors between chunks and refills them: a big chunk followed by a
+/// The runner keeps its device buffers between chunks and overwrites them: a big chunk followed by a
 /// smaller one, a different order and the plain path in between must not see stale entries.
 #[test]
-fn reused_host_buffers_never_leak_between_chunks() {
+fn reused_buffers_never_leak_between_chunks() {
     let Some(gpu) = open() else { return };
     for scheme in LimbScheme::ALL.iter().copied() {
         let Some(mut r) = runner(&gpu, scheme, 300, 16) else {
@@ -221,18 +221,18 @@ fn a_register_fault_mid_block_alarms_only_its_candidate() {
                 break;
             }
         }
-        // Chunks of 5: slot 2 is candidate 2 and candidate 7 (the second chunk); the third chunk
-        // has only slots 0 and 1, so nothing else is hit.
+        // Chunks of 4, 4 and 3: slot 3 is candidate 3 and candidate 7 (the second chunk); the third
+        // chunk has only slots 0 to 2, so nothing else is hit.
         expect_alarms(
             &gpu,
             scheme,
             BITS,
-            5,
-            &ns,
-            |s| register_flip(s, scheme, 2, 3 * GEC_BLOCK + 19),
+            4,
+            &ns[..11],
+            |s| register_flip(s, scheme, 3, 3 * GEC_BLOCK + 19),
             same,
-            |i| i == 2 || i == 7,
-            "register flip in slot 2 of every chunk",
+            |i| i == 3 || i == 7,
+            "register flip in slot 3 of every chunk",
         );
     }
 }

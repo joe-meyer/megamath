@@ -16,7 +16,7 @@
 //! Error check: `--gec` runs every Fermat test (GPU and CPU buckets, and the CPU re-checks) with the Gerbicz
 //! check; a candidate that fails it gets verdict byte 2 instead of 0 or 1.
 //!
-//! Dispatch size: `--capacity N` caps the candidates the GPU tests in one dispatch (default 16,384); the
+//! Dispatch size: `--capacity N` caps the candidates the GPU tests in one dispatch (default 32,768); the
 //! engine lowers it further to what the device's buffer limits allow.
 //!
 //! Limb scheme: `--limbs auto` (the default) measures every scheme the adapter can run and uses the
@@ -36,15 +36,16 @@ use megamath::schedule::{Search, WavePlan, boundaries_exceed};
 use megamath::tune;
 use megamath::validate;
 use megamath_cli::cache::{self as file_cache, FileCache};
-use megamath_cli::engine::{Backend, Engine, EngineReport, Options};
+use megamath_cli::engine::{Backend, DEFAULT_CAPACITY, Engine, EngineReport, Options};
 use megamath_cli::formats;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-/// Candidates per engine call: large enough to fill GPU dispatches, small enough for progress output.
-const CHUNK: usize = 1 << 15;
+/// Candidates per engine call: several GPU dispatches of the default capacity, so that the engine can
+/// overlap its host work with them, and still a progress line every few seconds on a fast GPU.
+const CHUNK: usize = 4 * DEFAULT_CAPACITY as usize;
 
 const USAGE: &str = "usage: megamath CAND VERDICT [--backend auto|gpu|cpu] [--adapter SUBSTR] [--vk-backend SUBSTR] [--device N]
                     [--limbs auto|13|32] [--retune] [--cache PATH | --no-cache] [--verify-rate N] [--capacity N] [--repeat N]
@@ -68,6 +69,8 @@ lock:        --lock FILE takes an exclusive lock (created if missing) before any
               wave (early-exit mode) or the end of the engine run; other megamath processes using FILE wait their turn.
               The gpu-phase time of the g1_fermat[EE] line includes engine setup and any first-run tuning.
               Input and usage errors exit with status 2; a failure while testing (the engine gave up) exits with 3.
+backend:     --backend auto (default) uses the GPU when there is one, except for candidates of at most 64 bits, which the
+              CPU tests faster; gpu uses it for every size and fails without one; cpu never uses it
 limb scheme: --limbs auto (default) measures every scheme the adapter can run and uses the fastest; 13 or 32 forces one
               (tuning caches from before the limb schemes are re-measured once)
 tuning cache: --cache PATH, else $MEGAMATH_CACHE, else a per-user file (%LOCALAPPDATA%\\megamath\\tune.cache on Windows,
@@ -472,8 +475,10 @@ fn reject_ee_flags(a: &Args, sub: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_canary(a: Args) -> Result<ExitCode, String> {
+fn cmd_canary(mut a: Args) -> Result<ExitCode, String> {
     reject_ee_flags(&a, "canary")?;
+    // A canary is there to test the GPU, whatever the size of its numbers.
+    a.opts.cpu_max_bits = 0;
     let [cand, expected] = a.positional.as_slice() else {
         return Err(usage_err("expected CAND and EXPECTED"));
     };

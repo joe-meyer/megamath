@@ -96,6 +96,31 @@ fn the_cpu_policy_is_a_primality_test_like_any_other() {
     assert_eq!(got, want(&ns));
 }
 
+/// A runner is sized for the bucket that needed it first; a larger bucket of the same length gets a larger
+/// one, and a smaller one after that still runs. The tuning is not repeated.
+#[test]
+fn a_length_whose_buckets_grow_keeps_its_verdicts_and_its_tuning() {
+    let ns: Vec<BigUint> = (0..1500u32)
+        .map(|i| BigUint::from((1u32 << 31) + 2 * i + 1))
+        .collect();
+    let want = want(&ns);
+    let rec = Recorder::default();
+    let mut h = pollster::block_on(Hybrid::open(gpu_options(1), None, Box::new(rec.clone())));
+    if !h.gpu_active() {
+        common::skip(format!("no usable GPU: {}", h.describe()));
+        return;
+    }
+    for count in [40, ns.len(), 700] {
+        let got = pollster::block_on(h.verdicts(&ns[..count])).expect("verdicts");
+        assert_eq!(got, want[..count], "{count} candidates");
+        if skip_when_the_gpu_cannot_run_the_kernels(&rec) {
+            return;
+        }
+    }
+    let r = h.report();
+    assert_eq!((r.gpu_tests, r.tuned_classes, r.gpu_errors), (2240, 1, 0));
+}
+
 /// `verify_rate` samples one GPU composite in so many over the policy's whole life, not of each
 /// `verdicts` call: three calls of three composites at a rate of 5 re-check the fifth of the nine, where
 /// restarting the count every call (as it once did) re-checked none.

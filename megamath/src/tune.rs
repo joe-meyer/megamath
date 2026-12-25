@@ -7,7 +7,6 @@
 
 use crate::arith::montgomery::{LIMB_BITS, limbs_for_bits};
 use crate::error::Error;
-use crate::executor::gpu::runner::DEFAULT_CAPACITY;
 use crate::executor::gpu::{Batch, Gpu, Mode};
 use crate::kernel::{KernelConfig, Packing, Squaring, Variant};
 use crate::observe::{Event, Observer, Silent};
@@ -19,12 +18,15 @@ use std::sync::{Arc, Mutex};
 
 const TPIS: [u32; 4] = [4, 8, 16, 32];
 const WGS: [u32; 3] = [64, 128, 256];
-/// Instances in the timing dispatch on a GPU: the engine's default capacity ([`DEFAULT_CAPACITY`]), so
-/// every configuration is timed on the batch size the runner will really use. (A fixed number of
-/// workgroups gave small workgroups fewer instances, 4,096 at TPI 4 and workgroup 64 against 16,384 at
-/// 256, which under-filled the GPU and made them look slower than they are in the engine.) It is
-/// rounded up to whole workgroups. A CPU adapter gets `CPU_MEASURE_GROUPS` workgroups.
-const MEASURE_INSTANCES: u32 = DEFAULT_CAPACITY;
+/// Instances in the timing dispatch on a GPU: the same for every configuration, and enough to fill it.
+/// (A fixed number of workgroups gave small workgroups fewer instances, 4,096 at TPI 4 and workgroup
+/// 64 against 16,384 at 256, which under-filled the GPU and made them look slower than they are in the
+/// engine.) The engine's own dispatches are larger
+/// ([`DEFAULT_CAPACITY`](crate::executor::gpu::runner::DEFAULT_CAPACITY)): that spreads the fixed costs
+/// thinner but does not change which kernel is fastest, and preparing that many inputs for every
+/// candidate would make tuning slower. It is rounded up to whole workgroups. A CPU adapter gets
+/// `CPU_MEASURE_GROUPS` workgroups.
+const MEASURE_INSTANCES: u32 = 16384;
 const CPU_MEASURE_GROUPS: u32 = 4;
 /// The measurement generation in the cache key. Bump it when the timing method changes so that rates
 /// measured the old way are never served instead of new ones: every older line becomes a miss and
