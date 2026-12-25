@@ -22,7 +22,7 @@ Serve the pages and open one in a WebGPU browser:
     ...&compile=1      compile and create the pipeline only
     ...&count=32768    throughput batch size (0 skips it)
 
-Names are `fermat_b<bits>_tpi<T>_wg<W>`; a `sym_` prefix marks the 13-bit symmetric squaring kernel and `sympairs_` the same with packed operands. Names starting `limb32_` are the native-only 32-bit kernels: the page expects the browser to REJECT them (negative control, they use `u64`). The 32-bit scheme has no browser form: `dump_wgsl ... --scheme 32` with a `-browser` form exits 1 with the refusal. `dump_wgsl` (`cargo run --release -p megamath --example dump_wgsl`) prints any of these kernels to a file when one is wanted outside the harness. Results: `docs/results/2026-11-25-browser-fermat-validation.md`.
+Names are `fermat_b<bits>_tpi<T>_wg<W>` (`tpi1` is the kernel for browsers without the `subgroups` feature: no prelude, no subgroup operation); a `sym_` prefix marks the 13-bit symmetric squaring kernel and `sympairs_` the same with packed operands. Names starting `limb32_` are the native-only 32-bit kernels: the page expects the browser to REJECT them (negative control, they use `u64`). The 32-bit scheme has no browser form: `dump_wgsl ... --scheme 32` with a `-browser` form exits 1 with the refusal. `dump_wgsl` (`cargo run --release -p megamath --example dump_wgsl`) prints any of these kernels to a file when one is wanted outside the harness. Results: `docs/results/2026-11-25-browser-fermat-validation.md`.
 
 ## The Rust engine in the browser (`rust.html`)
 

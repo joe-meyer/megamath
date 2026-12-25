@@ -14,6 +14,7 @@ All notable changes are documented here. Format based on
 - `--device N` counts the adapters of one backend (the first of Vulkan, Metal, DX12 and GL that has any), so a GPU that several backends list no longer shifts the numbering; `--vk-backend` picks another backend (issue #38).
 
 ### Added
+- A GPU path for the Fermat kernels on adapters without subgroups: the 13-bit scheme with one lane per number, which uses nothing optional. The tuner offers it only on such adapters, `--backend gpu` runs it (every bucket used to fall back to the CPU), and `--backend auto` keeps the CPU there. `--limbs 32` on such an adapter is refused once, naming the missing subgroups (issue #39).
 - `--capacity N`: the most candidates the GPU tests in one dispatch (issue #38).
 
 ### Changed

@@ -1,4 +1,5 @@
-//! Fully unrolled straight-line WGSL generator for the cooperative kernels (TPI 4, 8, 16, 32, any limb count).
+//! Fully unrolled straight-line WGSL generator for the 13-bit kernels: the cooperative widths (TPI 4, 8, 16,
+//! 32) and one lane per number (TPI 1), any limb count.
 //!
 //! The rolled kernel (`mont.wgsl`) keeps limbs in private arrays and loops over them; the AMD driver
 //! does not unroll those loops. This generator instead emits one `main` whose limb values are named
@@ -26,8 +27,13 @@
 //!   (fully normalised limbs, read-only binding 4) as the multiplier in place of `x`. Montgomery
 //!   multiplication is symmetric, so only the source of the multiplier limbs changes. For
 //!   `x, b < 4n` the result `(x b + m n) / R < 16n^2 / R + n` is below 2n (R > 16n, as for Fermat).
+//!
+//! With one lane per number the source uses no subgroup built-in and no directive, so it runs on
+//! devices without `wgpu::Features::SUBGROUP` and in browsers without the `subgroups` feature. The lane
+//! owns every limb, so its loop is over the multiplier's limbs (read from an array, `mult`) instead of
+//! over the owning lanes, and a carry reaches the top limb in one sequential pass.
 
-use crate::kernel::{KernelConfig, SUBGROUP_HELPERS, Target};
+use crate::kernel::{KernelConfig, SCALAR_HELPERS, SUBGROUP_HELPERS, Target};
 
 /// Iterations (single-limb multiply-accumulate steps) between light carry passes, for every width.
 /// (The bound argument in `wgsl` tolerates up to 24; 20 is used so all widths behave the same.)
@@ -48,7 +54,7 @@ pub(crate) enum Mode {
     Mul,
 }
 
-/// Emits the complete unrolled WGSL source for `cfg` (`cfg.tpi` must be 4, 8, 16 or 32).
+/// Emits the complete unrolled WGSL source for `cfg` (`cfg.tpi` must be 1, 4, 8, 16 or 32).
 ///
 /// Where the light carry passes go. At most `PERIOD` = 20 single-limb steps ever run between two
 /// passes (or between the start of a squaring and the first pass), at every width and limb count:
@@ -59,6 +65,7 @@ pub(crate) enum Mode {
 ///   least 1), so a pass follows every `K` owner iterations, `K * LPL <= PERIOD` steps. `K` need not
 ///   divide `PERIOD` or `TPI`: the full normalisation at the end of each squaring resets the limbs,
 ///   and at most `K - 1` owner iterations (fewer than `PERIOD` steps) run after the last pass.
+/// - TPI 1: every loop iteration is one step, so `K = PERIOD`.
 ///
 /// Why 32-bit accumulators never overflow: limbs entering a step (`x`, `n`) are below 2^13, so every
 /// product is below 2^26. Each accumulator word gains at most two products (below 2^27) per step,
@@ -82,36 +89,69 @@ pub(crate) enum Mode {
 /// factor is small and still emits a full 32-bit low multiply (measured in the ISA).
 pub(crate) fn wgsl(cfg: &KernelConfig, target: Target, mode: Mode) -> String {
     assert!(
-        matches!(cfg.tpi, 4 | 8 | 16 | 32),
-        "unrolled generator supports tpi 4, 8, 16, 32 only"
+        matches!(cfg.tpi, 1 | 4 | 8 | 16 | 32),
+        "unrolled generator supports tpi 1, 4, 8, 16, 32 only"
     );
     let lpl = cfg.limbs_per_lane();
     // LPL > PERIOD: passes are emitted inside the body and every owner iteration ends with one.
     // Otherwise one pass every K owner iterations, K = floor(PERIOD / LPL) >= 1.
-    let in_body = lpl > PERIOD;
-    let k = if in_body { 1 } else { PERIOD / lpl };
+    // One lane: each iteration of the loop is one step, so the pass comes every PERIOD iterations.
+    let one_lane = cfg.tpi == 1;
+    let steps = if one_lane { 1 } else { lpl };
+    let in_body = steps > PERIOD;
+    let k = if in_body { 1 } else { PERIOD / steps };
 
     let mut g = Gen {
         lines: Vec::new(),
         depth: 0,
     };
     header(&mut g, cfg, target, mode, lpl, k, in_body);
-    g.raw(SUBGROUP_HELPERS);
+    g.raw(if one_lane {
+        SCALAR_HELPERS
+    } else {
+        SUBGROUP_HELPERS
+    });
     g.line("@compute @workgroup_size(WG)");
-    g.line("fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(subgroup_invocation_id) sg_in: u32) {");
-    g.depth += 1;
+    if one_lane {
+        g.line("fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {");
+        g.depth += 1;
+        g.line("let sg_in = 0u;");
+    } else {
+        g.line("fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(subgroup_invocation_id) sg_in: u32) {");
+        g.depth += 1;
+    }
     prologue(&mut g);
     load(&mut g, lpl, mode);
     hoists(&mut g);
     // The multiplier limbs: `x` itself when squaring, the read-only `b` when multiplying.
     let mult = if mode == Mode::Mul { "b" } else { "x" };
+    if one_lane {
+        g.line("var mult: array<u32, L>;                          // the multiplier's limbs, indexed by the loop below");
+    }
+    if one_lane && mode == Mode::Mul {
+        copy_multiplier(&mut g, lpl, mult);
+    }
     g.line("for (var s = 0u; s < params.y; s++) {");
     g.depth += 1;
     squaring_start(&mut g, lpl);
-    g.line("for (var owner = 0u; owner < TPI; owner++) {");
+    if one_lane {
+        if mode != Mode::Mul {
+            copy_multiplier(&mut g, lpl, mult);
+        }
+        g.line(
+            "for (var owner = 0u; owner < L; owner++) {     // one step per limb of the multiplier",
+        );
+    } else {
+        g.line("for (var owner = 0u; owner < TPI; owner++) {");
+    }
     g.depth += 1;
-    for w in 0..lpl {
-        iteration(&mut g, lpl, w, mult);
+    for w in 0..steps {
+        let limb = if one_lane {
+            "mult[owner]".to_string()
+        } else {
+            format!("bcast({mult}{w}, owner, base)")
+        };
+        iteration(&mut g, lpl, &limb);
         // LPL > PERIOD: a pass every PERIOD steps inside the body, plus an extra end-of-owner pass
         // after the last step when LPL % PERIOD != 0 (otherwise the first rule already covers it).
         if in_body && ((w + 1) % PERIOD == 0 || (w + 1 == lpl && !lpl.is_multiple_of(PERIOD))) {
@@ -127,12 +167,12 @@ pub(crate) fn wgsl(cfg: &KernelConfig, target: Target, mode: Mode) -> String {
     }
     g.depth -= 1;
     g.line("}");
-    full_normalize(&mut g, lpl);
+    normalize(&mut g, lpl, one_lane);
     for c in 0..lpl {
         g.line(format!("x{c} = t{c};"));
     }
     if mode == Mode::Fermat {
-        conditional_double(&mut g, lpl);
+        conditional_double(&mut g, lpl, one_lane);
     }
     g.depth -= 1;
     g.line("}");
@@ -175,7 +215,7 @@ fn header(
 ) {
     // Native source has no prelude (native naga rejects `enable subgroups;`); browsers require it.
     let prelude = target.prelude();
-    if !prelude.is_empty() {
+    if !prelude.is_empty() && cfg.needs_subgroups() {
         g.raw(prelude.trim_end());
     }
     g.line(
@@ -268,13 +308,20 @@ fn squaring_start(g: &mut Gen, lpl: u32) {
     }
 }
 
-/// One multiply-accumulate step: the multiplier limb is `{mult}{w}` of lane `owner` (`mult` is
-/// `x` when squaring, `b` when multiplying); the multiplicand is always `x`.
-fn iteration(g: &mut Gen, lpl: u32, w: u32, mult: &str) {
+/// TPI 1: copies the multiplier's limbs `{mult}0..` to the array the step loop indexes.
+fn copy_multiplier(g: &mut Gen, lpl: u32, mult: &str) {
+    for c in 0..lpl {
+        g.line(format!("mult[{c}u] = {mult}{c};"));
+    }
+}
+
+/// One multiply-accumulate step: `limb` is the WGSL expression of the multiplier limb (a limb of `x`
+/// when squaring, of `b` when multiplying); the multiplicand is always `x`.
+fn iteration(g: &mut Gen, lpl: u32, limb: &str) {
     g.line("{");
     g.depth += 1;
     g.line(format!(
-        "let bl = bcast({mult}{w}, owner, base) & {M24};    // next limb of the multiplier"
+        "let bl = {limb} & {M24};    // next limb of the multiplier"
     ));
     g.line("let T0 = bcast(t0, 0u, base);               // accumulator limb 0 of lane 0");
     g.line("let TN = down1(t0, lane);                   // next lane's accumulator limb 0 (0 for the last lane)");
@@ -320,6 +367,26 @@ pub(crate) fn light_pass(g: &mut Gen, lpl: u32) {
     g.line("}");
 }
 
+/// Brings every limb of `t` below 2^13: [`full_normalize`] across lanes, or, when one lane owns the
+/// whole number, one pass that carries through all its limbs. Each `t` is below about 2.70e9 (see
+/// `wgsl`) and the carry into it below 2^19, so the sum fits; the carry out of the top limb is zero.
+fn normalize(g: &mut Gen, lpl: u32, one_lane: bool) {
+    if !one_lane {
+        return full_normalize(g, lpl);
+    }
+    g.line("{");
+    g.depth += 1;
+    g.line("// one sequential carry pass: v = t + carry in is below 2^32, the limb keeps the low 13 bits");
+    g.line("var c_in = 0u;");
+    for c in 0..lpl {
+        g.line(format!("let v{c} = t{c} + c_in;"));
+        g.line(format!("t{c} = v{c} & MASK;"));
+        g.line(format!("c_in = v{c} >> B;"));
+    }
+    g.depth -= 1;
+    g.line("}");
+}
+
 /// Light passes until every limb of every instance in the subgroup is below 2^13.
 pub(crate) fn full_normalize(g: &mut Gen, lpl: u32) {
     g.line("for (var round = 0u; round < L + 2u; round++) {");
@@ -335,13 +402,13 @@ pub(crate) fn full_normalize(g: &mut Gen, lpl: u32) {
 /// Fermat mode: `x <- 2x` (fully normalised) when exponent bit `fp.y - 2 - (fp.x + s)` is set.
 /// Every lane computes the doubling and the bit only selects the result, so the shuffles and
 /// `subgroupAny` in `full_normalize` stay in uniform control flow.
-pub(crate) fn conditional_double(g: &mut Gen, lpl: u32) {
+pub(crate) fn conditional_double(g: &mut Gen, lpl: u32, one_lane: bool) {
     g.line("let gi = fp.y - 2u - (fp.x + s);");
     g.line("let ebit = (e_words[ic * fp.z + (gi >> 5u)] >> (gi & 31u)) & 1u;");
     for c in 0..lpl {
         g.line(format!("t{c} = x{c} << 1u;"));
     }
-    full_normalize(g, lpl);
+    normalize(g, lpl, one_lane);
     for c in 0..lpl {
         g.line(format!("x{c} = select(x{c}, t{c}, ebit == 1u);"));
     }

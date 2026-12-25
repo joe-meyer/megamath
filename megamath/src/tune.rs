@@ -9,15 +9,18 @@ use crate::arith::montgomery::{LIMB_BITS, limbs_for_bits};
 use crate::error::Error;
 use crate::executor::gpu::runner::DEFAULT_CAPACITY;
 use crate::executor::gpu::{Batch, Gpu, Mode};
-use crate::kernel::{KernelConfig, Packing, Squaring, Variant};
+use crate::kernel::{KernelConfig, MIN_LIMBS, Packing, Squaring, Variant};
 use crate::observe::{Event, Observer, Silent};
 use crate::primality::Fermat;
-use crate::scheme::LimbScheme;
+use crate::scheme::{Caps, LimbScheme};
 use crate::validate::{self, KnownAnswers};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Cooperative widths, offered on devices with subgroups.
 const TPIS: [u32; 4] = [4, 8, 16, 32];
+/// The width offered on devices without subgroups instead: one lane per number (13-bit limbs only).
+const ONE_LANE: [u32; 1] = [1];
 const WGS: [u32; 3] = [64, 128, 256];
 /// Instances in the timing dispatch on a GPU: the engine's default capacity ([`DEFAULT_CAPACITY`]), so
 /// every configuration is timed on the batch size the runner will really use. (A fixed number of
@@ -55,20 +58,16 @@ fn symmetric_tpis(scheme: LimbScheme) -> &'static [u32] {
     }
 }
 
-/// The smallest limb class: the unrolled kernels need at least `tpi` limbs and the narrowest width
-/// is 4, so every bit length that needs four limbs or fewer (up to 48 bits, down to the 2-bit number
-/// 3) builds the same kernels.
-const MIN_CLASS_LIMBS: u32 = 4;
-
 /// The tuning class of `bits`-bit numbers: the minimum 13-bit limb count `limbs_for_bits(bits)`
-/// (R > 16n), at least 4. For the 13-bit scheme every bit length of a class builds the same kernel for
-/// each cooperative width (the limb count is that minimum rounded up to a multiple of `tpi`), so the
-/// tuned configuration, the cache entry and the self-test are shared by the whole class. A 32-bit
-/// kernel's limb count can differ between lengths of one class (it is smaller below the class's
-/// representative length): the tuned (scheme, tpi, wg) shape is shared, but the kernel built for an
-/// exact length is a different program; see the note on `autotune` and the engine's extra self-test.
+/// (R > 16n), at least `MIN_LIMBS` = 4, so every length up to 48 bits (down to the 2-bit number 3) is
+/// one class. For the 13-bit scheme every bit length of a class builds the same kernel for each width
+/// (the limb count is that minimum rounded up to a multiple of `tpi`), so the tuned configuration, the
+/// cache entry and the self-test are shared by the whole class. A 32-bit kernel's limb count can differ
+/// between lengths of one class (it is smaller below the class's representative length): the tuned
+/// (scheme, tpi, wg) shape is shared, but the kernel built for an exact length is a different program;
+/// see the note on `autotune` and the engine's extra self-test.
 pub fn limb_class(bits: u32) -> u32 {
-    (limbs_for_bits(bits) as u32).max(MIN_CLASS_LIMBS)
+    (limbs_for_bits(bits) as u32).max(MIN_LIMBS)
 }
 
 /// The bit length autotuning uses to exercise limb class `limbs`: the largest length the class
@@ -112,16 +111,19 @@ impl SchemeChoice {
 
 /// Unrolled configurations for `bits`-bit numbers that `choice` allows and this adapter can run: every
 /// allowed scheme, every (tpi, workgroup) whose lane count fits the adapter's subgroups, and only those
-/// whose capability needs (`KernelConfig::requires`) the adapter offers. Empty when nothing fits (no
-/// subgroup support, or a forced scheme the adapter lacks the capabilities for).
+/// whose capability needs (`KernelConfig::requires`) the adapter offers. An adapter without subgroups
+/// gets the 13-bit kernels with one lane per number, which no other adapter is offered. Empty when
+/// nothing fits (a forced scheme the adapter lacks the capabilities for, or subgroups of a size no
+/// cooperative width divides).
 pub fn candidates(gpu: &Gpu, bits: u32, choice: SchemeChoice) -> Vec<KernelConfig> {
     let have = gpu.caps();
+    let tpis: &[u32] = if have.subgroups { &TPIS } else { &ONE_LANE };
     let mut out = Vec::new();
     for &scheme in LimbScheme::ALL {
         if !choice.allows(scheme) {
             continue;
         }
-        for tpi in TPIS {
+        for &tpi in tpis {
             if gpu.check_subgroups(tpi).is_err() {
                 continue;
             }
@@ -167,13 +169,18 @@ fn no_candidates_reason(gpu: &Gpu, bits: u32, choice: SchemeChoice) -> String {
 
 /// Why a device offering `have` can never run the limb scheme `choice` forces, or `None`: `Auto`, and a
 /// forced scheme the device has the capabilities for, are fine. A forced scheme the device lacks (32-bit
-/// limbs without `SHADER_INT64`) fails every autotune, so [`crate::policy::Hybrid`] refuses it once,
-/// when it opens the device, instead of once per bucket.
-pub fn scheme_refusal(have: crate::scheme::Caps, choice: SchemeChoice) -> Option<String> {
+/// limbs without `SHADER_INT64`, or without subgroups, which every 32-bit kernel uses) fails every
+/// autotune, so [`crate::policy::Hybrid`] refuses it once, when it opens the device, instead of once per
+/// bucket.
+pub fn scheme_refusal(have: Caps, choice: SchemeChoice) -> Option<String> {
     let SchemeChoice::Only(scheme) = choice else {
         return None;
     };
-    let missing = have.missing(scheme.requires());
+    let need = Caps {
+        subgroups: scheme == LimbScheme::Limb32,
+        ..scheme.requires()
+    };
+    let missing = have.missing(need);
     (!missing.is_empty()).then(|| {
         format!(
             "{}-bit limbs need {}, which the adapter lacks",
@@ -185,10 +192,12 @@ pub fn scheme_refusal(have: crate::scheme::Caps, choice: SchemeChoice) -> Option
 
 /// Verified squarings per second for `cfg` (one squaring = one Montgomery squaring of one number).
 /// Work grows from a small dispatch, so no single submission runs long enough to trip a driver
-/// watchdog. The kernel is the device's shared squaring kernel for `cfg` ([`Gpu::kernel_async`]):
-/// compiled once, every timed dispatch reuses it, and so does the self-test that follows (compiling
-/// used to be repeated for each of the ten or so dispatches, which dominated tuning on a software
-/// rasteriser).
+/// watchdog. The one-lane kernels start at one squaring per number: at large sizes they run at a
+/// fraction of the cooperative rate.
+///
+/// The kernel is the device's shared squaring kernel for `cfg` ([`Gpu::kernel_async`]): compiled once,
+/// every timed dispatch reuses it, and so does the self-test that follows (compiling used to be
+/// repeated for each of the ten or so dispatches, which dominated tuning on a software rasteriser).
 pub async fn measure(gpu: &Gpu, cfg: KernelConfig) -> Result<f64, String> {
     // Validates `cfg` and checks the device's health before compiling.
     let kernel = gpu.kernel_async(cfg, Mode::Squaring).await?;
@@ -204,7 +213,7 @@ pub async fn measure(gpu: &Gpu, cfg: KernelConfig) -> Result<f64, String> {
     let values = Batch::random_values(count, cfg.r_bits() - 3, 0x5EED_0002);
     let batch = Batch::from_values_cfg(&values, &cfg);
 
-    let mut squarings = 8u32;
+    let mut squarings = if cfg.needs_subgroups() { 8u32 } else { 1 };
     loop {
         let t = kernel
             .run_squarings_async(gpu, &batch, squarings, 1)
@@ -612,7 +621,6 @@ pub async fn autotune(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheme::Caps;
 
     const NO_INT64: Caps = Caps {
         subgroups: true,
@@ -627,6 +635,22 @@ mod tests {
     fn a_forced_scheme_the_adapter_lacks_is_refused_naming_what_is_missing() {
         let why = scheme_refusal(NO_INT64, SchemeChoice::Only(LimbScheme::Limb32)).unwrap();
         assert!(why.contains("32-bit") && why.contains("int64"), "{why}");
+    }
+
+    #[test]
+    fn without_subgroups_only_a_forced_32_bit_scheme_is_refused() {
+        for int64 in [false, true] {
+            let have = Caps {
+                subgroups: false,
+                int64,
+            };
+            let only = SchemeChoice::Only;
+            assert_eq!(scheme_refusal(have, SchemeChoice::Auto), None);
+            assert_eq!(scheme_refusal(have, only(LimbScheme::Limb13)), None);
+            let why = scheme_refusal(have, only(LimbScheme::Limb32)).unwrap();
+            assert!(why.contains("subgroups"), "{why}");
+            assert_eq!(why.contains("int64"), !int64, "{why}");
+        }
     }
 
     #[test]

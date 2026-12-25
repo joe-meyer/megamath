@@ -46,6 +46,10 @@ pub struct AdapterSelector {
     /// One instance is kept per distinct set (see `shared_instance`), so opening with another set
     /// makes another instance. A browser takes the default only.
     pub instance_backends: Option<wgpu::Backends>,
+    /// Test only: open the device without `Features::SUBGROUP` even when the adapter has it, so the
+    /// kernels for adapters without subgroups run on any adapter.
+    #[cfg(feature = "fault-injection")]
+    pub hide_subgroups: bool,
 }
 
 /// The backend whose adapters `AdapterSelector::index` counts: the first of Vulkan, Metal, DX12 and GL
@@ -354,6 +358,8 @@ impl Gpu {
         let adapter = Gpu::select_adapter(&instance, selector).await?;
         let info = adapter.get_info();
         let has_subgroups = adapter.features().contains(wgpu::Features::SUBGROUP);
+        #[cfg(feature = "fault-injection")]
+        let has_subgroups = has_subgroups && !selector.hide_subgroups;
         let mut features = wgpu::Features::empty();
         if has_subgroups {
             features |= wgpu::Features::SUBGROUP;
@@ -823,8 +829,12 @@ impl Gpu {
         describe(&self.info)
     }
 
-    /// Whether `tpi` lanes per number fit this adapter's subgroups.
+    /// Whether `tpi` lanes per number fit this adapter's subgroups. One lane per number always does: it
+    /// uses no subgroup operation.
     pub fn check_subgroups(&self, tpi: u32) -> Result<(), String> {
+        if tpi == 1 {
+            return Ok(());
+        }
         if !self.has_subgroups {
             return Err("adapter lacks wgpu::Features::SUBGROUP".into());
         }

@@ -39,7 +39,7 @@ Read from `cuda/g1_fermat_v33.cu` (568 lines), `cuda/gbs.cu` (110 lines) and `de
 Backends behind the `Backend` trait:
 
 1. **Subgroup-cooperative.** Several lanes of one subgroup share one number (CGBN's TPI idea). Limbs are spread across lanes and carries move by subgroup shuffles. Lanes per number are chosen at runtime from the adapter's subgroup size, which differs by vendor (32 on NVIDIA and Apple, 32 or 64 on AMD, 8 to 32 on Intel).
-2. **Workgroup-memory cooperative.** Same algorithm, carries exchanged through workgroup memory and barriers, for adapters without subgroup support. Slower.
+2. **Workgroup-memory cooperative.** Same algorithm, carries exchanged through workgroup memory and barriers, for adapters without subgroup support. Slower. Not built: backend 3 serves those adapters.
 3. **One thread per number.** Whole number in private memory. Simplest to get right; expected to spill registers badly at 2,048 bits (unmeasured). Used as the correctness baseline.
 
 Kernels use only WGSL features that browsers implement. Native-only features (push constants, 64-bit integers, other wgpu extensions) stay out of the kernels, so the same kernels can be reused in a browser build.
@@ -86,7 +86,7 @@ Merging into djuk8/beacon is a goal to aim for, not a dependency. The crate stay
 
 ## 7. Risks
 
-- Subgroup support: wgpu and browser support for subgroup operations is recent. Check current status before relying on it. Fallback is backend 2.
+- Subgroup support: wgpu and browser support for subgroup operations is recent. Check current status before relying on it. Fallback is backend 3, one lane per number (`kernel/unrolled.rs` at TPI 1), under `--backend gpu`; `auto` keeps the CPU on such adapters.
 - Speed: a portable 2,048-bit kernel may be several times slower than CGBN. That is a guess; Phase 0 measures it.
 - Tuning surface: subgroup size varies by vendor, so lanes per number and window size need per-adapter tuning.
 - Upstream drift: Beacon's kit versions change quickly. The drop-in driver depends on file formats that need re-checking each kit version.

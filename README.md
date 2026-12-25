@@ -60,11 +60,16 @@ Raw speed matters, but it comes second: where portability and speed conflict, po
 
 | Scheme | Limbs | Needs | Runs in a browser |
 |---|---|---|---|
-| 13-bit | 13-bit limbs in `u32`, deferred carries | subgroups | yes |
+| 13-bit | 13-bit limbs in `u32`, deferred carries | nothing optional; subgroups for the fast, cooperative form | yes |
 | 32-bit | 32-bit limbs, `u64` products | subgroups and 64-bit integers in shaders (`SHADER_INT64`) | no (WGSL has no 64-bit integers there) |
 
 Which one is faster depends on the GPU, so it is not hard-coded: `--limbs auto` (the default) measures both and keeps
 the faster.
+
+On an adapter without subgroups the 13-bit scheme runs with one lane per number instead, which needs no
+cross-lane work. `--backend gpu` uses it; `--backend auto` keeps the CPU there, because one lane per number is not always
+faster than the CPU: at 2,029 bits it reached 1.2 times a 16-thread CPU on one GPU and 0.16 times on another
+([measurements](docs/results/2026-12-24-one-lane-without-subgroups.md)).
 
 ## Quick start
 

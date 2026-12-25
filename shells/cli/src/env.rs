@@ -33,6 +33,8 @@ pub fn selector_from_env() -> AdapterSelector {
         backend: std::env::var("MEGAMATH_BACKEND").ok(),
         index: None,
         instance_backends: instance_backends_from_env(),
+        #[cfg(feature = "fault-injection")]
+        hide_subgroups: false,
     }
 }
 

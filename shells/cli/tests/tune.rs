@@ -614,7 +614,7 @@ fn candidates_offer_a_scheme_only_when_the_adapter_caps_allow_it() {
     let Some(gpu) = gpu() else { return };
     if skip_unless(
         gpu.has_subgroups,
-        "no subgroups on this adapter, so there are no candidates at all",
+        "no subgroups on this adapter, so it is offered one lane per number only",
     ) {
         return;
     }
@@ -964,7 +964,7 @@ fn a_cached_fused_or_symmetric_winner_resolves_to_its_own_candidate() {
 fn symmetric_candidates_are_extra_shapes_never_replacements() {
     let Some(gpu) = gpu() else { return };
     let cands = tune::candidates(&gpu, 2029, Auto);
-    if skip_unless(!cands.is_empty(), "no subgroup candidates on this adapter") {
+    if skip_unless(gpu.has_subgroups, "no subgroups") {
         return;
     }
     for packing in [Packing::Limbs, Packing::Pairs] {
