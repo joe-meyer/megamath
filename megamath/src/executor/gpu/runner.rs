@@ -508,6 +508,10 @@ impl Runner {
     /// `capacity()`. A lost device, a timed-out wait or an uncaptured wgpu error is an `Err` (see
     /// `Gpu::check_health`); the runner's buffers are then in an unknown state and it should be
     /// dropped.
+    ///
+    /// Natively the future blocks the thread that polls it until the run is over, as every GPU wait does
+    /// ([`Gpu::wait_async`]), and a call of several chunks runs two more host threads meanwhile. In an async
+    /// executor, give it a thread that may block. In a browser it yields while the GPU runs.
     pub async fn fermat_async(
         &mut self,
         gpu: &Gpu,
