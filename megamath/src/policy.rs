@@ -286,7 +286,8 @@ fn device_failure(gpu: &Gpu, e: &str) -> bool {
 /// it is a different program from the one the tuner self-tested, i.e. when its limb count differs
 /// (13-bit kernels never differ within a class). It runs once per (class, limb count) and the outcome
 /// is remembered in `done`, except when the device itself failed (that says nothing about `cfg`). With
-/// `cache`, a recent pass it remembers counts, and a new one is remembered there (see `tune::autotune`).
+/// `cache`, a recent pass it remembers counts unless `retune`, a new one is remembered there and a failure
+/// withdraws it (see `tune::autotune`).
 /// The test length is the largest the retargeted kernel supports, capped at the class's
 /// representative length: `min(class_bits(class), cfg.r_bits() - 4)`. A 32-bit kernel has at least 4
 /// limbs, so that length is at least 124 bits, above the self-test's 32-bit minimum.
@@ -294,6 +295,7 @@ fn device_failure(gpu: &Gpu, e: &str) -> bool {
 async fn retarget_check(
     gpu: &Gpu,
     cache: Option<&dyn Cache>,
+    retune: bool,
     observer: &dyn Observer,
     done: &mut HashMap<(u32, u32), Result<(), String>>,
     report: &mut Report,
@@ -307,12 +309,18 @@ async fn retarget_check(
     if let Some(known) = done.get(&(class, cfg.limbs)) {
         return known.clone();
     }
-    if cache.is_some_and(|cache| tune::passed_recently(gpu, cfg, cache)) {
+    if !retune && cache.is_some_and(|cache| tune::passed_recently(gpu, cfg, cache)) {
         done.insert((class, cfg.limbs), Ok(()));
         return Ok(());
     }
     let test_bits = tune::class_bits(class).min(cfg.r_bits().saturating_sub(4));
     let outcome = validate::self_test(gpu, *cfg, test_bits).await;
+    if let Some(cache) = cache {
+        match &outcome {
+            Ok(()) => tune::remember_pass(gpu, cfg, cache),
+            Err(_) => tune::withdraw_pass(gpu, cfg, cache),
+        }
+    }
     if let Err(e) = &outcome {
         // A device-level failure says nothing about `cfg`: not a verdict, not counted (the bucket is
         // redone after recovery and this check runs again).
@@ -324,9 +332,6 @@ async fn retarget_check(
             test_bits,
             error: e,
         });
-    }
-    if let (Ok(()), Some(cache)) = (&outcome, cache) {
-        tune::remember_pass(gpu, cfg, cache);
     }
     report.retarget_self_tests += 1;
     done.insert((class, cfg.limbs), outcome.clone());
@@ -725,7 +730,8 @@ impl Hybrid {
                     let cfg = tuned.retarget(bits);
                     match retarget_check(
                         gpu,
-                        self.cache.as_deref().filter(|_| !self.opts.retune),
+                        self.cache.as_deref(),
+                        self.opts.retune,
                         &*self.observer,
                         &mut self.retarget_checked,
                         &mut self.report,
@@ -735,7 +741,13 @@ impl Hybrid {
                     )
                     .await
                     {
-                        Ok(()) => self.build_runner(gpu, cfg, bits, capacity).await,
+                        Ok(()) => {
+                            let built = self.build_runner(gpu, cfg, bits, capacity).await;
+                            if let (Err(_), Some(cache)) = (&built, &self.cache) {
+                                tune::withdraw_pass(gpu, &cfg, &**cache);
+                            }
+                            built
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -764,6 +776,9 @@ impl Hybrid {
         let run = runner
             .fermat_with_async(gpu, nums, gec, &mut on_chunk)
             .await;
+        if let (Err(_), Some(cache)) = (&run, &self.cache) {
+            tune::withdraw_pass(gpu, &runner.config(), &**cache);
+        }
         let verdicts = match run {
             Ok(v) => v,
             Err(e) if device_failure(gpu, &e) => return GpuRun::DeviceFailure(e),
@@ -774,9 +789,6 @@ impl Hybrid {
                     error: &e,
                 });
                 // The runner's buffers may be in an unknown state: drop it, later buckets use the CPU.
-                if let Some(cache) = &self.cache {
-                    tune::withdraw_pass(gpu, &runner.config(), &**cache);
-                }
                 self.runners.insert(bits, None);
                 self.report.gpu_errors += 1;
                 return GpuRun::Cpu;
@@ -784,11 +796,11 @@ impl Hybrid {
         };
         self.report.gpu_tests += nums.len() as u64;
         self.composites_seen = rechecks.composites_seen;
-        let disagreed = |r: &Report| r.prp_disagreements + r.composite_disagreements;
-        let before = disagreed(&self.report);
+        let wrong = |r: &Report| r.prp_disagreements + r.composite_disagreements + r.gec_alarms;
+        let before = wrong(&self.report);
         let verdicts = rechecks.settle(bits, verdicts, &mut self.report, &*self.observer);
         if let Some(cache) = &self.cache
-            && disagreed(&self.report) > before
+            && wrong(&self.report) > before
         {
             tune::withdraw_pass(gpu, &runner.config(), &**cache);
         }
@@ -1347,7 +1359,7 @@ mod tests {
                            report: &mut Report,
                            tuned: &KernelConfig,
                            cfg: &KernelConfig| {
-            retarget_check(&gpu, None, &Silent, done, report, 20, tuned, cfg).await
+            retarget_check(&gpu, None, false, &Silent, done, report, 20, tuned, cfg).await
         };
         // Same limb count as the tuned shape: the same program, nothing to test.
         let tuned =

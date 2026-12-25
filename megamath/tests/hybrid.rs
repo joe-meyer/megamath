@@ -6,9 +6,38 @@ mod common;
 use megamath::observe::{Event, Observer, Silent};
 use megamath::policy::{AnyPrimalityTest, Backend, Hybrid, Options};
 use megamath::primality::{PrimalityTest, Verdict};
+use megamath::tune::Cache;
 use megamath_support::{XorShift64, fermat_base2, random_odd_modulus, random_prp};
 use num_bigint::BigUint;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// A cache whose entries the test can read while the policy owns it.
+#[derive(Clone, Default)]
+struct SharedCache(Arc<Mutex<HashMap<String, String>>>);
+
+impl Cache for SharedCache {
+    fn lookup(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+    fn store(&self, key: &str, value: &str) {
+        self.0.lock().unwrap().insert(key.into(), value.into());
+    }
+}
+
+impl SharedCache {
+    /// How many remembered self-tests count as passed, and how many were withdrawn.
+    fn self_tests(&self) -> (usize, usize) {
+        let entries = self.0.lock().unwrap();
+        let count = |what: &str| {
+            entries
+                .iter()
+                .filter(|(k, v)| k.contains("|verified|") && v.starts_with(what))
+                .count()
+        };
+        (count("passed "), count("withdrawn"))
+    }
+}
 
 /// Records every event as its `Debug` text, through a handle the test keeps.
 #[derive(Clone, Default)]
@@ -189,7 +218,12 @@ fn the_gpu_policy_matches_the_reference_and_checks_the_gpu_on_the_cpu() {
 fn a_lost_device_is_reported_recovered_and_the_bucket_redone() {
     let ns = batch();
     let rec = Recorder::default();
-    let mut h = pollster::block_on(Hybrid::open(gpu_options(2), None, Box::new(rec.clone())));
+    let cache = SharedCache::default();
+    let mut h = pollster::block_on(Hybrid::open(
+        gpu_options(2),
+        Some(Box::new(cache.clone())),
+        Box::new(rec.clone()),
+    ));
     if !h.gpu_active() {
         common::skip(format!("no usable GPU: {}", h.describe()));
         return;
@@ -201,10 +235,17 @@ fn a_lost_device_is_reported_recovered_and_the_bucket_redone() {
     if skip_when_the_gpu_cannot_run_the_kernels(&rec) {
         return;
     }
+    let (passed, withdrawn) = cache.self_tests();
+    assert!(passed > 0 && withdrawn == 0, "{passed} {withdrawn}");
     h.inject_device_loss();
     assert_eq!(
         pollster::block_on(h.verdicts(&ns)).expect("after the loss"),
         want(&ns)
+    );
+    assert_eq!(
+        cache.self_tests(),
+        (passed - 1, 1),
+        "the kernel that ran when the device was lost is self-tested again by the next process"
     );
     let report = h.report();
     assert_eq!(report.device_losses, 1);

@@ -544,10 +544,12 @@ pub(crate) fn remember_pass(gpu: &Gpu, cfg: &KernelConfig, cache: &dyn Cache) {
     }
 }
 
-/// Takes back [`remember_pass`]: something went wrong with the kernels of `cfg`, so the next user of the
-/// cache self-tests them again.
+/// Takes back a [`remember_pass`] of any age, if there is one: a self-test of the kernels of `cfg` failed or
+/// something went wrong while they ran, so the next user of the cache self-tests them again.
 pub(crate) fn withdraw_pass(gpu: &Gpu, cfg: &KernelConfig, cache: &dyn Cache) {
-    if let Some(key) = self_test_key(gpu, cfg) {
+    if let Some(key) = self_test_key(gpu, cfg)
+        && cache.lookup(&key).is_some()
+    {
         cache.store(&key, "withdrawn");
     }
 }
@@ -637,8 +639,9 @@ pub async fn autotune(
             Ok(())
         } else {
             let outcome = validate::self_test(gpu, cfg, bits).await;
-            if outcome.is_ok() {
-                remember_pass(gpu, &cfg, cache);
+            match &outcome {
+                Ok(()) => remember_pass(gpu, &cfg, cache),
+                Err(_) => withdraw_pass(gpu, &cfg, cache),
             }
             outcome
         };
@@ -680,7 +683,12 @@ pub async fn autotune(
     let best = first_verified(timed, &mut reasons, observer, async |cfg| {
         validate::self_test_with(gpu, cfg, &answers)
             .await
-            .map_err(|e| (gpu.check_health().is_err(), e))
+            .map_err(|e| {
+                if let Some(cache) = cache {
+                    withdraw_pass(gpu, &cfg, cache);
+                }
+                (gpu.check_health().is_err(), e)
+            })
     })
     .await?;
     let best = best.ok_or_else(|| {
