@@ -108,7 +108,9 @@ Sieved candidates are counted as `sieved` in the summary line, not among the tes
 Fewer candidates reach the GPU, and a group of equal-length candidates that the sieve leaves smaller than the GPU
 threshold (64) runs on the CPU.
 
-SIEVE_NUMBERS
+On 131,072 random odd 2,029-bit candidates `--sieve 10000` removed 87.7 % and cut the time from 1.74 s to 0.30 s, measured
+on one machine (RTX 4070 Laptop, NVIDIA 620.73.04, Vulkan; Ryzen 7 7840HS); see
+[the results](docs/results/2026-12-24-small-prime-sieve.md) for other bounds and the CPU backend.
 
 ## Error checking (Gerbicz)
 
