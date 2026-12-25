@@ -11,6 +11,8 @@ fn opts(backend: Backend) -> Options {
         min_gpu_batch: 4,
         capacity: 32,
         verify_rate: 0,
+        selector: megamath_cli::env::selector_from_env(),
+        poll_timeout: megamath_cli::env::poll_timeout_from_env(),
         ..Options::default()
     }
 }
@@ -204,12 +206,12 @@ fn verify_rate_rechecks_composites_without_changing_verdicts() {
 /// The limb-class field of every line of a tuning cache file, sorted (the line format is
 /// `name|backend|driver|any|generation|class|unrolled tpi wg|rate`; a forced scheme has `only-13`/`only-32` in
 /// place of `any`, and a 32-bit winner `unrolled32`). Read from the file, independent of the engine's
-/// own counters.
+/// own counters. The lines of self-tests that passed (`name|backend|driver|verified|hash|passed time`) are left out.
 fn cache_classes(path: &std::path::Path) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut classes: Vec<String> = text
         .lines()
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.contains("|verified|"))
         .map(|l| {
             l.rsplitn(3, '|')
                 .nth(2)
@@ -220,6 +222,11 @@ fn cache_classes(path: &std::path::Path) -> Vec<String> {
         .collect();
     classes.sort();
     classes
+}
+
+/// The lines of a cache file's `text` that hold a tuning result.
+fn tuning_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !l.contains("|verified|"))
 }
 
 fn temp_cache(tag: &str) -> (std::path::PathBuf, RemoveOnDrop) {
@@ -274,6 +281,8 @@ fn buckets_under_64_bits_run_on_the_gpu_at_the_default_batch_size() {
         capacity: 64,
         verify_rate: 0,
         cache: Some(cache.clone()),
+        selector: megamath_cli::env::selector_from_env(),
+        poll_timeout: megamath_cli::env::poll_timeout_from_env(),
         ..defaults
     });
     eprintln!("{}", e.describe());
@@ -331,6 +340,8 @@ fn every_bit_length_down_to_two_bits_runs_on_the_gpu_and_tunes_one_limb_class_on
         capacity: 256,
         verify_rate: 0,
         cache: Some(cache.clone()),
+        selector: megamath_cli::env::selector_from_env(),
+        poll_timeout: megamath_cli::env::poll_timeout_from_env(),
         ..Options::default()
     });
     assert_eq!(e.verdicts(&ns).unwrap(), want);
@@ -479,7 +490,7 @@ fn the_engine_matches_the_oracle_with_the_13_bit_scheme_forced() {
     };
     let text = std::fs::read_to_string(&cache).unwrap();
     assert!(
-        text.lines().all(|l| l.contains("|only-13|")
+        tuning_lines(&text).all(|l| l.contains("|only-13|")
             && (l.contains("|unrolled ")
                 || l.contains("|unrolledsym ")
                 || l.contains("|unrolledsympairs "))),
@@ -497,7 +508,7 @@ fn the_engine_matches_the_oracle_with_the_32_bit_scheme_forced() {
     };
     let text = std::fs::read_to_string(&cache).unwrap();
     assert!(
-        text.lines().all(|l| l.contains("|only-32|")
+        tuning_lines(&text).all(|l| l.contains("|only-32|")
             && (l.contains("|unrolled32 ") || l.contains("|unrolled32sym "))),
         "{text}"
     );
@@ -511,8 +522,7 @@ fn the_engine_matches_the_oracle_with_the_scheme_chosen_by_measurement() {
     };
     let text = std::fs::read_to_string(&cache).unwrap();
     assert!(
-        text.lines()
-            .all(|l| l.contains("|any|") && !l.contains("only-")),
+        tuning_lines(&text).all(|l| l.contains("|any|") && !l.contains("only-")),
         "Auto uses the `any` key, not a forced or legacy one: {text}"
     );
 }
@@ -610,6 +620,8 @@ fn gec_opts() -> Options {
         min_gpu_batch: 1,
         capacity: 32,
         verify_rate: 0,
+        selector: megamath_cli::env::selector_from_env(),
+        poll_timeout: megamath_cli::env::poll_timeout_from_env(),
         ..Options::default()
     }
 }

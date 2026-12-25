@@ -19,7 +19,7 @@ fn worker_count(len: usize, threads: usize, available: usize) -> usize {
 }
 
 /// The workers to use for a batch of `len` numbers on this build.
-fn workers_for(len: usize, threads: usize) -> usize {
+pub(crate) fn workers_for(len: usize, threads: usize) -> usize {
     if SINGLE_THREADED {
         1
     } else {
@@ -30,7 +30,7 @@ fn workers_for(len: usize, threads: usize) -> usize {
 
 /// `f` over every `n`, in order, on `workers_for(ns.len(), threads)` workers; `init` only fills
 /// the output before the workers overwrite it.
-fn map_batch<T: Send + Clone>(
+pub(crate) fn map_batch<T: Send + Clone>(
     ns: &[BigUint],
     threads: usize,
     init: T,
