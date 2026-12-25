@@ -15,6 +15,7 @@ All notable changes are documented here. Format based on
 
 ### Added
 - `--capacity N`: the most candidates the GPU tests in one dispatch (issue #38).
+- `--sieve B` (`policy::Options::sieve`, off by default): every odd candidate is trial-divided on the CPU by the odd primes up to B first, and one with such a factor other than itself is composite without a Fermat test. A base-2 pseudoprime with a small factor (341 = 11 * 31) is therefore composite with the sieve and a probable prime without it; no other verdict changes. The summary line and `policy::Report::sieved` count what the sieve removed; these candidates take no part in the test, re-check and Gerbicz counts. The library pieces are `ntheory::sieve::SmallPrimes` and `executor::cpu::factor_batch`; `megamath/examples/sieve_rate.rs` measures cost and benefit (issue #42).
 
 ### Changed
 - The Mersenne engine stores words of 32 to 40 bits in five bytes instead of eight (new `arith::mersenne::WordWidth::Medium`, which `Ibdwt::word_width` now returns for them; `WordWidth::encode` and `WordWidth::decode` give the layout). Every length from 2^11 words up that had eight-byte words uses it. The words are the same. A squaring takes 3.2 to 3.8% less at 37M to 140M on an RTX 4070 Laptop (Vulkan, NVIDIA 620.73.04) and 0.6 to 1.2% less on a Radeon RX 6700 XT (Vulkan, AMD 32.0.21045.16010), and about the same at 13M and 28M: `docs/results/2026-12-22-mersenne-five-byte-words.md`.
