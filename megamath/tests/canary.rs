@@ -26,9 +26,9 @@ fn a_cpu_run_passes_without_gpu_tests() {
     assert!(failures(&[0, 1], &[0, 1], &r, false).is_empty());
 }
 
+/// The sieve answered everything, so the run says nothing about the GPU.
 #[test]
 fn a_gpu_run_whose_candidates_were_all_sieved_fails() {
-    // The sieve answered everything, so the run says nothing about the GPU.
     let r = EngineReport {
         sieved: 400,
         ..EngineReport::default()

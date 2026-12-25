@@ -118,19 +118,21 @@ fn inverse_mod_2_64(m: u64) -> u64 {
 }
 
 /// The odd primes up to `bound`, ascending (the sieve of Eratosthenes over the odd numbers: entry `i`
-/// stands for `2 i + 1`).
+/// stands for `2 i + 1`). The squares are taken in 64 bits: `usize` has 32 on wasm32.
 fn odd_primes(bound: u32) -> Vec<u32> {
-    let bound = bound as usize;
-    let mut composite = vec![false; bound.div_ceil(2)];
+    let mut composite = vec![false; (bound as usize).div_ceil(2)];
     let mut primes = Vec::new();
     for i in 1..composite.len() {
         if composite[i] {
             continue;
         }
-        let p = 2 * i + 1;
-        primes.push(p as u32);
-        for multiple in (p * p / 2..composite.len()).step_by(p) {
-            composite[multiple] = true;
+        let p = 2 * i as u32 + 1;
+        primes.push(p);
+        let square = u64::from(p) * u64::from(p);
+        if square <= u64::from(bound) {
+            for multiple in ((square / 2) as usize..composite.len()).step_by(p as usize) {
+                composite[multiple] = true;
+            }
         }
     }
     primes
@@ -161,15 +163,17 @@ mod tests {
             assert!(SmallPrimes::new(bound).is_empty(), "{bound}");
         }
         assert_eq!(SmallPrimes::new(3).len(), 1);
-        // pi(10^6) = 78,498, less the prime 2.
-        assert_eq!(SmallPrimes::new(1_000_000).len(), 78_497);
+        assert_eq!(
+            SmallPrimes::new(1_000_000).len(),
+            78_498 - 1,
+            "pi(10^6) - 1"
+        );
     }
 
     #[test]
     fn a_bound_above_the_maximum_is_lowered_to_it() {
         let most = SmallPrimes::new(SmallPrimes::MAX_BOUND).len();
-        // pi(2^24) = 1,077,871, less the prime 2.
-        assert_eq!(most, 1_077_870);
+        assert_eq!(most, 1_077_871 - 1, "pi(2^24) - 1");
         assert_eq!(SmallPrimes::new(u32::MAX).len(), most);
     }
 
@@ -234,18 +238,17 @@ mod tests {
     }
 
     #[test]
-    fn a_product_with_a_prime_of_every_group_is_found_and_with_the_next_prime_is_not() {
+    fn every_prime_up_to_the_bound_is_found_and_the_next_one_is_not() {
         let primes = SmallPrimes::new(1000);
         let mut rng = XorShift64::new(7);
-        // 2^521 - 1 is prime, so the only small factor is the one multiplied in.
-        let big = (BigUint::from(1u32) << 521u32) - 1u32;
+        let mersenne_prime = (BigUint::from(1u32) << 521u32) - 1u32;
         for p in odd_primes(1000) {
-            assert_eq!(primes.factor(&(&big * p)), Some(p));
+            assert_eq!(primes.factor(&(&mersenne_prime * p)), Some(p));
             let any = random_bits(&mut rng, 700) * p;
             assert!(primes.factor(&any).is_some_and(|q| q <= p));
         }
-        assert_eq!(primes.factor(&(&big * 1009u32)), None);
-        assert_eq!(primes.factor(&big), None);
+        assert_eq!(primes.factor(&(&mersenne_prime * 1009u32)), None);
+        assert_eq!(primes.factor(&mersenne_prime), None);
     }
 
     #[test]
@@ -255,7 +258,7 @@ mod tests {
             assert_eq!(primes.factor(&BigUint::from(p)), None, "{p} is prime");
             assert_eq!(primes.factor(&BigUint::from(p * p)), Some(p), "{p}^2");
         }
-        // 101 is above the bound: its square has no factor the sieve knows.
-        assert_eq!(primes.factor(&BigUint::from(101u32 * 101)), None);
+        let above = BigUint::from(101u32 * 101);
+        assert_eq!(primes.factor(&above), None, "101 is above the bound");
     }
 }

@@ -1411,9 +1411,9 @@ mod tests {
         }
     }
 
+    /// 341 = 11 * 31, 561 = 3 * 11 * 17 and 1387 = 19 * 73 pass the base-2 Fermat test.
     #[test]
     fn a_pseudoprime_with_a_factor_within_the_bound_is_composite_only_with_the_sieve() {
-        // 341 = 11 * 31, 561 = 3 * 11 * 17 and 1387 = 19 * 73 pass the base-2 Fermat test.
         let ns = [341, 561, 1387];
         for (sieve, want, sieved) in [
             (0, [Prp, Prp, Prp], 0),
