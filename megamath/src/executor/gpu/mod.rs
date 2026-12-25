@@ -37,13 +37,29 @@ pub struct AdapterSelector {
     pub name: Option<String>,
     /// Case-insensitive substring of the backend name ("Vulkan", "Dx12", "Gl", ...).
     pub backend: Option<String>,
-    /// Index among the non-CPU adapters (after the name/backend filters), in `enumerate_adapters`
-    /// order: what a `--device N` flag selects.
+    /// Index among the non-CPU adapters (after the name/backend filters) of one backend, in
+    /// `enumerate_adapters` order: what a `--device N` flag selects. The backend is the first of
+    /// Vulkan, Metal, DX12 and GL that has any, so a GPU that several backends list does not shift
+    /// the numbering; `backend` picks another one.
     pub index: Option<usize>,
     /// The backends the process's wgpu instance initialises; `None` is [`DEFAULT_INSTANCE_BACKENDS`].
     /// One instance is kept per distinct set (see `shared_instance`), so opening with another set
     /// makes another instance. A browser takes the default only.
     pub instance_backends: Option<wgpu::Backends>,
+}
+
+/// The backend whose adapters `AdapterSelector::index` counts: the first of Vulkan, Metal, DX12 and GL
+/// that is among `backends`, or whichever comes first of the others.
+#[cfg(not(target_arch = "wasm32"))]
+fn preferred_backend(backends: impl IntoIterator<Item = wgpu::Backend>) -> Option<wgpu::Backend> {
+    let rank = |b: wgpu::Backend| match b {
+        wgpu::Backend::Vulkan => 0,
+        wgpu::Backend::Metal => 1,
+        wgpu::Backend::Dx12 => 2,
+        wgpu::Backend::Gl => 3,
+        _ => 4,
+    };
+    backends.into_iter().min_by_key(|&b| rank(b))
 }
 
 /// The longest one GPU wait ([`Gpu::wait`]) may take before it counts as a hang, unless
@@ -396,9 +412,14 @@ impl Gpu {
                 .collect();
             if let Some(index) = selector.index {
                 matching.retain(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+                if let Some(first) =
+                    preferred_backend(matching.iter().map(|a| a.get_info().backend))
+                {
+                    matching.retain(|a| a.get_info().backend == first);
+                }
                 if index >= matching.len() {
                     return Err(format!(
-                        "no adapter matches {selector:?} ({} non-CPU adapters match the name/backend filters)",
+                        "no adapter matches {selector:?} ({} non-CPU adapters of the first backend match the name/backend filters)",
                         matching.len()
                     ));
                 }
@@ -1224,6 +1245,17 @@ async fn mul_on_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_device_index_counts_within_the_first_backend_whatever_the_enumeration_order() {
+        use wgpu::Backend::{Dx12, Gl, Metal, Vulkan};
+        assert_eq!(preferred_backend([Dx12, Vulkan, Gl]), Some(Vulkan));
+        assert_eq!(preferred_backend([Gl, Dx12]), Some(Dx12));
+        assert_eq!(preferred_backend([Gl, Metal]), Some(Metal));
+        assert_eq!(preferred_backend([Gl]), Some(Gl));
+        assert_eq!(preferred_backend([]), None);
+    }
 
     #[test]
     fn parses_backend_lists() {

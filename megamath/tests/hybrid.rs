@@ -96,6 +96,39 @@ fn the_cpu_policy_is_a_primality_test_like_any_other() {
     assert_eq!(got, want(&ns));
 }
 
+/// `verify_rate` samples one GPU composite in so many over the policy's whole life, not of each
+/// `verdicts` call: three calls of three composites at a rate of 5 re-check the fifth of the nine, where
+/// restarting the count every call (as it once did) re-checked none.
+#[test]
+fn composite_sampling_continues_across_calls() {
+    let rec = Recorder::default();
+    let opts = Options {
+        verify_rate: 5,
+        ..gpu_options(1)
+    };
+    let mut h = pollster::block_on(Hybrid::open(opts, None, Box::new(rec.clone())));
+    if !h.gpu_active() {
+        common::skip(format!("no usable GPU: {}", h.describe()));
+        return;
+    }
+    // 33, 35 and 39 are odd composites of 6 bits: one bucket.
+    let composites = [33u32, 35, 39].map(BigUint::from).to_vec();
+    for call in 0..3 {
+        let got = pollster::block_on(h.verdicts(&composites)).expect("verdicts");
+        assert_eq!(got, vec![Verdict::Composite; 3], "call {call}");
+    }
+    if skip_when_the_gpu_cannot_run_the_kernels(&rec) {
+        return;
+    }
+    let report = h.report();
+    assert_eq!(report.gpu_tests, 9);
+    assert_eq!(report.rechecks, 1, "the fifth composite of nine");
+    assert_eq!(
+        (report.prp_disagreements, report.composite_disagreements),
+        (0, 0)
+    );
+}
+
 #[test]
 fn the_gpu_policy_matches_the_reference_and_checks_the_gpu_on_the_cpu() {
     let ns = batch();
