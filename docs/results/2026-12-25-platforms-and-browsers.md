@@ -12,7 +12,7 @@ says otherwise.
 Every page compares its results with a BigInt oracle. "Fermat matrix" is `fermat.html?count=0` over 64, 254, 1,019 and
 2,029 bits, TPI 4, 8, 16 and 32, workgroup 64, for the fused, `sym_` and `sympairs_` kernels: 48 kernels.
 
-| page | Chrome 159, Radeon 780M | Chrome 159, SwiftShader (CPU) | Firefox 162, Linux |
+| page | Chrome 159, RTX 4070 Laptop and Radeon 780M | Chrome 159, SwiftShader (CPU) | Firefox 162, Linux |
 |---|---|---|---|
 | `rust.html`, TPI 8: fused, `gec=1`, `symmetric`, `symmetric-pairs` | pass | refused: subgroup size 4 | not possible: no subgroups |
 | `rust.html`, TPI 4 | pass | pass, also with `gec=1` | not possible: no subgroups |
@@ -23,8 +23,8 @@ Every page compares its results with a BigInt oracle. "Fermat matrix" is `fermat
 | `engines.html` | pass | multiplies pass, then the device is lost | pass, one size not run |
 | `engines.html?big=1` | pass | device lost | not run |
 
-The builds were Chrome 159.0.8154.58 and Firefox 162.0, both headless. **Chrome on the RTX 4070** was queued when this was
-written.
+The builds were Chrome 159.0.8154.58 and Firefox 162.0, both headless. The two GPUs gave the same
+results: every page passed on each.
 
 ### Firefox
 
