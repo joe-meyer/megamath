@@ -313,7 +313,7 @@ fn the_tuner_offers_one_lane_only_without_subgroups_and_caches_a_verified_winner
 fn an_adapter_with_subgroups_is_never_offered_one_lane() {
     let gpu = match common::gpu_from_env() {
         Ok(g) if g.has_subgroups => g,
-        Ok(g) => return common::skip(format!("{} has no subgroups", g.describe())),
+        Ok(g) => return common::skip(format!("{} lacks subgroups", g.describe())),
         Err(e) => return common::skip(format!("no adapter: {e}")),
     };
     for bits in [2u32, 300, 2029] {
