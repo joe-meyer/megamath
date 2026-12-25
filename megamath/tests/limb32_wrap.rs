@@ -40,7 +40,7 @@ fn config(squaring: Squaring, bits: u32, tpi: u32) -> KernelConfig {
 
 /// What [`model`] computed.
 struct Outcome {
-    /// The kernel's result before any reduction below `2n`.
+    /// The kernel's result, in `[0, 2n)` when the arithmetic is right.
     value: BigUint,
     /// Per lane, how many steps wrapped.
     wraps: Vec<u32>,
@@ -78,8 +78,8 @@ fn model(cfg: &KernelConfig, (n, x, b): &Instance, keep_wrap: bool) -> Outcome {
     };
     let mut pend = vec![0u64; cfg.tpi as usize];
     let mut wraps = vec![0u32; cfg.tpi as usize];
-    for k in 0..limbs {
-        let bb = u64::from(b[k]);
+    for (&b, &high) in b.iter().zip(&high) {
+        let bb = u64::from(b);
         let a0 = add(at(&x, 0) * bb, at(&t, 0));
         let m = u64::from((a0 as u32).wrapping_mul(ninv));
         let b0 = add(at(&n, 0) * m, lo(a0));
@@ -92,15 +92,15 @@ fn model(cfg: &KernelConfig, (n, x, b): &Instance, keep_wrap: bool) -> Outcome {
                 (0, 0)
             };
             let top = (lane + 1) * lpl - 1;
-            for i in lane * lpl..top {
+            for (i, t) in t.iter_mut().enumerate().take(top).skip(lane * lpl) {
                 let a = add(add(at(&x, i + 1) * bb, at(&old, i + 1)), c1);
                 let q = add(add(at(&n, i + 1) * m, lo(a)), c2);
-                t[i] = q as u32;
+                *t = q as u32;
                 (c1, c2) = (a >> 32, q >> 32);
             }
             let a = add(add(at(&x, top + 1) * bb, at(&old, top + 1)), c1);
             let q = add(add(at(&n, top + 1) * m, lo(a)), c2);
-            let injected = add(q, if top + 1 == limbs { at(&high, k) } else { 0 });
+            let injected = add(q, if top + 1 == limbs { u64::from(high) } else { 0 });
             let (sum, wrapped) = injected.overflowing_add(*pend);
             t[top] = sum as u32;
             wraps[lane] += u32::from(wrapped);
@@ -301,6 +301,10 @@ fn the_model_matches_the_oracle_on_random_values() {
     }
 }
 
+/// Every lane that reads a steered limb of `n` wraps, with one exception. With one limb per lane only
+/// lane 0's chain has a carry, so in the symmetric kernel the other lanes add just `n' m`, a window limb
+/// and `pend`. `pend` is below 2^32 until a first wrap, and then the sum is at most
+/// `(2^32 - 1)^2 + 2 (2^32 - 1) = 2^64 - 1`, so that first wrap never comes.
 #[test]
 fn the_steered_inputs_need_the_wrap_term() {
     for bits in SIZES {
@@ -309,9 +313,6 @@ fn the_steered_inputs_need_the_wrap_term() {
             let lanes = steered_lanes(&cfg, bits);
             check_model(&cfg, &multiplications(&cfg, bits), lanes);
             check_model(&cfg, &squarings(&cfg, bits), lanes);
-            // With one limb per lane only lane 0's chain has a carry. In the symmetric kernel the other
-            // lanes then add `n' m`, a window limb and `pend`, and `pend` stays below 2^32 until a first
-            // wrap, which those three terms cannot reach.
             let symmetric_lanes = if cfg.limbs_per_lane() == 1 { 1 } else { lanes };
             let cfg = config(Squaring::Symmetric, bits, tpi);
             check_model(&cfg, &squarings(&cfg, bits), symmetric_lanes);
