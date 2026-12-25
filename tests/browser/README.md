@@ -1,6 +1,6 @@
 # Browser harness
 
-The pages in `pages/` run the library in a browser's own WebGPU and check every result against a BigInt oracle. Nothing here runs in CI (CI only compiles `megamath` and this crate for wasm32); a person runs the pages in a WebGPU browser with subgroup support before a change that can reach one is proposed (see `AGENTS.md`). Tested on Chrome 156.
+The pages in `pages/` run the library in a browser's own WebGPU and check every result against a BigInt oracle. Nothing here runs in CI (CI only compiles `megamath` and this crate for wasm32); a person runs the pages in a WebGPU browser with subgroup support before a change that can reach one is proposed (see `AGENTS.md`). Tested on Chrome 156 and 159. Firefox 162 has no `subgroups` feature, so only `limb_ops.html` and `engines.html` run in it (see `docs/results/2026-12-25-platforms-and-browsers.md`). A page prints `SKIP` for a kernel the adapter cannot run.
 
 The kernels the pages compile are **generated, not committed**: the `serve` binary answers `kernels/NAME.wgsl` and `kernels/matrix/NAME.wgsl` from `megamath`'s generators (`src/kernels.rs` lists the names and what each stands for), so a page can never run a kernel the generators no longer produce. The browser forms start with `enable subgroups;` and `diagnostic(off, subgroup_uniformity);` (see `docs/results/2026-11-24-browser-test.md` for why).
 
