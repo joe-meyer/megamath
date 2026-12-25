@@ -223,6 +223,11 @@ struct Host {
     threads: usize,
 }
 
+/// What a caller does with each chunk's verdicts as soon as they are known: it gets the chunk's
+/// candidates and their verdicts, one chunk after another in the candidates' order. Natively, in a run of
+/// several chunks, it is called on a host thread while the GPU works on a later chunk.
+pub type OnChunk<'a> = &'a mut (dyn FnMut(&[BigUint], &[Verdict]) + Send);
+
 /// What the device computed for one chunk, read back: `count * limbs` words each, empty where the run
 /// has no such result.
 #[derive(Default)]
@@ -485,6 +490,11 @@ impl Runner {
         })
     }
 
+    /// The kernel configuration it runs.
+    pub fn config(&self) -> KernelConfig {
+        self.cfg
+    }
+
     /// Most candidates per dispatch (after clamping to the device limits).
     pub fn capacity(&self) -> u32 {
         self.cap
@@ -517,7 +527,24 @@ impl Runner {
         gpu: &Gpu,
         ns: &[BigUint],
     ) -> Result<Vec<Verdict>, String> {
-        self.run(gpu, ns, false).await
+        self.run(gpu, ns, false, &mut |_, _| {}).await
+    }
+
+    /// [`Runner::fermat_async`], or with `checked` [`Runner::fermat_checked_async`], that hands every
+    /// chunk's verdicts to `on_chunk` as well. Host work on them (the policy's CPU re-checks) then
+    /// overlaps the GPU's work on the next chunk. When the run fails, `on_chunk` may already have seen
+    /// some of its chunks: the caller must drop what it made of them.
+    pub async fn fermat_with_async(
+        &mut self,
+        gpu: &Gpu,
+        ns: &[BigUint],
+        checked: bool,
+        on_chunk: OnChunk<'_>,
+    ) -> Result<Vec<Verdict>, String> {
+        if checked && self.gec.is_none() {
+            return Err(NO_GEC.into());
+        }
+        self.run(gpu, ns, checked, on_chunk).await
     }
 
     /// The host work's parameters.
@@ -537,13 +564,14 @@ impl Runner {
         gpu: &Gpu,
         ns: &[BigUint],
         checked: bool,
+        on_chunk: OnChunk<'_>,
     ) -> Result<Vec<Verdict>, String> {
         gpu.check_health()?;
         let per = chunk_len(ns.len(), self.cap as usize);
         #[cfg(not(target_arch = "wasm32"))]
         if ns.len() > per {
             return self
-                .run_overlapped(gpu, ns, per, checked)
+                .run_overlapped(gpu, ns, per, checked, on_chunk)
                 .map_err(|e| gpu.explain(e));
         }
         let host = self.host();
@@ -555,6 +583,7 @@ impl Runner {
             }
             .await
             .map_err(|e| gpu.explain(e))?;
+            on_chunk(chunk, &verdicts);
             out.extend(verdicts);
         }
         Ok(out)
@@ -562,8 +591,9 @@ impl Runner {
 
     /// Several chunks of `per` candidates, with the host work overlapping the GPU's: while chunk `k`
     /// runs, one thread prepares chunk `k + 1` and another turns the results of chunk `k - 1` into
-    /// verdicts (each may split its work over [`Runner::set_threads`] threads). Both are joined before
-    /// their successors start, so at most two chunks are in memory besides the one that runs.
+    /// verdicts and hands them to `on_chunk` (each may split its work over [`Runner::set_threads`]
+    /// threads). Both are joined before their successors start, so `on_chunk` sees the chunks in order
+    /// and at most two chunks are in memory besides the one that runs.
     ///
     /// It blocks, which changes nothing natively: every GPU wait does ([`Gpu::wait_async`]). An error
     /// stops the run once the host threads have finished the chunk they are on.
@@ -574,7 +604,9 @@ impl Runner {
         ns: &[BigUint],
         per: usize,
         checked: bool,
+        on_chunk: OnChunk<'_>,
     ) -> Result<Vec<Verdict>, String> {
+        use std::sync::{Mutex, PoisonError};
         use std::thread::ScopedJoinHandle;
         fn join<T>(handle: ScopedJoinHandle<'_, T>) -> T {
             handle
@@ -582,6 +614,14 @@ impl Runner {
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         }
         let host = self.host();
+        let on_chunk = Mutex::new(on_chunk);
+        let finish = |prepared: Prepared<'_>, outputs: Outputs| {
+            let done = host.finish(&prepared, &outputs);
+            let mut on_chunk = on_chunk.lock().unwrap_or_else(PoisonError::into_inner);
+            on_chunk(prepared.ns, &done.0);
+            done
+        };
+        let finish = &finish;
         std::thread::scope(|s| {
             let mut out = Vec::with_capacity(ns.len());
             let mut chunks = ns.chunks(per).enumerate();
@@ -599,7 +639,7 @@ impl Runner {
                 if let Some(handle) = finishing.take() {
                     self.collect(&mut out, join(handle));
                 }
-                finishing = Some(s.spawn(move || host.finish(&prepared, &outputs)));
+                finishing = Some(s.spawn(move || finish(prepared, outputs)));
             }
             if let Some(handle) = finishing {
                 self.collect(&mut out, join(handle));
@@ -985,10 +1025,7 @@ impl Runner {
         gpu: &Gpu,
         ns: &[BigUint],
     ) -> Result<Vec<Verdict>, String> {
-        if self.gec.is_none() {
-            return Err(NO_GEC.into());
-        }
-        self.run(gpu, ns, true).await
+        self.fermat_with_async(gpu, ns, true, &mut |_, _| {}).await
     }
 
     /// The GPU half of [`Runner::fermat_checked_async`] for one prepared chunk (see

@@ -544,6 +544,44 @@ fn the_dispatch_ramp_runs_once_per_runner() {
     );
 }
 
+/// `fermat_with_async` shows its caller every chunk once, in order, with the verdicts it returns, in a run
+/// of one chunk and of several, and refuses a checked run without the Gerbicz state.
+#[test]
+fn a_caller_sees_every_chunk_once_in_order() {
+    let cfg = KernelConfig::new(8, 64, Variant::Unrolled);
+    let Some(gpu) = common::open_gpu(cfg) else {
+        return;
+    };
+    let bits = 200u32;
+    let cfg = KernelConfig::for_bits_scheme(LimbScheme::Limb13, bits, 8, 64, Variant::Unrolled);
+    let ns = mixed(bits, 57, 5, 0xC4A1_0001);
+    let mut runner = pollster::block_on(Runner::new_async(&gpu, cfg, bits, 16)).unwrap();
+    let refused = pollster::block_on(runner.fermat_with_async(&gpu, &ns, true, &mut |_, _| {
+        panic!("no chunk ran");
+    }));
+    assert!(refused.unwrap_err().contains("enable_gec"));
+    pollster::block_on(runner.enable_gec_async(&gpu)).unwrap();
+    for (count, chunks) in [(9usize, 1), (ns.len(), 4)] {
+        for checked in [false, true] {
+            let (mut seen, mut answers, mut calls) = (Vec::new(), Vec::new(), 0);
+            let got = pollster::block_on(runner.fermat_with_async(
+                &gpu,
+                &ns[..count],
+                checked,
+                &mut |ns, verdicts| {
+                    calls += 1;
+                    seen.extend_from_slice(ns);
+                    answers.extend_from_slice(verdicts);
+                },
+            ))
+            .expect("fermat");
+            assert_eq!(calls, chunks, "{count} candidates, checked {checked}");
+            assert_eq!(seen, ns[..count], "{count} candidates, checked {checked}");
+            assert_eq!(answers, got, "{count} candidates, checked {checked}");
+        }
+    }
+}
+
 /// Host work overlaps the GPU in a call of several chunks: the verdicts keep their order at every number
 /// of host threads, plain and checked, and a bad candidate in a later chunk is still named by its index.
 #[test]

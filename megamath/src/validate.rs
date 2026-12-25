@@ -5,6 +5,7 @@
 //! The tuner self-tests its winner, and the engine self-tests a retargeted kernel, before either
 //! is used.
 
+use crate::executor::cpu;
 use crate::executor::gpu::runner::Runner;
 use crate::executor::gpu::{Batch, Gpu, Mode};
 use crate::kernel::KernelConfig;
@@ -18,8 +19,12 @@ pub const MIN_SELF_TEST_BITS: u32 = 32;
 
 /// Fermat-test inputs of one bit length with their reference verdicts: 14 random odd numbers, 3
 /// probable primes, and the all-ones number. Deterministic (fixed seed per length). Building it
-/// costs a CPU prime search, so build it once and pass it to every [`self_test_with`] of that
-/// length.
+/// costs a CPU prime search (natively on every core), so build it once and pass it to every
+/// [`self_test_with`] of that length.
+///
+/// Every verdict comes from `num-bigint`'s `modpow`, which shares no code with the kernels or the CPU
+/// backend. The CPU backend only picks which numbers to ask it about: a number that backend calls
+/// a probable prime is used only when the reference agrees.
 #[derive(Clone, Debug)]
 pub struct KnownAnswers {
     bits: u32,
@@ -35,6 +40,38 @@ fn small_primes() -> Vec<u32> {
     (3..1000u32)
         .filter(|p| (2..*p).take_while(|d| d * d <= *p).all(|d| p % d != 0))
         .collect()
+}
+
+/// The next `want` random odd `bits`-bit numbers from `rng` that no prime of `sieve` divides and that
+/// `quick` calls probable primes, in the order they are drawn. `quick` answers a batch of numbers at a
+/// time; `batch` is how many.
+fn next_probable_primes(
+    rng: &mut XorShift64,
+    bits: u32,
+    want: usize,
+    batch: usize,
+    quick: impl Fn(&[BigUint]) -> Vec<bool>,
+) -> Vec<BigUint> {
+    let sieve = small_primes();
+    let mut found = Vec::with_capacity(want);
+    loop {
+        let mut drawn = Vec::with_capacity(batch);
+        while drawn.len() < batch {
+            let n = random_odd_modulus(rng, bits);
+            if !sieve.iter().any(|&p| (&n % p).is_zero()) {
+                drawn.push(n);
+            }
+        }
+        let passes = quick(&drawn);
+        for (n, passes) in drawn.into_iter().zip(passes) {
+            if passes {
+                found.push(n);
+                if found.len() == want {
+                    return found;
+                }
+            }
+        }
+    }
 }
 
 fn too_small(bits: u32) -> String {
@@ -54,23 +91,24 @@ impl KnownAnswers {
         let mut ns: Vec<BigUint> = (0..14)
             .map(|_| random_odd_modulus(&mut rng, bits))
             .collect();
-        // Probable primes found here, by a small-prime filter and then the reference Fermat test
-        // (`num-bigint`'s `modpow`, which shares no code with the kernels or the CPU backend).
-        let primes = small_primes();
-        let mut found = 0;
-        while found < 3 {
-            let n = random_odd_modulus(&mut rng, bits);
-            if primes.iter().any(|&p| (&n % p).is_zero()) {
-                continue;
-            }
-            if fermat_base2(&n) {
-                ns.push(n);
-                found += 1;
-            }
-        }
+        ns.extend(next_probable_primes(
+            &mut rng,
+            bits,
+            3,
+            cpu::workers_for(usize::MAX, 0),
+            |ns| {
+                let quick = cpu::fermat_batch(ns, 0);
+                quick.into_iter().map(|v| v.passes()).collect()
+            },
+        ));
         let counted = ns.len();
         ns.push((BigUint::one() << bits) - 1u32);
-        let expect = ns.iter().map(fermat_base2).collect();
+        let expect = cpu::map_batch(&ns, 0, false, fermat_base2);
+        if expect[counted - 3..counted].contains(&false) {
+            return Err(format!(
+                "the CPU backend called a {bits}-bit number a probable prime that the reference calls composite"
+            ));
+        }
         Ok(KnownAnswers {
             bits,
             ns,
@@ -184,4 +222,25 @@ async fn run_checks(gpu: &Gpu, cfg: KernelConfig, answers: &KnownAnswers) -> Res
         return Err("self-test is vacuous".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prime_search_draws_the_same_numbers_whatever_the_batch() {
+        for bits in [32u32, 200] {
+            let search = |batch| {
+                let quick = |ns: &[BigUint]| ns.iter().map(fermat_base2).collect();
+                next_probable_primes(&mut XorShift64::new(77), bits, 3, batch, quick)
+            };
+            let one_by_one = search(1);
+            assert_eq!(one_by_one.len(), 3);
+            assert!(one_by_one.iter().all(fermat_base2));
+            for batch in [2, 7, 64] {
+                assert_eq!(search(batch), one_by_one, "{bits} bits, batches of {batch}");
+            }
+        }
+    }
 }
