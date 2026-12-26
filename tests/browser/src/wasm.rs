@@ -5,12 +5,17 @@
 //! huge multiply and the Mersenne engine their emulated form (`Int64Mode::Emulated`, which they pick
 //! by themselves on such a device). The Fermat kernel shape is fixed by the caller (`tpi`, `wg`);
 //! there is no autotuner in the browser yet.
+//!
+//! [`cpu_fermat_hex`] and [`cpu_fermat_checked_hex`] are the library's CPU Fermat test compiled to
+//! wasm. They need no [`Engine`] and no WebGPU, and run on the calling thread.
 
 use megamath::executor::gpu::hugemul::HugeMul;
 use megamath::executor::gpu::mersenne::{CheckOptions, MersenneEngine, prp3_checked_async};
 use megamath::executor::gpu::runner::Runner;
 use megamath::executor::gpu::{AdapterSelector, Gpu};
 use megamath::kernel::{KernelConfig, Variant, parse_squaring};
+use megamath::ntheory::modexp::{fermat_base2, fermat_base2_gec};
+use megamath::primality::Verdict;
 use megamath::scheme::LimbScheme;
 use num_bigint::BigUint;
 use wasm_bindgen::prelude::*;
@@ -38,6 +43,21 @@ fn parse_hex(candidates: &[String]) -> Result<Vec<BigUint>, JsError> {
                 .ok_or_else(|| JsError::new(&format!("candidate {i} is not a hex number")))
         })
         .collect()
+}
+
+/// The CPU's base-2 Fermat verdict (1 = probable prime, 0 = composite) for one non-negative number of
+/// any size, given as a hex string. Numbers below 2 and even numbers are composite, except 2, which
+/// passes. Blocks the calling thread until it is done. A malformed number is thrown as a JS error.
+#[wasm_bindgen]
+pub fn cpu_fermat_hex(candidate: &str) -> Result<u8, JsError> {
+    Ok(Verdict::from_prp(fermat_base2(&hex("candidate", candidate)?)).byte())
+}
+
+/// [`cpu_fermat_hex`] with the Gerbicz error check: the verdict byte is 0 (composite), 1 (probable
+/// prime) or 2 (the check failed, so the verdict cannot be trusted).
+#[wasm_bindgen]
+pub fn cpu_fermat_checked_hex(candidate: &str) -> Result<u8, JsError> {
+    Ok(fermat_base2_gec(&hex("candidate", candidate)?).byte())
 }
 
 /// An open WebGPU device.
