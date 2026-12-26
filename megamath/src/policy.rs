@@ -21,6 +21,7 @@ use crate::executor::gpu::{AdapterSelector, Gpu, is_device_error, same_adapter};
 use crate::kernel::KernelConfig;
 use crate::observe::{AlarmSource, Event, Observer};
 use crate::primality::{Fermat, PrimalityTest, Verdict};
+use crate::scheme::Caps;
 use crate::tune::{self, Cache};
 use crate::validate;
 use num_bigint::BigUint;
@@ -232,6 +233,23 @@ fn reopen_decision(backend: Backend, same_adapter: bool, has_subgroups: bool) ->
     }
 }
 
+/// Why an adapter that opened is not used, or `None`. Under [`Backend::Auto`] an adapter without
+/// subgroups is not (the CPU does the work). Under `Auto` and [`Backend::Gpu`] alike, an adapter that
+/// lacks what the forced limb scheme needs is not either: every autotune would fail on it, bucket after
+/// bucket, so it is refused once here, with the missing capability named.
+fn adapter_refusal(
+    backend: Backend,
+    has_subgroups: bool,
+    caps: Caps,
+    scheme: tune::SchemeChoice,
+    adapter: &str,
+) -> Option<String> {
+    if backend == Backend::Auto && !has_subgroups {
+        return Some(format!("{adapter} lacks subgroup support"));
+    }
+    tune::scheme_refusal(caps, scheme).map(|why| format!("{adapter}: {why}"))
+}
+
 /// How a recovery attempt ended.
 enum Recovery {
     Recovered,
@@ -305,6 +323,9 @@ pub struct Hybrid {
     /// retargeted kernel (see `retarget_check`). Cleared with `tuned`.
     retarget_checked: HashMap<(u32, u32), Result<(), String>>,
     report: Report,
+    /// GPU composites seen over `Hybrid`'s life: every `Options::verify_rate`-th is re-checked on the CPU,
+    /// however the candidates are split over `verdicts` calls.
+    composites_seen: u64,
     /// Freshly opened devices still to destroy (`Options::inject_loss_on_open`).
     #[cfg(feature = "fault-injection")]
     inject_on_open: u32,
@@ -319,7 +340,8 @@ pub struct Hybrid {
 
 impl Hybrid {
     /// Opens the policy: tries to open the GPU unless `opts.backend` is [`Backend::Cpu`]. A GPU that
-    /// does not open is not an error here (see [`Hybrid::require_backend`]). `cache` remembers tuning
+    /// does not open is not an error here (see [`Hybrid::require_backend`]), and neither is one that
+    /// cannot run the forced limb scheme (`Options::scheme`): it counts as unavailable, once. `cache` remembers tuning
     /// results between runs (`None` tunes every class once per `Hybrid`); `observer` receives
     /// everything that would otherwise be printed.
     pub async fn open(
@@ -344,13 +366,20 @@ impl Hybrid {
             tuned: HashMap::new(),
             retarget_checked: HashMap::new(),
             report: Report::default(),
+            composites_seen: 0,
         };
         if h.opts.backend != Backend::Cpu {
             match h.open_device().await {
-                Ok(g) if h.opts.backend == Backend::Auto && !g.has_subgroups => {
-                    h.gpu_err = Some(format!("{} lacks subgroup support", g.describe()))
-                }
-                Ok(g) => h.gpu = Some(g),
+                Ok(g) => match adapter_refusal(
+                    h.opts.backend,
+                    g.has_subgroups,
+                    g.caps(),
+                    h.opts.scheme,
+                    &g.describe(),
+                ) {
+                    Some(why) => h.gpu_err = Some(why),
+                    None => h.gpu = Some(g),
+                },
                 Err(why) => h.gpu_err = Some(why),
             }
         }
@@ -497,11 +526,10 @@ impl Hybrid {
                     .push(i);
             }
         }
-        let mut composites_seen = 0u64;
         for (bits, idx) in buckets {
             let nums: Vec<BigUint> = idx.iter().map(|&i| ns[i].clone()).collect();
             let verdicts = loop {
-                match self.try_gpu(bits, &nums, &mut composites_seen).await {
+                match self.try_gpu(bits, &nums).await {
                     GpuRun::Done(v) => break v,
                     GpuRun::Cpu => break self.cpu(bits, &nums),
                     // Re-run the whole bucket on the re-opened device, or answer it on the CPU.
@@ -620,7 +648,7 @@ impl Hybrid {
     /// `DeviceFailure` means the device itself failed (lost, a timed-out wait, an uncaptured wgpu
     /// error): nothing of the attempt is kept, a failed tuning is not cached, and the caller
     /// re-opens the device and calls again.
-    async fn try_gpu(&mut self, bits: u32, nums: &[BigUint], composites_seen: &mut u64) -> GpuRun {
+    async fn try_gpu(&mut self, bits: u32, nums: &[BigUint]) -> GpuRun {
         let Some(gpu) = self.gpu.as_ref() else {
             return GpuRun::Cpu;
         };
@@ -716,7 +744,7 @@ impl Hybrid {
             nums,
             verdicts,
             &self.opts,
-            composites_seen,
+            &mut self.composites_seen,
             &mut self.report,
             &*self.observer,
         ))
@@ -731,6 +759,7 @@ impl Hybrid {
         bits: u32,
     ) -> Result<Runner, String> {
         let mut runner = Runner::new_async(gpu, cfg, bits, self.opts.capacity).await?;
+        runner.set_threads(self.opts.threads);
         if self.opts.gec {
             runner.enable_gec_async(gpu).await?;
         }
@@ -773,7 +802,8 @@ fn cpu_integrity_pass(
 }
 
 /// The integrity pass over one GPU bucket's verdicts: every `Verdict::ProbablePrime` and every `verify_rate`-th
-/// composite (counted across the whole `verdicts` call by `composites_seen`; 0 = never) is re-run
+/// composite (counted across `Hybrid`'s whole life by `composites_seen`, so a caller that sends few
+/// candidates per `verdicts` call is sampled at the same rate; 0 = never) is re-run
 /// through `cpu_check`, and a disagreement is counted and replaced by the CPU verdict. A
 /// `Verdict::Retest` is counted in `report.gec_alarms` (one event per bucket), is never passed to
 /// `cpu_check` and stays an alarm: the caller retests or arbitrates it. `cpu_check` answers one
@@ -887,7 +917,46 @@ mod tests {
     use super::test_common as common;
     use super::*;
     use crate::observe::Silent;
+    use crate::scheme::LimbScheme;
     use std::cell::RefCell;
+
+    const NO_INT64: Caps = Caps {
+        subgroups: true,
+        int64: false,
+    };
+
+    #[test]
+    fn a_forced_limb_scheme_the_adapter_lacks_makes_it_unusable_under_auto_and_gpu() {
+        let forced = tune::SchemeChoice::Only(LimbScheme::Limb32);
+        for backend in [Backend::Auto, Backend::Gpu] {
+            let why = adapter_refusal(backend, true, NO_INT64, forced, "Some GPU").unwrap();
+            assert!(
+                why.starts_with("Some GPU:") && why.contains("32-bit") && why.contains("int64"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_adapter_is_refused_only_for_what_the_choice_and_backend_need() {
+        use tune::SchemeChoice::{Auto, Only};
+        // Without 64-bit integers: fine unless 32-bit limbs are forced.
+        assert_eq!(
+            adapter_refusal(Backend::Auto, true, NO_INT64, Auto, "g"),
+            None
+        );
+        assert_eq!(
+            adapter_refusal(Backend::Gpu, true, NO_INT64, Only(LimbScheme::Limb13), "g"),
+            None
+        );
+        // Without subgroups: `Auto` falls back to the CPU, `Gpu` accepts any adapter (as before).
+        let why = adapter_refusal(Backend::Auto, false, Caps::BROWSER, Auto, "g").unwrap();
+        assert_eq!(why, "g lacks subgroup support");
+        assert_eq!(
+            adapter_refusal(Backend::Gpu, false, Caps::BROWSER, Auto, "g"),
+            None
+        );
+    }
 
     /// Runs `integrity_pass` with a fake CPU that calls exactly the candidates in `primes` probable
     /// primes. Returns the verdicts, the report and the candidates the fake CPU was asked about.

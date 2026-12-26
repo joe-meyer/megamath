@@ -7,6 +7,7 @@ mod common;
 
 mod cache;
 mod canary;
+mod capacity;
 mod early_exit;
 mod gec;
 mod limbs;

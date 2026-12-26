@@ -7,6 +7,15 @@ All notable changes are documented here. Format based on
 
 ## [Unreleased]
 
+### Fixed
+- `--limbs 32` on an adapter without 64-bit shader integers is refused once, when the engine opens the device (`--backend gpu` fails with the missing capability named; `--backend auto` runs on the CPU and says why once), where it used to fail the autotune and print "GPU unusable" for every bucket (issue #8).
+- The composite sampling of `--verify-rate` counts across the engine's whole life, not per `verdicts` call: a call with fewer composites than the rate used to sample none, so a 400-candidate canary re-checked no composite (issue #38).
+- `Options::threads` (`Runner::set_threads`) limits the host threads that prepare a GPU chunk's Montgomery inputs, which used every core whatever it said; the capacity also respects the device's `max_buffer_size`, not only its storage-binding limit (issue #38).
+- `--device N` counts the adapters of one backend (the first of Vulkan, Metal, DX12 and GL that has any), so a GPU that several backends list no longer shifts the numbering; `--vk-backend` picks another backend (issue #38).
+
+### Added
+- `--capacity N`: the most candidates the GPU tests in one dispatch (issue #38).
+
 ### Changed
 - The Mersenne engine stores words of 32 to 40 bits in five bytes instead of eight (new `arith::mersenne::WordWidth::Medium`, which `Ibdwt::word_width` now returns for them; `WordWidth::encode` and `WordWidth::decode` give the layout). Every length from 2^11 words up that had eight-byte words uses it. The words are the same. A squaring takes 3.2 to 3.8% less at 37M to 140M on an RTX 4070 Laptop (Vulkan, NVIDIA 620.73.04) and 0.6 to 1.2% less on a Radeon RX 6700 XT (Vulkan, AMD 32.0.21045.16010), and about the same at 13M and 28M: `docs/results/2026-12-22-mersenne-five-byte-words.md`.
 - The Mersenne engine's squarings of `3 * 2^k` words run carry pass 2 of the squaring before inside the load (new `Stage::LoadCarry`, rows of 256 words and more), as the power-of-two lengths already did, instead of as a pass of its own after every squaring. The words are the same. A squaring takes 0.5 to 0.9% less at 13.5M to 74M on an RTX 4070 Laptop (Vulkan, NVIDIA 620.73.04) and 0.7 to 1.2% less on a Radeon RX 6700 XT (Vulkan, AMD 32.0.21045.16010): `docs/results/2026-12-21-mersenne-load-carry.md`.

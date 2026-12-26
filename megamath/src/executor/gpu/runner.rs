@@ -100,6 +100,8 @@ pub struct Runner {
     cfg: KernelConfig,
     bits: u32,
     cap: u32,
+    /// Host threads the candidates' preparation may use, 0 = every core ([`Runner::set_threads`]).
+    threads: usize,
     words: u32,
     /// The Fermat ladder kernel ([`Mode::Fermat`]), shared through [`Gpu::kernel_async`].
     kernel: Kernel,
@@ -288,16 +290,10 @@ impl Runner {
         let limits = gpu.device.limits();
         let max_groups = u64::from(limits.max_compute_workgroups_per_dimension.min(65535));
         let by_groups = max_groups * u64::from(cfg.instances_per_workgroup());
-        let by_limbs = limits.max_storage_buffer_binding_size / (u64::from(cfg.limbs) * 4);
-        let by_words = limits.max_storage_buffer_binding_size / (u64::from(words) * 4);
-        let cap = u64::from(capacity)
-            .min(by_groups)
-            .min(by_limbs)
-            .min(by_words);
-        let cap = u32::try_from(cap).map_err(|_| "capacity overflow".to_string())?;
-        if cap == 0 {
-            return Err("the device's storage binding limit is too small for one candidate".into());
-        }
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let cap = clamp_capacity(capacity, by_groups, bytes, cfg.limbs, words)?;
 
         let device = &gpu.device;
         let limb_bytes = u64::from(cap) * u64::from(cfg.limbs) * 4;
@@ -376,6 +372,7 @@ impl Runner {
             cfg,
             bits,
             cap,
+            threads: 0,
             words,
             kernel,
             bind_group,
@@ -399,6 +396,12 @@ impl Runner {
     /// Most candidates per dispatch (after clamping to the device limits).
     pub fn capacity(&self) -> u32 {
         self.cap
+    }
+
+    /// Limits the host threads that prepare the candidates (the Montgomery inputs of a chunk) to
+    /// `threads`, 0 meaning every core, which is the default. A browser prepares on its one thread.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
     }
 
     /// Base-2 Fermat verdicts for `ns` (each odd with exactly `bits` bits), in order:
@@ -449,6 +452,7 @@ impl Runner {
             self.cfg.scheme,
             self.cfg.limbs as usize,
             self.words as usize,
+            self.threads,
         );
         Ok(Prepared {
             ns,
@@ -1062,9 +1066,48 @@ fn same_mod_n(a: &[u32], b: &[u32], n: &BigUint, scheme: LimbScheme) -> bool {
     d == *n
 }
 
-/// Montgomery inputs for every candidate, split across the available cores in contiguous slices
-/// (results stay in input order).
-fn prepare(ns: &[BigUint], scheme: LimbScheme, limbs: usize, words: usize) -> Vec<Prep> {
+/// The most candidates one dispatch can hold: `requested`, clamped to what the dispatch grid
+/// (`by_groups`) and a buffer of `bytes` bytes (the smaller of the device's storage-binding and buffer
+/// limits) allow for candidates of `limbs` limbs and `words` words. An error when not even one fits.
+fn clamp_capacity(
+    requested: u32,
+    by_groups: u64,
+    bytes: u64,
+    limbs: u32,
+    words: u32,
+) -> Result<u32, String> {
+    let by_limbs = bytes / (u64::from(limbs) * 4);
+    let by_words = bytes / (u64::from(words) * 4);
+    let cap = u64::from(requested)
+        .min(by_groups)
+        .min(by_limbs)
+        .min(by_words);
+    let cap = u32::try_from(cap).map_err(|_| "capacity overflow".to_string())?;
+    if cap == 0 {
+        return Err(
+            "the device's storage binding or buffer limit is too small for one candidate".into(),
+        );
+    }
+    Ok(cap)
+}
+
+/// Host threads to prepare `items` candidates with: `requested` (0 = every one of the `available`
+/// cores), at most one a candidate, at least one.
+#[cfg(not(target_arch = "wasm32"))]
+fn host_threads(requested: usize, available: usize, items: usize) -> usize {
+    let wanted = if requested == 0 { available } else { requested };
+    wanted.min(items).max(1)
+}
+
+/// Montgomery inputs for every candidate, split across `threads` host threads (0 = every core) in
+/// contiguous slices (results stay in input order).
+fn prepare(
+    ns: &[BigUint],
+    scheme: LimbScheme,
+    limbs: usize,
+    words: usize,
+    threads: usize,
+) -> Vec<Prep> {
     let r_pow = BigUint::one() << scheme.r_bits(limbs as u32);
     let one = |n: &BigUint| {
         let r = &r_pow % n;
@@ -1082,14 +1125,13 @@ fn prepare(ns: &[BigUint], scheme: LimbScheme, limbs: usize, words: usize) -> Ve
     // A browser page has no worker threads here: prepare on the one it has.
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = threads;
         ns.iter().map(one).collect()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |t| t.get())
-            .min(ns.len())
-            .max(1);
+        let available = std::thread::available_parallelism().map_or(1, |t| t.get());
+        let threads = host_threads(threads, available, ns.len());
         if threads == 1 {
             return ns.iter().map(one).collect();
         }
@@ -1104,5 +1146,34 @@ fn prepare(ns: &[BigUint], scheme: LimbScheme, limbs: usize, words: usize) -> Ve
                 .flat_map(|h| h.join().expect("host prep thread panicked"))
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_capacity_is_clamped_by_the_grid_and_by_the_smaller_of_the_binding_and_buffer_limits() {
+        // 8 limbs and 7 words a candidate: 32 and 28 bytes.
+        assert_eq!(clamp_capacity(16_384, 1 << 30, 1 << 30, 8, 7), Ok(16_384));
+        assert_eq!(clamp_capacity(16_384, 100, 1 << 30, 8, 7), Ok(100));
+        // A buffer of 3,200 bytes holds 100 candidates' limbs and 114 candidates' words.
+        assert_eq!(clamp_capacity(16_384, 1 << 30, 3_200, 8, 7), Ok(100));
+        // The word buffer can be the tighter one.
+        assert_eq!(clamp_capacity(16_384, 1 << 30, 3_200, 8, 100), Ok(8));
+        assert!(clamp_capacity(16_384, 1 << 30, 31, 8, 7).is_err());
+        assert!(clamp_capacity(16_384, 0, 1 << 30, 8, 7).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn host_preparation_uses_the_requested_threads_or_every_core() {
+        assert_eq!(host_threads(0, 8, 100), 8);
+        assert_eq!(host_threads(2, 8, 100), 2);
+        assert_eq!(host_threads(64, 8, 100), 64);
+        assert_eq!(host_threads(0, 8, 3), 3);
+        assert_eq!(host_threads(4, 8, 1), 1);
+        assert_eq!(host_threads(0, 8, 0), 1);
     }
 }
