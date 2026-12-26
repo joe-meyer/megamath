@@ -53,9 +53,14 @@ function chain(n, x0, s) {
 const sampleIdx = (count, k) => { const s = new Set([0, 1, 2, 3, count - 1, count - 2, count - 3, count - 4].filter((i) => i >= 0 && i < count)); for (let j = 0; s.size < k && j < 1e5; j++) s.add(Math.floor(Math.random() * count)); return [...s]; };
 
 // ---- WebGPU plumbing ----
+// Why the adapter cannot run a kernel of `tpi` lanes per number (the rule of the Rust engine), or null.
+// A browser that does not report its subgroup sizes gets WebGPU's defaults for unknown sizes, 4 to 128.
+const misfit = ({ hasSubgroups, subgroupMin: lo = 4, subgroupMax: hi = 128 }, tpi) => tpi === 1 ? null :
+  !hasSubgroups ? "the adapter has no 'subgroups' feature" :
+  lo % tpi || hi % tpi ? "subgroup size " + lo + ".." + hi + " is not a multiple of TPI " + tpi : null;
 async function main(kname) {
   const params = new URLSearchParams(location.search);
-  Object.assign(result, { kernel: null, adapter: null, compile: null, tests: [], timing: null, error: null, done: false });
+  Object.assign(result, { kernel: null, adapter: null, compile: null, tests: [], timing: null, error: null, skipped: null, pass: false, done: false });
   lines.push("", "==== " + kname + " ====");
   const m = /_tpi(\d+)_wg(\d+)/.exec(kname);
   const TPI = Number(m[1]), WG = Number(m[2]), IPW = WG / TPI;
@@ -68,7 +73,8 @@ async function main(kname) {
   const hasSub = adapter.features.has("subgroups");
   result.adapter = { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description, subgroupMin: info.subgroupMinSize, subgroupMax: info.subgroupMaxSize, hasSubgroups: hasSub, isFallback: adapter.isFallbackAdapter, ua: navigator.userAgent };
   log("adapter: " + JSON.stringify(result.adapter));
-  if (!hasSub && TPI > 1) throw new Error("adapter does not report the 'subgroups' feature");
+  result.skipped = misfit(result.adapter, TPI);
+  if (result.skipped) { log("SKIP: " + result.skipped); return; }
   const device = await adapter.requestDevice({ requiredFeatures: hasSub ? ["subgroups"] : [] });
   device.addEventListener?.("uncapturederror", (e) => log("uncaptured GPU error: " + e.error.message));
 
@@ -150,7 +156,7 @@ window.__runs = [];
 (async () => {
   const ks = (new URLSearchParams(location.search).get("k") || "unrolled_tpi8_wg64").split(",");
   for (const k of ks) {
-    try { await main(k); result.done = true; log("DONE " + k); }
+    try { await main(k); result.done = true; result.pass = !result.skipped && result.tests.every((t) => t.pass); log("DONE " + k); }
     catch (e) { result.error = String(e && e.stack || e); log("ERROR: " + result.error); }
     window.__runs.push(JSON.parse(JSON.stringify(result, (_, v) => typeof v === "bigint" ? v.toString() : v)));
   }
