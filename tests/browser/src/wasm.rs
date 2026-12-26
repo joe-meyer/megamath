@@ -7,12 +7,18 @@
 //! there is no autotuner in the browser yet.
 
 use megamath::executor::gpu::hugemul::HugeMul;
-use megamath::executor::gpu::mersenne::{CheckOptions, MersenneEngine, prp3_checked_async};
+use megamath::executor::gpu::mersenne::{
+    CheckOptions, Checkpoint, MersenneEngine, Prp3Outcome, StopAt, prp3_checked_async,
+    prp3_run_async,
+};
 use megamath::executor::gpu::runner::Runner;
 use megamath::executor::gpu::{AdapterSelector, Gpu};
 use megamath::kernel::{KernelConfig, Variant, parse_squaring};
 use megamath::scheme::LimbScheme;
 use num_bigint::BigUint;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use wasm_bindgen::prelude::*;
 
 /// The most candidates one dispatch takes (the runner clamps it further to the device limits).
@@ -44,6 +50,56 @@ fn parse_hex(candidates: &[String]) -> Result<Vec<BigUint>, JsError> {
 #[wasm_bindgen]
 pub struct Engine {
     gpu: Gpu,
+    stop: Arc<AtomicBool>,
+}
+
+/// Where a call of [`Engine::mersenne_prp3_piece`] left the test.
+#[wasm_bindgen]
+pub struct Prp3Piece {
+    outcome: Prp3Outcome,
+}
+
+#[wasm_bindgen]
+impl Prp3Piece {
+    /// The checkpoint to continue from, or `undefined` when the test is complete.
+    pub fn checkpoint(&self) -> Option<Vec<u8>> {
+        match &self.outcome {
+            Prp3Outcome::Stopped(c) => Some(c.to_bytes()),
+            Prp3Outcome::Finished(_) => None,
+        }
+    }
+
+    /// Squarings done, or `undefined` when the test is complete.
+    pub fn iterations(&self) -> Option<f64> {
+        match &self.outcome {
+            Prp3Outcome::Stopped(c) => Some(c.iterations() as f64),
+            Prp3Outcome::Finished(_) => None,
+        }
+    }
+
+    /// The residue as hex (9 for a probable prime), or `undefined` when the test is not complete.
+    pub fn residue(&self) -> Option<String> {
+        match &self.outcome {
+            Prp3Outcome::Stopped(_) => None,
+            Prp3Outcome::Finished(r) => Some(r.residue.to_str_radix(16)),
+        }
+    }
+
+    /// Verifications passed in the whole test so far.
+    pub fn verifications(&self) -> f64 {
+        match &self.outcome {
+            Prp3Outcome::Stopped(c) => c.verifications() as f64,
+            Prp3Outcome::Finished(r) => r.verifications as f64,
+        }
+    }
+
+    /// Failed verifications, and reads that disagreed, in the whole test so far.
+    pub fn errors(&self) -> u32 {
+        match &self.outcome {
+            Prp3Outcome::Stopped(c) => c.errors(),
+            Prp3Outcome::Finished(r) => r.errors,
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -53,7 +109,10 @@ impl Engine {
         let gpu = Gpu::open_async(&AdapterSelector::default())
             .await
             .map_err(js)?;
-        Ok(Engine { gpu })
+        Ok(Engine {
+            gpu,
+            stop: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// What was opened: adapter, backend, subgroup sizes and the capabilities the kernels need.
@@ -189,6 +248,51 @@ impl Engine {
             report.verifications.to_string(),
             report.errors.to_string(),
         ])
+    }
+
+    /// One piece of the test [`Engine::mersenne_prp3`] runs whole: from `checkpoint` (bytes of an
+    /// earlier piece; the settings are then the checkpoint's) or from the start, for about `seconds`
+    /// or until [`Engine::mersenne_stop`], at least one block.
+    pub async fn mersenne_prp3_piece(
+        &self,
+        p: u32,
+        block: u32,
+        blocks_per_verify: u32,
+        checkpoint: Option<Vec<u8>>,
+        seconds: f64,
+    ) -> Result<Prp3Piece, JsError> {
+        let budget = Duration::try_from_secs_f64(seconds)
+            .map_err(|e| JsError::new(&format!("seconds: {e}")))?;
+        let from = checkpoint
+            .map(|bytes| Checkpoint::from_bytes(&bytes))
+            .transpose()
+            .map_err(js)?;
+        let opts = from.as_ref().map_or_else(
+            || CheckOptions {
+                block,
+                blocks_per_verify,
+                ..CheckOptions::default()
+            },
+            Checkpoint::options,
+        );
+        self.stop.store(false, Ordering::Relaxed);
+        let rules = [StopAt::Elapsed(budget), StopAt::Flag(self.stop.clone())];
+        let outcome = prp3_run_async(
+            &self.gpu,
+            p,
+            from.as_ref(),
+            &opts,
+            |at| StopAt::any(&rules, at),
+            |_| {},
+        )
+        .await
+        .map_err(js)?;
+        Ok(Prp3Piece { outcome })
+    }
+
+    /// Stops the running [`Engine::mersenne_prp3_piece`] at the end of its block.
+    pub fn mersenne_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 

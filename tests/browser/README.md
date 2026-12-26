@@ -41,10 +41,13 @@ Build the wasm into `pages/pkg/` (ignored by git), then serve:
 
 ## The huge multiply and the Mersenne engine in the browser (`engines.html`)
 
-`engines.html` uses the same `pkg/` as `rust.html`. It runs the GPU huge multiply and the GPU Mersenne engine on the page's WebGPU. A browser has no 64-bit shader integers, so both pick their emulated form (`megamath::kernel::Int64Mode::Emulated`, pairs of 32-bit words; the page prints which form ran). It checks against BigInt: products of random and all-ones operands up to 70,000 limbs, five squarings and one product modulo `2^p - 1` for `p` up to 86,243, and the Gerbicz-Li checked probable-prime test on Mersenne primes and composites up to `M9691`. `?big=1` adds products of a million limbs each and `M44497`. Results are also in `window.__engines`.
+`engines.html` uses the same `pkg/` as `rust.html`. It runs the GPU huge multiply and the GPU Mersenne engine on the page's WebGPU. A browser has no 64-bit shader integers, so both pick their emulated form (`megamath::kernel::Int64Mode::Emulated`, pairs of 32-bit words; the page prints which form ran). It checks against BigInt: products of random and all-ones operands up to 70,000 limbs, five squarings and one product modulo `2^p - 1` for `p` up to 86,243, and the Gerbicz-Li checked probable-prime test on Mersenne primes and composites up to `M9691`, and that test on `M4423` stopped after a block, its checkpoint put through IndexedDB, and continued. `?big=1` adds products of a million limbs each and `M44497`. Results are also in `window.__engines`.
 
     # http://localhost:8765/engines.html
     # http://localhost:8765/engines.html?big=1
+    # http://localhost:8765/engines.html?run=44497&seconds=2
+
+`?run=P` tests the one number `2^P - 1` in pieces of `&seconds=S` (default 5) and `&block=N` squarings a block (default 100), and keeps a verified checkpoint after each piece in the browser's IndexedDB. Stop it with its button, or reload or close the page at any moment: the next load continues from the last checkpoint kept (`runs[0].resumedAt` in `window.__engines`), and the checkpoint is deleted when the test ends. `&fresh=1` drops it and starts again, which a checkpoint the page refuses needs.
 
 **Headless Chrome on Linux.** To run the pages without a display, start Chrome with `--headless=new --enable-unsafe-webgpu --enable-features=Vulkan --ignore-gpu-blocklist --use-angle=vulkan --enable-gpu` and read `window.__engines` (or `window.__rust`) over the DevTools protocol once its `done` is true. Without the last three flags, headless Chrome gives the CPU adapter SwiftShader instead of the GPU. `--dump-dom` does not work here: it returns the page before the module script has run.
 
