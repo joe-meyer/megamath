@@ -337,7 +337,7 @@ impl Gpu {
     /// Opens the adapter chosen by `selector` (see [`AdapterSelector`]); the high-performance
     /// default when the selector is empty. Requests `Features::SUBGROUP` and `SHADER_INT64` when the
     /// adapter has them, and the adapter's compute workgroup limits (memory, invocations, width)
-    /// where they exceed WebGPU's defaults. Blocks; not available in a browser (use [`Gpu::open_async`]). Opens are serialised.
+    /// where they exceed WebGPU's defaults, and its storage-binding and buffer sizes. Blocks; not available in a browser (use [`Gpu::open_async`]). Opens are serialised.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(selector: &AdapterSelector) -> Result<Gpu, String> {
         let _init = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,7 +363,9 @@ impl Gpu {
         }
         // The compute workgroup limits the adapter allows, which may exceed WebGPU's defaults: the
         // Mersenne engine's two-field pass ([`crate::kernel::mersenne::Stage::DitCarry24`]) uses 24
-        // KiB and 512 invocations where the device has them. Every other limit stays the default.
+        // KiB and 512 invocations where the device has them. The buffer sizes are the adapter's own too,
+        // for the huge multiply, with a binding never larger than a buffer. Every other limit stays
+        // the default.
         let adapter_limits = adapter.limits();
         let defaults = wgpu::Limits::default();
         let required_limits = wgpu::Limits {
@@ -376,6 +378,10 @@ impl Gpu {
             max_compute_workgroup_size_x: adapter_limits
                 .max_compute_workgroup_size_x
                 .max(defaults.max_compute_workgroup_size_x),
+            max_storage_buffer_binding_size: adapter_limits
+                .max_storage_buffer_binding_size
+                .min(adapter_limits.max_buffer_size),
+            max_buffer_size: adapter_limits.max_buffer_size,
             ..defaults
         };
         let (device, queue) = adapter

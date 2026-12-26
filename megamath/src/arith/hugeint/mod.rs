@@ -132,16 +132,11 @@ fn mul_limbs_within(a: &[u32], b: &[u32], thresholds: &Thresholds, max_len: usiz
         let half = long.len() / 2;
         let (low, high) = long.split_at(half);
         let mut out = vec![0u32; a.len() + b.len()];
-        add_at(
-            &mut out,
-            0,
-            &mul_limbs_within(short, low, thresholds, max_len),
-        );
-        add_at(
-            &mut out,
-            half,
-            &mul_limbs_within(short, high, thresholds, max_len),
-        );
+        for (offset, piece) in [(0, low), (half, high)] {
+            let product = mul_limbs_within(short, piece, thresholds, max_len);
+            let fits = add_at(&mut out, offset, &product);
+            assert!(fits, "the pieces' products sum to the whole product");
+        }
         return out;
     }
     if short.len() >= thresholds.bigint {
@@ -164,17 +159,28 @@ fn bigint_mul(a: &[u32], b: &[u32]) -> Vec<u32> {
     limbs
 }
 
-/// `out += add << (32 * offset)`. The sum must fit `out`: a carry never leaves it.
-fn add_at(out: &mut [u32], offset: usize, add: &[u32]) {
+/// `out += add << (32 * offset)`, for an `offset` inside `out`. Whether the sum fits `out`: `false` when
+/// a carry leaves it, or when `add` reaches past its end with a limb that is not zero (`out` then holds
+/// the sum's low limbs).
+#[must_use]
+pub(crate) fn add_at(out: &mut [u32], offset: usize, add: &[u32]) -> bool {
+    let out = &mut out[offset..];
+    let (add, past) = add.split_at(add.len().min(out.len()));
+    let (low, high) = out.split_at_mut(add.len());
     let mut carry = false;
-    let mut i = 0;
-    while i < add.len() || carry {
-        let (sum, c1) = out[offset + i].overflowing_add(add.get(i).copied().unwrap_or(0));
+    for (o, &x) in low.iter_mut().zip(add) {
+        let (sum, c1) = o.overflowing_add(x);
         let (sum, c2) = sum.overflowing_add(u32::from(carry));
-        out[offset + i] = sum;
-        carry = c1 || c2;
-        i += 1;
+        *o = sum;
+        carry = c1 | c2;
     }
+    for o in high {
+        if !carry {
+            break;
+        }
+        (*o, carry) = o.overflowing_add(1);
+    }
+    !carry && past.iter().all(|&x| x == 0)
 }
 
 /// The product of two integers given as anything that converts to a [`HugeInt`] (`u32`, `u64`, `i64`,
