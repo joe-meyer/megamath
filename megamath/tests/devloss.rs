@@ -271,6 +271,28 @@ fn the_poll_panic_hook_reaches_the_entry_points() {
     assert!(gpu.is_lost() && !gpu.is_poisoned() && gpu.leaks_on_drop());
 }
 
+/// A device lost in the first chunk of several, while a host thread prepares the next one, is an `Err` too.
+#[test]
+fn a_loss_inside_a_run_of_several_chunks_is_an_error() {
+    let cfg = cfg();
+    let Some(gpu) = common::open_gpu(cfg) else {
+        return;
+    };
+    let ns = candidates(70, 6);
+    let mut runner =
+        pollster::block_on(Runner::new_async(&gpu, cfg, BITS, 16)).expect("healthy runner");
+    pollster::block_on(runner.fermat_async(&gpu, &ns)).expect("healthy run");
+    gpu.inject_poll_panic();
+    let e = no_panic("Runner::fermat with an injected poll panic", || {
+        pollster::block_on(runner.fermat_async(&gpu, &ns))
+    })
+    .expect_err("the run must fail");
+    assert!(
+        e.contains("device lost") && e.contains("poll panicked"),
+        "{e}"
+    );
+}
+
 #[test]
 fn a_poll_that_never_returns_is_abandoned_after_the_grace_period() {
     // The hang mode seen on the laptop: the poll ignores its own timeout. The wait gives up after
