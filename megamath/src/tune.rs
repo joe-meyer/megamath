@@ -165,6 +165,24 @@ fn no_candidates_reason(gpu: &Gpu, bits: u32, choice: SchemeChoice) -> String {
     "no configuration fits".into()
 }
 
+/// Why a device offering `have` can never run the limb scheme `choice` forces, or `None`: `Auto`, and a
+/// forced scheme the device has the capabilities for, are fine. A forced scheme the device lacks (32-bit
+/// limbs without `SHADER_INT64`) fails every autotune, so [`crate::policy::Hybrid`] refuses it once,
+/// when it opens the device, instead of once per bucket.
+pub fn scheme_refusal(have: crate::scheme::Caps, choice: SchemeChoice) -> Option<String> {
+    let SchemeChoice::Only(scheme) = choice else {
+        return None;
+    };
+    let missing = have.missing(scheme.requires());
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{}-bit limbs need {}, which the adapter lacks",
+            scheme.limb_bits(),
+            missing.join(" and ")
+        )
+    })
+}
+
 /// Verified squarings per second for `cfg` (one squaring = one Montgomery squaring of one number).
 /// Work grows from a small dispatch, so no single submission runs long enough to trip a driver
 /// watchdog. The kernel is the device's shared squaring kernel for `cfg` ([`Gpu::kernel_async`]):
@@ -589,4 +607,40 @@ pub async fn autotune(
         store(gpu, bits, choice, &best.cfg, best.squarings_per_sec, cache);
     }
     Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheme::Caps;
+
+    const NO_INT64: Caps = Caps {
+        subgroups: true,
+        int64: false,
+    };
+    const FULL: Caps = Caps {
+        subgroups: true,
+        int64: true,
+    };
+
+    #[test]
+    fn a_forced_scheme_the_adapter_lacks_is_refused_naming_what_is_missing() {
+        let why = scheme_refusal(NO_INT64, SchemeChoice::Only(LimbScheme::Limb32)).unwrap();
+        assert!(why.contains("32-bit") && why.contains("int64"), "{why}");
+    }
+
+    #[test]
+    fn auto_and_schemes_the_adapter_runs_are_never_refused() {
+        for caps in [NO_INT64, FULL, Caps::BROWSER] {
+            assert_eq!(scheme_refusal(caps, SchemeChoice::Auto), None);
+            assert_eq!(
+                scheme_refusal(caps, SchemeChoice::Only(LimbScheme::Limb13)),
+                None
+            );
+        }
+        assert_eq!(
+            scheme_refusal(FULL, SchemeChoice::Only(LimbScheme::Limb32)),
+            None
+        );
+    }
 }

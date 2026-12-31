@@ -40,7 +40,7 @@ Raw speed matters, but it comes second: where portability and speed conflict, po
 
 ## What it does
 
-- Also provides plain multi-limb multiply/add/subtract as embeddable WGSL (`megamath::kernel::limb_ops`) with a CPU twin, for kernels that need arithmetic next to the Fermat engine, and a multiply for integers of up to a hundred million digits (`megamath::arith::hugeint`, on the CPU or on the GPU through `megamath::executor::gpu::hugemul`), and a GPU-resident squaring engine for Mersenne numbers `2^p - 1` (`megamath::executor::gpu::mersenne`, a weighted transform over GF(M31^2) and GF(M61^2) with a CPU twin in `megamath::arith::mersenne`; measured only on an NVIDIA GPU). Both use `SHADER_INT64` where the device has it and emulate 64-bit integers with pairs of 32-bit words where it does not, so they also run under WebGPU in a browser.
+- Also provides plain multi-limb multiply/add/subtract as embeddable WGSL (`megamath::kernel::limb_ops`) with a CPU twin, for kernels that need arithmetic next to the Fermat engine, and a multiply for integers of any size, hundreds of millions of digits included (`megamath::arith::hugeint`, on the CPU or on the GPU through `megamath::executor::gpu::hugemul`), and a GPU-resident squaring engine for Mersenne numbers `2^p - 1` (`megamath::executor::gpu::mersenne`, a weighted transform over GF(M31^2) and GF(M61^2) with a CPU twin in `megamath::arith::mersenne`; measured only on an NVIDIA GPU). Both use `SHADER_INT64` where the device has it and emulate 64-bit integers with pairs of 32-bit words where it does not, so they also run under WebGPU in a browser.
 - The engine (`megamath`, `Runner::fermat_async`) takes plain big integers and returns Fermat verdicts. The `megamath`
   command-line driver is one ready-made front end on top of it.
 - The driver also implements the in-driver early-exit interface (`--bins`, `--ee SIZES`, `--chunk`, `--growth`, `--lock`)
@@ -88,7 +88,7 @@ cargo run --release -p megamath-cli --example make_candidates -- --bits 2029 131
 ```
 
 Useful flags: `--backend auto|gpu|cpu`, `--adapter SUBSTR` and `--vk-backend SUBSTR` to pick a device, `--limbs
-auto|13|32`, `--retune`, `--cache PATH | --no-cache`, `--verify-rate N`, `--gec`, `--repeat N`. Run `megamath` with no
+auto|13|32`, `--retune`, `--cache PATH | --no-cache`, `--verify-rate N`, `--capacity N`, `--gec`, `--repeat N`. Run `megamath` with no
 arguments for the full usage. The tuning cache lives at `$MEGAMATH_CACHE`, else `%LOCALAPPDATA%\megamath\tune.cache`
 (Windows) or `$XDG_CACHE_HOME/megamath/tune.cache` / `~/.cache/megamath/tune.cache`.
 
@@ -154,7 +154,7 @@ per figure, so this README does not quote them.
 
 `tests/browser/pages/fermat.html` runs the generated 13-bit Fermat kernels from JavaScript and checks every verdict against a BigInt
 oracle. `rust.html` in the same folder does the same through the Rust engine itself: `megamath` compiles to wasm32 (async API,
-13-bit scheme only, no autotuner yet) and `tests/browser` exposes it to the page. The engine currently depends on wgpu at a trunk commit, because the
+13-bit scheme only, no autotuner yet) and `tests/browser` exposes it to the page, together with the CPU Fermat test, which runs there without WebGPU. The engine currently depends on wgpu at a trunk commit, because the
 browser's `subgroups` feature is only exposed by wgpu's WebGPU backend since gfx-rs/wgpu#10265 (not in the 30.0.2 release). See [`tests/browser/README.md`](tests/browser/README.md).
 
 ## Layout

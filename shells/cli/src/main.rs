@@ -16,6 +16,9 @@
 //! Error check: `--gec` runs every Fermat test (GPU and CPU buckets, and the CPU re-checks) with the Gerbicz
 //! check; a candidate that fails it gets verdict byte 2 instead of 0 or 1.
 //!
+//! Dispatch size: `--capacity N` caps the candidates the GPU tests in one dispatch (default 16,384); the
+//! engine lowers it further to what the device's buffer limits allow.
+//!
 //! Limb scheme: `--limbs auto` (the default) measures every scheme the adapter can run and uses the
 //! fastest; `--limbs 13` or `--limbs 32` forces one (32 needs 64-bit integers in shaders). A forced
 //! scheme keeps its own tuning-cache entries. Cache entries written before the limb schemes existed
@@ -44,8 +47,8 @@ use std::time::Instant;
 const CHUNK: usize = 1 << 15;
 
 const USAGE: &str = "usage: megamath CAND VERDICT [--backend auto|gpu|cpu] [--adapter SUBSTR] [--vk-backend SUBSTR] [--device N]
-                    [--limbs auto|13|32] [--retune] [--cache PATH | --no-cache] [--verify-rate N] [--repeat N] [--lock FILE]
-                    [--gec]
+                    [--limbs auto|13|32] [--retune] [--cache PATH | --no-cache] [--verify-rate N] [--capacity N] [--repeat N]
+                    [--lock FILE] [--gec]
                     [--ee SIZES [--bins] [--chunk N] [--growth F]]
        megamath canary CAND EXPECTED [same engine flags]
        megamath tune [--bits N] [--limbs auto|13|32] [--adapter SUBSTR] [--vk-backend SUBSTR] [--device N] [--cache PATH | --no-cache]
@@ -168,6 +171,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                 | "--device"
                 | "--cache"
                 | "--verify-rate"
+                | "--capacity"
                 | "--repeat"
                 | "--lock"
                 | "--bits"
@@ -203,6 +207,12 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             "--device" => a.opts.selector.index = Some(parse(flag, &value)?),
             "--cache" => a.cache_flag = Some(PathBuf::from(value)),
             "--verify-rate" => a.opts.verify_rate = parse(flag, &value)?,
+            "--capacity" => {
+                a.opts.capacity = parse(flag, &value)?;
+                if a.opts.capacity == 0 {
+                    return Err(usage_err("--capacity must be at least 1"));
+                }
+            }
             "--bits" => a.bits = parse(flag, &value)?,
             "--limbs" => {
                 a.opts.scheme = tune::SchemeChoice::parse(&value)
