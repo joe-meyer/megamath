@@ -19,6 +19,10 @@ described in tests/browser/README.md. Query: <code>?big=1</code> adds a larger p
 squarings modulo <code>M216091</code> and checked tests of <code>M44497</code> and <code>M86243</code> (from 2^12 words the
 engine folds its load and second carry pass into the first transform pass). Results are also in
 <code>window.__engines</code>.</p>
+<p><code>?run=44497</code> instead tests that one exponent in pieces of <code>&amp;seconds=5</code>, keeping a
+verified checkpoint of each in this browser's IndexedDB: stop it, or reload or close the page, and the next load
+continues from the last one. <code>&amp;block=100</code> sets the squarings a block
+and <code>&amp;fresh=1</code> drops the checkpoint kept and starts again. <button id="stop" hidden>Stop</button></p>
 <pre id="out">starting...</pre>
 <script type="module">
 import init, { Engine } from "./pkg/megamath_wasm.js";
@@ -56,15 +60,60 @@ function record(run, ok) {
   if (!ok) allOk = false;
 }
 
-try {
-  if (!navigator.gpu) throw new Error("this browser has no WebGPU (navigator.gpu is undefined)");
-  await init();
-  const engine = await Engine.open();
-  window.__engines.adapter = engine.describe();
-  window.__engines.mode = engine.huge_mul_mode();
-  log("adapter: " + window.__engines.adapter);
-  log("64-bit arithmetic: " + window.__engines.mode);
+// ---- checkpoints in IndexedDB, one per exponent ----
+const request = (r) => new Promise((ok, bad) => { r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); });
+async function store(mode, act) {
+  const open = indexedDB.open("megamath-prp3", 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("checkpoints");
+  const db = await request(open);
+  try {
+    const tx = db.transaction("checkpoints", mode);
+    const done = new Promise((ok, bad) => { tx.oncomplete = () => ok(); tx.onabort = tx.onerror = () => bad(tx.error); });
+    const result = await request(act(tx.objectStore("checkpoints")));
+    await done;
+    return result;
+  } finally {
+    db.close();
+  }
+}
+const loadCheckpoint = (key) => store("readonly", (s) => s.get(key));
+const saveCheckpoint = (key, value) => store("readwrite", (s) => s.put(value, key));
+const dropCheckpoint = (key) => store("readwrite", (s) => s.delete(key));
 
+// `?run=P`: the test of 2^P - 1 in pieces, from the checkpoint an earlier page left, if any.
+async function runInPieces(engine, p) {
+  const seconds = Number(q.get("seconds") || 5), block = Number(q.get("block") || 100);
+  const run = { what: "mersenne prp3 in pieces", p, resumedAt: null, iterations: 0, stopped: false };
+  window.__engines.runs.push(run);
+  const button = document.getElementById("stop");
+  button.hidden = false;
+  button.onclick = () => { run.stopped = true; engine.mersenne_stop(); };
+  if (q.get("fresh") === "1") await dropCheckpoint(p);
+  const kept = await loadCheckpoint(p);
+  let checkpoint = kept?.bytes;
+  if (kept) run.resumedAt = kept.iterations;
+  log(kept ? `M${p}: resuming after ${kept.iterations} squarings` : `M${p}: starting`);
+  for (;;) {
+    const piece = await engine.mersenne_prp3_piece(p, block, 1000, checkpoint, run.stopped ? 0 : seconds);
+    run.errors = piece.errors();
+    run.verifications = piece.verifications();
+    checkpoint = piece.checkpoint();
+    if (checkpoint === undefined) {
+      run.residue = piece.residue();
+      run.iterations = p;
+      await dropCheckpoint(p);
+      log(`M${p}: ${run.residue === "9" ? "probably prime" : "composite"}, ${run.verifications} verifications, ${run.errors} errors`);
+      break;
+    }
+    run.iterations = piece.iterations();
+    await saveCheckpoint(p, { iterations: run.iterations, bytes: checkpoint });
+    log(`M${p}: ${run.iterations} of ${p} squarings, saved`);
+    if (run.stopped) { log("stopped; reload the page to continue"); break; }
+  }
+  button.hidden = true;
+}
+
+async function checkAll(engine) {
   // ---- huge multiply ----
   const limbs = [[1, 1], [5, 3], [33, 70], [1024, 1025], [5000, 3000], [70000, 65536]];
   if (big) limbs.push([1000000, 1000000]);
@@ -110,8 +159,42 @@ try {
         `${ver} verifications, ${err} errors: ${ok ? "ok" : "WRONG"}, ${ms} ms`);
   }
 
+  // ---- the checked test stopped after a block, kept in IndexedDB, and continued ----
+  {
+    const p = 4423, key = "check";
+    const start = await engine.mersenne_prp3_piece(p, 100, 1000, undefined, 0);
+    await saveCheckpoint(key, start.checkpoint());
+    const bytes = await loadCheckpoint(key);
+    await dropCheckpoint(key);
+    const end = await engine.mersenne_prp3_piece(p, 100, 1000, bytes, 3600);
+    const damaged = bytes.slice();
+    damaged[100] ^= 1;
+    let refused = false;
+    try { await engine.mersenne_prp3_piece(p, 100, 1000, damaged, 0); } catch (e) { refused = /hash/.test(e.message); }
+    const ok = start.iterations() === 100 && end.residue() === "9" && end.errors() === 0 && refused;
+    record({ what: "mersenne prp3 resumed", p, stoppedAt: start.iterations(), refused }, ok);
+    log(`M${p}: stopped after ${start.iterations()} squarings, resumed to residue ${end.residue()}, ` +
+        `damaged checkpoint ${refused ? "refused" : "ACCEPTED"}: ${ok ? "ok" : "WRONG"}`);
+  }
+
   window.__engines.ok = allOk;
   log(allOk ? "PASS: every result equals the BigInt oracle" : "FAIL");
+}
+
+try {
+  if (!navigator.gpu) throw new Error("this browser has no WebGPU (navigator.gpu is undefined)");
+  await init();
+  const engine = await Engine.open();
+  window.__engines.adapter = engine.describe();
+  window.__engines.mode = engine.huge_mul_mode();
+  log("adapter: " + window.__engines.adapter);
+  log("64-bit arithmetic: " + window.__engines.mode);
+  if (q.has("run")) {
+    await runInPieces(engine, Number(q.get("run")));
+    window.__engines.ok = true;
+  } else {
+    await checkAll(engine);
+  }
 } catch (e) {
   window.__engines.error = String(e && e.message || e);
   log("ERROR: " + window.__engines.error);
