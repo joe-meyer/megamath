@@ -43,7 +43,8 @@
 //! there is one, add at most 1.5), 34.5 with five-byte words; the
 //! Gerbicz-Li state of [`MersenneEngine::enable_check_async`] adds about 24 bytes a word (three word
 //! vectors and a second pair of field vectors), 27 with five-byte words. [`prp3_checked_async`] runs the
-//! probable-prime test under that check.
+//! probable-prime test under that check, and [`prp3_run_async`] runs it so that it can be stopped, saved
+//! as a [`Checkpoint`] and resumed.
 //!
 //! The stages do their 64-bit arithmetic with `SHADER_INT64` where the device has it and with pairs of
 //! 32-bit words where it does not ([`Int64Mode`]), so the engine also runs under WebGPU in a browser;
@@ -62,6 +63,13 @@ use crate::kernel::mersenne::{
 };
 use num_bigint::BigUint;
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use web_time::Instant;
+
+mod checkpoint;
+pub use checkpoint::Checkpoint;
 
 /// Squarings between two reads of the words in [`prp3_async`] (each read also checks the carry flag).
 pub const CHECKPOINT: u64 = 10_000;
@@ -1433,8 +1441,10 @@ impl MersenneEngine {
     /// chunk since the flag was last cleared). When `x` is `block` squarings past the last value
     /// multiplied into `D`, and `D` is the product of every `block`-th value from the start `3`, the
     /// two agree exactly when no error crept into the state or `D` (with overwhelming probability).
-    /// A mismatch leaves the engine usable; the caller rolls back. Needs
-    /// [`MersenneEngine::enable_check_async`] (refused without it; the engine stays usable).
+    /// A `D x` of zero fails too: both are powers of 3, and none is zero modulo `2^p - 1` (`p` above 2),
+    /// but vectors that lost their contents are, and would agree. A mismatch leaves the engine usable;
+    /// the caller rolls back. Needs [`MersenneEngine::enable_check_async`] (refused without it; the
+    /// engine stays usable).
     pub async fn verify_async(&mut self, gpu: &Gpu, block: u64) -> Result<bool, String> {
         self.check_state()?;
         self.guard(gpu, async |e| {
@@ -1448,7 +1458,27 @@ impl MersenneEngine {
             e.run_steps(gpu, &c.mul_check, &[], 1).await?;
             let (aux, flag_a) = e.read(gpu, &c.aux).await?;
             let (check, flag_c) = e.read(gpu, &c.check).await?;
-            Ok(!flag_a && !flag_c && e.t.value(&aux) == e.t.value(&check))
+            let check = e.t.value(&check);
+            Ok(!flag_a && !flag_c && check != BigUint::ZERO && e.t.value(&aux) == check)
+        })
+        .await
+    }
+
+    /// The state and the check product after a verification passed, each read twice: `None` when two
+    /// reads disagree or the carry flag is set, so a bad read is not kept as a verified state.
+    async fn verified_state_async(
+        &mut self,
+        gpu: &Gpu,
+    ) -> Result<Option<(Vec<i64>, Vec<i64>)>, String> {
+        self.guard(gpu, async |e| {
+            let d = &e.check_state()?.check;
+            let first = (e.read(gpu, &e.b.words).await?, e.read(gpu, d).await?);
+            let second = (e.read(gpu, &e.b.words).await?, e.read(gpu, d).await?);
+            if first != second {
+                return Ok(None);
+            }
+            let ((x, flag_x), (d, flag_d)) = first;
+            Ok((!flag_x && !flag_d).then_some((x, d)))
         })
         .await
     }
@@ -1545,11 +1575,81 @@ pub enum FaultTarget {
 pub struct Prp3Report {
     /// `3^(2^p) mod 2^p - 1`: 9 when `2^p - 1` is a probable prime.
     pub residue: BigUint,
-    /// Verifications that passed.
+    /// Verifications that passed, those before a [`Checkpoint`] the run resumed from included.
     pub verifications: u64,
     /// Verifications that failed (each followed by a rollback to the last verified state), and
-    /// residue reads that disagreed.
+    /// reads that disagreed; those before a [`Checkpoint`] the run resumed from included.
     pub errors: u32,
+}
+
+/// Where a checked run is, for the hook of [`prp3_run_async`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// Squarings done in the whole test, at most `total`. A failed verification takes it back.
+    pub done: u64,
+    /// Squarings in the whole test: `p`.
+    pub total: u64,
+    /// Squarings that were done when this call started: 0, or [`Checkpoint::iterations`].
+    pub started: u64,
+    /// Time since this call started, building the engine included when the call built it.
+    pub elapsed: Duration,
+    /// Verifications passed in the whole test so far.
+    pub verifications: u64,
+    /// Failed verifications, and reads that disagreed, in the whole test so far.
+    pub errors: u32,
+}
+
+/// What the hook of [`prp3_run_async`] asks for, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Control {
+    /// Go on.
+    Continue,
+    /// Verify now, hand the caller a [`Checkpoint`] and go on.
+    Save,
+    /// Verify now and stop with a [`Checkpoint`].
+    Stop,
+}
+
+/// A rule that stops a run, for the hook of [`prp3_run_async`]. A run stops at the end of a block, so it
+/// goes past the rule's target by less than one block.
+#[derive(Clone, Debug)]
+pub enum StopAt {
+    /// After this many squarings of this call (those before the checkpoint it resumed from do not
+    /// count).
+    Iterations(u64),
+    /// Once this call has run this long ([`Progress::elapsed`]).
+    Elapsed(Duration),
+    /// Once the flag is set, by a signal handler or a stop button.
+    Flag(Arc<AtomicBool>),
+}
+
+impl StopAt {
+    /// Whether the run should stop here.
+    pub fn reached(&self, at: &Progress) -> bool {
+        match self {
+            StopAt::Iterations(n) => at.done.saturating_sub(at.started) >= *n,
+            StopAt::Elapsed(d) => at.elapsed >= *d,
+            StopAt::Flag(flag) => flag.load(Ordering::Relaxed),
+        }
+    }
+
+    /// [`Control::Stop`] when any of `rules` is reached, otherwise [`Control::Continue`].
+    pub fn any(rules: &[StopAt], at: &Progress) -> Control {
+        if rules.iter().any(|r| r.reached(at)) {
+            Control::Stop
+        } else {
+            Control::Continue
+        }
+    }
+}
+
+/// How a run of [`prp3_run_async`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Prp3Outcome {
+    /// The test is complete.
+    Finished(Prp3Report),
+    /// The hook stopped it here.
+    Stopped(Checkpoint),
 }
 
 /// A verified point to roll back to: blocks done, the state, the check product.
@@ -1571,18 +1671,15 @@ struct Saved {
 /// `progress(done, p)` is called after every block. `Err` on a device error, after
 /// `opts.max_consecutive_errors` failed verifications in a row, or for a zero `block` or
 /// `blocks_per_verify`. Needs about 24 bytes a word more device memory than [`prp3_async`].
+///
+/// This runs to the end; [`prp3_run_async`] is the same test with a way to stop, save and resume it.
 pub async fn prp3_checked_async(
     gpu: &Gpu,
     p: u32,
     opts: &CheckOptions,
     progress: impl FnMut(u64, u64),
 ) -> Result<Prp3Report, String> {
-    if opts.block == 0 || opts.blocks_per_verify == 0 {
-        return Err("block and blocks_per_verify must be at least 1".to_string());
-    }
-    let mode = opts.int64.unwrap_or(Int64Mode::for_caps(gpu.caps()));
-    let engine = MersenneEngine::new_in_async(gpu, p, mode).await?;
-    prp3_checked_on_async(gpu, engine, opts, progress).await
+    finished(prp3_run_async(gpu, p, None, opts, to_the_end(progress), |_| {}).await?)
 }
 
 /// [`prp3_checked_async`] on an engine you built, for `2^p - 1` with `p` that of its transform
@@ -1590,26 +1687,150 @@ pub async fn prp3_checked_async(
 /// `opts.int64` is not read: the engine has its form already.
 pub async fn prp3_checked_on_async(
     gpu: &Gpu,
-    mut engine: MersenneEngine,
+    engine: MersenneEngine,
     opts: &CheckOptions,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<Prp3Report, String> {
+    finished(prp3_run_on_async(gpu, engine, None, opts, to_the_end(progress), |_| {}).await?)
+}
+
+/// The hook that only reports.
+fn to_the_end(mut progress: impl FnMut(u64, u64)) -> impl FnMut(&Progress) -> Control {
+    move |at| {
+        progress(at.done, at.total);
+        Control::Continue
+    }
+}
+
+fn finished(outcome: Prp3Outcome) -> Result<Prp3Report, String> {
+    match outcome {
+        Prp3Outcome::Finished(report) => Ok(report),
+        Prp3Outcome::Stopped(_) => Err("internal: the run stopped without being asked".to_string()),
+    }
+}
+
+/// [`prp3_checked_async`] that can be stopped, saved and resumed. `from` is the [`Checkpoint`] to
+/// continue from, or `None` to start the test.
+///
+/// `hook` is called after every block of `opts.block` squarings and answers with a [`Control`]
+/// ([`StopAt::any`] answers for the usual stop rules). On [`Control::Stop`] and [`Control::Save`] the
+/// run verifies at once, which costs about one block of squarings, and only a state that passed goes
+/// into a [`Checkpoint`]: for `Stop` it is returned in [`Prp3Outcome::Stopped`], for `Save` it is given
+/// to `save` and the run goes on. The library writes no files; `save` can. If that verification fails,
+/// the run rolls back as it always does and still owes the stop or the save, which it then settles
+/// after the first block it redoes. A stop or save asked for after the last block comes too late: the
+/// run is over and returns [`Prp3Outcome::Finished`].
+///
+/// A resumed run verifies at the end of its first block, before it saves or returns anything, so a
+/// checkpoint whose state does not match its check product ends in an `Err` after
+/// `opts.max_consecutive_errors` tries. `opts.block` must be the checkpoint's; the other settings may
+/// change ([`Checkpoint::options`] gives all of them). The result is that of an uninterrupted run,
+/// whichever device, transform or [`Int64Mode`] did each part.
+///
+/// `Err` as [`prp3_checked_async`], and for a checkpoint of another `p` or block size. An `Err` carries
+/// no checkpoint: what a run did since its last save is lost with it (on a lost device, say), so ask
+/// for a save every so often in a long run. The same goes for dropping the future.
+///
+/// ```no_run
+/// use megamath::executor::gpu::Gpu;
+/// use megamath::executor::gpu::mersenne::{
+///     CheckOptions, Checkpoint, Prp3Outcome, StopAt, prp3_run_async,
+/// };
+/// use std::time::Duration;
+///
+/// # async fn example(gpu: &Gpu) -> Result<(), String> {
+/// let budget = [StopAt::Elapsed(Duration::from_secs(30))];
+/// let opts = CheckOptions::default();
+/// let mut outcome =
+///     prp3_run_async(gpu, 756_839, None, &opts, |at| StopAt::any(&budget, at), |_| {}).await?;
+/// while let Prp3Outcome::Stopped(checkpoint) = outcome {
+///     let bytes = checkpoint.to_bytes();
+///     let from = Checkpoint::from_bytes(&bytes)?;
+///     let opts = from.options();
+///     outcome = prp3_run_async(
+///         gpu,
+///         from.p(),
+///         Some(&from),
+///         &opts,
+///         |at| StopAt::any(&budget, at),
+///         |_| {},
+///     )
+///     .await?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn prp3_run_async(
+    gpu: &Gpu,
+    p: u32,
+    from: Option<&Checkpoint>,
+    opts: &CheckOptions,
+    hook: impl FnMut(&Progress) -> Control,
+    save: impl FnMut(Checkpoint),
+) -> Result<Prp3Outcome, String> {
+    let began = Instant::now();
+    can_run(p, from, opts)?;
+    let mode = opts.int64.unwrap_or(Int64Mode::for_caps(gpu.caps()));
+    let engine = MersenneEngine::new_in_async(gpu, p, mode).await?;
+    run_checked(gpu, engine, from, opts, began, hook, save).await
+}
+
+/// [`prp3_run_async`] on an engine you built, as [`prp3_checked_on_async`]. The engine need not have the
+/// transform or the [`Int64Mode`] of the one that made the checkpoint.
+pub async fn prp3_run_on_async(
+    gpu: &Gpu,
+    engine: MersenneEngine,
+    from: Option<&Checkpoint>,
+    opts: &CheckOptions,
+    hook: impl FnMut(&Progress) -> Control,
+    save: impl FnMut(Checkpoint),
+) -> Result<Prp3Outcome, String> {
+    can_run(engine.ibdwt().p(), from, opts)?;
+    run_checked(gpu, engine, from, opts, Instant::now(), hook, save).await
+}
+
+fn can_run(p: u32, from: Option<&Checkpoint>, opts: &CheckOptions) -> Result<(), String> {
     if opts.block == 0 || opts.blocks_per_verify == 0 {
         return Err("block and blocks_per_verify must be at least 1".to_string());
     }
+    from.map_or(Ok(()), |c| c.fits(p, opts))
+}
+
+/// The run behind [`prp3_run_async`], after [`can_run`].
+async fn run_checked(
+    gpu: &Gpu,
+    mut engine: MersenneEngine,
+    from: Option<&Checkpoint>,
+    opts: &CheckOptions,
+    began: Instant,
+    mut hook: impl FnMut(&Progress) -> Control,
+    mut save: impl FnMut(Checkpoint),
+) -> Result<Prp3Outcome, String> {
     let p = engine.ibdwt().p();
     engine.enable_check_async(gpu).await?;
-    let three = engine.ibdwt().to_words(&BigUint::from(3u32));
     let (block, total) = (u64::from(opts.block), u64::from(p));
     let blocks = total.div_ceil(block);
-    let mut saved = Saved {
-        blocks: 0,
-        x: three.clone(),
-        d: three,
+    let mut saved = match from {
+        Some(c) => Saved {
+            blocks: c.iterations / block,
+            x: engine.ibdwt().to_words(&c.residue),
+            d: engine.ibdwt().to_words(&c.check),
+        },
+        None => {
+            let three = engine.ibdwt().to_words(&BigUint::from(3u32));
+            Saved {
+                blocks: 0,
+                x: three.clone(),
+                d: three,
+            }
+        }
     };
+    let resumed_at = saved.blocks;
     #[cfg(feature = "fault-injection")]
     let mut faults = opts.faults.iter().peekable();
-    let (mut verifications, mut errors, mut in_a_row) = (0u64, 0u32, 0u32);
+    let (mut verifications, mut errors) = from.map_or((0, 0), |c| (c.verifications, c.errors));
+    let mut in_a_row = 0u32;
+    let mut wanted = Control::Continue;
     let mut residue: Option<BigUint> = None;
     'restart: loop {
         engine.set_words(gpu, &saved.x)?;
@@ -1627,7 +1848,7 @@ pub async fn prp3_checked_on_async(
                 let (first, flag) = engine.state_flagged_async(gpu).await?;
                 let (second, _) = engine.state_flagged_async(gpu).await?;
                 if flag || first != second {
-                    errors += 1;
+                    errors = errors.saturating_add(1);
                     in_a_row += 1;
                     if in_a_row >= opts.max_consecutive_errors {
                         return Err(format!(
@@ -1658,39 +1879,78 @@ pub async fn prp3_checked_on_async(
                     FaultTarget::Check => engine.set_check(gpu, &words)?,
                 }
             }
-            progress(end.min(total), total);
-            let verify =
-                t == blocks || t == 2 || t.is_multiple_of(u64::from(opts.blocks_per_verify));
+            wanted = wanted.max(hook(&Progress {
+                done: end.min(total),
+                total,
+                started: resumed_at * block,
+                elapsed: began.elapsed(),
+                verifications,
+                errors,
+            }));
+            let verify = t == blocks
+                || t == 2
+                || t.is_multiple_of(u64::from(opts.blocks_per_verify))
+                || (from.is_some() && t == resumed_at + 1)
+                || wanted != Control::Continue;
             if !verify {
                 engine.mul_check_async(gpu).await?;
                 continue;
             }
-            if engine.verify_async(gpu, block).await? {
-                verifications += 1;
+            let passed = engine.verify_async(gpu, block).await?;
+            let state = if passed {
+                engine.verified_state_async(gpu).await?
+            } else {
+                None
+            };
+            if let Some((x, d)) = state {
+                verifications = verifications.saturating_add(1);
                 in_a_row = 0;
-                saved = Saved {
-                    blocks: t,
-                    x: engine.words_async(gpu).await?,
-                    d: engine.check_words_async(gpu).await?,
-                };
+                if wanted != Control::Continue && t < blocks {
+                    let checkpoint = Checkpoint {
+                        p,
+                        iterations: end,
+                        block: opts.block,
+                        blocks_per_verify: opts.blocks_per_verify,
+                        max_consecutive_errors: opts.max_consecutive_errors,
+                        errors,
+                        verifications,
+                        residue: engine.ibdwt().value(&x),
+                        check: engine.ibdwt().value(&d),
+                    };
+                    if wanted == Control::Stop {
+                        return Ok(Prp3Outcome::Stopped(checkpoint));
+                    }
+                    save(checkpoint);
+                    wanted = Control::Continue;
+                }
+                saved = Saved { blocks: t, x, d };
                 continue;
             }
-            errors += 1;
+            errors = errors.saturating_add(1);
             in_a_row += 1;
             if in_a_row >= opts.max_consecutive_errors {
+                let what = if passed {
+                    "two reads of the state that disagree"
+                } else {
+                    "a failed Gerbicz-Li verification"
+                };
+                let blame = if from.is_some() && saved.blocks == resumed_at {
+                    "the checkpoint is damaged or the device is not computing reliably"
+                } else {
+                    "the device is not computing reliably"
+                };
                 return Err(format!(
-                    "{in_a_row} errors in a row (the last: a failed Gerbicz-Li verification after \
-                     {end} squarings); the device is not computing reliably"
+                    "{in_a_row} errors in a row (the last: {what} after {end} squarings); {blame}"
                 ));
             }
             continue 'restart;
         }
         let residue = residue.ok_or("internal: the run ended without reading its residue")?;
-        return Ok(Prp3Report {
+        return Ok(Prp3Outcome::Finished(Prp3Report {
             residue,
             verifications,
             errors,
-        });
+        }));
     }
 }
 

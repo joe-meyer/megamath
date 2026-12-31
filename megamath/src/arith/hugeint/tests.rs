@@ -202,6 +202,26 @@ fn a_product_too_long_for_one_transform_is_split_into_transforms_that_fit() {
 }
 
 #[test]
+fn a_shifted_addition_carries_to_the_end_and_reports_what_does_not_fit() {
+    let mut out = vec![5, u32::MAX, u32::MAX, u32::MAX, 7];
+    assert!(add_at(&mut out, 1, &[1]));
+    assert_eq!(out, [5, 0, 0, 0, 8]);
+    assert!(
+        add_at(&mut out, 3, &[2, 1, 0, 0]),
+        "zero limbs past the end"
+    );
+    assert_eq!(out, [5, 0, 0, 2, 9]);
+    assert!(!add_at(&mut out, 3, &[0, 0, 1]), "a limb past the end");
+    assert_eq!(out, [5, 0, 0, 2, 9]);
+    let mut out = vec![1, u32::MAX, u32::MAX];
+    assert!(!add_at(&mut out, 1, &[1]), "a carry past the end");
+    assert_eq!(out, [1, 0, 0]);
+    let mut out = vec![u32::MAX; 2];
+    assert!(!add_at(&mut out, 0, &[u32::MAX; 2]));
+    assert_eq!(out, [u32::MAX - 1, u32::MAX]);
+}
+
+#[test]
 fn both_sets_of_default_thresholds_match_num_bigint() {
     // The 32-bit-digit set is only the default on narrower targets, which CI does not run, so
     // exercise both here; and check that the default is the one for this target's pointer width.

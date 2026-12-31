@@ -85,6 +85,12 @@ pub(crate) fn capacity_for(count: usize, most: u32) -> u32 {
 /// microsecond each, against the tens of microseconds a thread costs to start.
 const VERDICTS_PER_THREAD: usize = 1024;
 
+/// The most bytes one of the runner's per-candidate buffers may take, whatever the device allows
+/// (WebGPU's default storage binding). [`Gpu`] asks for the adapter's own limits, which are gigabytes
+/// on many adapters, and a runner has several such buffers: a caller that asks for the largest
+/// capacity must not run the device out of memory.
+const MAX_BUFFER_BYTES: u64 = 128 << 20;
+
 /// The error of a checked run on a runner without the Gerbicz state.
 const NO_GEC: &str = "checked runs need Runner::enable_gec first";
 
@@ -301,7 +307,8 @@ struct Inputs {
 impl Runner {
     /// Builds the buffers and gets the shared Fermat kernel ([`Gpu::kernel_async`] with
     /// [`Mode::Fermat`]) for `bits`-bit candidates, `bits >= MIN_BITS` (2). `capacity` (the most
-    /// candidates per dispatch) is clamped to the dispatch-size and storage-binding limits.
+    /// candidates per dispatch) is clamped to the dispatch-size and storage-binding limits, and to
+    /// 128 MiB a buffer.
     pub async fn new_async(
         gpu: &Gpu,
         cfg: KernelConfig,
@@ -389,7 +396,8 @@ impl Runner {
         let by_groups = max_groups * u64::from(cfg.instances_per_workgroup());
         let bytes = limits
             .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
+            .min(limits.max_buffer_size)
+            .min(MAX_BUFFER_BYTES);
         let cap = clamp_capacity(capacity, by_groups, bytes, cfg.limbs, words)?;
 
         let device = &gpu.device;
