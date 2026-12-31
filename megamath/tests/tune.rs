@@ -193,3 +193,70 @@ fn autotune_compiles_each_kernel_once_and_the_winners_runner_reuses_it() {
         "the winner's runner compiled nothing"
     );
 }
+
+/// A cached winner is self-tested once a day per kernel, adapter, driver and build: a second process (here a
+/// second device) that finds the pass in the cache compiles no self-test kernel; one that finds an old,
+/// foreign or withdrawn stamp, or is told to retune, tests again.
+#[test]
+fn a_cached_winner_is_self_tested_again_only_without_a_recent_pass() {
+    use megamath::executor::gpu::Mode;
+    struct Shared(std::sync::Mutex<Vec<(String, String)>>);
+    impl Cache for Shared {
+        fn lookup(&self, key: &str) -> Option<String> {
+            let entries = self.0.lock().unwrap();
+            entries.iter().find(|e| e.0 == key).map(|e| e.1.clone())
+        }
+        fn store(&self, key: &str, value: &str) {
+            let mut entries = self.0.lock().unwrap();
+            entries.retain(|e| e.0 != key);
+            entries.push((key.to_string(), value.to_string()));
+        }
+    }
+    let cache = Shared(Default::default());
+    let tune = |retune| {
+        let gpu = common::gpu_from_env().expect("the adapter opened before");
+        let tuned = pollster::block_on(tune::autotune(
+            &gpu,
+            200,
+            Some(&cache),
+            retune,
+            Auto,
+            &Silent,
+        ));
+        let compiled = gpu.compile_counts().iter().any(|c| c.1 == Mode::Fermat);
+        (tuned.expect("autotune"), compiled)
+    };
+    match common::gpu_from_env() {
+        Ok(gpu) if !tune::candidates(&gpu, 200, Auto).is_empty() => {}
+        Ok(_) => return common::skip("no subgroup candidates on this adapter".to_string()),
+        Err(e) => return common::skip(format!("no adapter: {e}")),
+    }
+    let (first, tested) = tune(false);
+    assert!(!first.from_cache && tested);
+    let stamp = || {
+        let entries = cache.0.lock().unwrap();
+        let stamps: Vec<_> = entries
+            .iter()
+            .filter(|e| e.0.contains("|verified|"))
+            .cloned()
+            .collect();
+        assert_eq!(stamps.len(), 1, "{stamps:?}");
+        stamps[0].clone()
+    };
+    let (key, passed) = stamp();
+    assert!(passed.starts_with("passed "), "{passed}");
+    let (again, tested) = tune(false);
+    assert!(again.from_cache && !tested, "a recent pass");
+    assert_eq!(again.cfg, first.cfg);
+    for old in ["passed 1000000000", "withdrawn", "nonsense"] {
+        cache.store(&key, old);
+        let (again, tested) = tune(false);
+        assert!(again.from_cache && tested, "{old:?} is not a recent pass");
+        assert!(
+            stamp().1.starts_with("passed 1") && stamp().1 != old,
+            "remembered again"
+        );
+    }
+    let (retuned, tested) = tune(true);
+    assert!(!retuned.from_cache && tested, "a retune trusts nothing");
+}

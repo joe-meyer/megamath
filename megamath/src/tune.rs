@@ -8,13 +8,14 @@
 use crate::arith::montgomery::{LIMB_BITS, limbs_for_bits};
 use crate::error::Error;
 use crate::executor::gpu::{Batch, Gpu, Mode};
-use crate::kernel::{KernelConfig, Packing, Squaring, Variant};
+use crate::kernel::{KernelConfig, Packing, Squaring, Target, Variant};
 use crate::observe::{Event, Observer, Silent};
 use crate::primality::Fermat;
 use crate::scheme::LimbScheme;
 use crate::validate::{self, KnownAnswers};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const TPIS: [u32; 4] = [4, 8, 16, 32];
 const WGS: [u32; 3] = [64, 128, 256];
@@ -244,7 +245,7 @@ pub async fn measure(gpu: &Gpu, cfg: KernelConfig) -> Result<f64, String> {
 impl Fermat {
     /// The test on `gpu` with the kernel shape the tuner finds fastest for `bits`-bit numbers on this
     /// adapter (any scheme it can run), remembered in `cache`. A cache hit is self-tested again before
-    /// it is used, and a fresh tuning is self-tested before it is kept. The shape is then applied at each
+    /// it is used unless it passed within [`SELF_TEST_MAX_AGE`], and a fresh tuning is self-tested before it is kept. The shape is then applied at each
     /// number's own length, like [`Fermat::gpu`]. See [`Fermat::tuned_with`] to choose the scheme,
     /// force a retune or watch the tuner.
     pub async fn tuned(
@@ -279,13 +280,15 @@ pub struct Tuned {
     pub cfg: KernelConfig,
     /// Its measured rate: Montgomery squarings per second of one number each.
     pub squarings_per_sec: f64,
-    /// `true` when the winner was read from the [`Cache`] (and self-tested again, but not timed).
+    /// `true` when the winner was read from the [`Cache`] and not timed (see [`autotune`] for when it is
+    /// self-tested again).
     pub from_cache: bool,
 }
 
 /// Where tuning results are remembered: a key (adapter, driver, scheme choice, measurement
 /// generation, size class; see [`cache_key_text`]) maps to a value ([`cache_value`]). Keys and
-/// values never contain a newline. A cache is an optimisation: a failed store must not fail the
+/// values never contain a newline. The tuner also keeps a line per kernel that passed its self-test
+/// ([`SELF_TEST_MAX_AGE`]). A cache is an optimisation: a failed store must not fail the
 /// caller, so `store` returns nothing and an implementation reports its own errors.
 ///
 /// The library ships [`MemoryCache`]. The CLI keeps a file; a browser can use localStorage.
@@ -473,6 +476,84 @@ pub fn store(
     );
 }
 
+/// How long a kernel's self-test is trusted once it has passed (see [`autotune`]).
+pub const SELF_TEST_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Everything that decides what the device runs for `cfg`: the adapter and its driver, and a hash over
+/// the sources of the kernels the self-test runs, this crate's version and its manifest (which pins the
+/// `wgpu` that translates them). `None` when `cfg` has no source.
+fn self_test_key(gpu: &Gpu, cfg: &KernelConfig) -> Option<String> {
+    let sources = [
+        cfg.try_wgsl_for(Target::host()).ok()?,
+        cfg.try_fermat_wgsl_for(Target::host()).ok()?,
+    ];
+    let i = &gpu.info;
+    let what = format!("{cfg:?} {:x} {:x}", i.vendor, i.device);
+    let mut hash = blake3::Hasher::new();
+    for part in [
+        env!("CARGO_PKG_VERSION"),
+        include_str!("../Cargo.toml"),
+        &what,
+        &sources[0],
+        &sources[1],
+    ] {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    Some(format!(
+        "{}|{:?}|{} {}|verified|{}",
+        clean(&i.name),
+        i.backend,
+        clean(&i.driver),
+        clean(&i.driver_info),
+        &hash.finalize().to_hex()[..32]
+    ))
+}
+
+/// Seconds since the Unix epoch, 0 for a clock before it.
+fn unix_now() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether the cache value `stamp` records a pass less than [`SELF_TEST_MAX_AGE`] before `now`. A pass in
+/// the future (the clock was moved) and any other text do not count.
+fn stamp_is_fresh(stamp: &str, now: u64) -> bool {
+    stamp
+        .strip_prefix("passed ")
+        .and_then(|secs| secs.parse::<u64>().ok())
+        .and_then(|passed| now.checked_sub(passed))
+        .is_some_and(|age| age < SELF_TEST_MAX_AGE.as_secs())
+}
+
+/// Whether `cache` remembers that the kernels of `cfg` passed their self-test on this adapter, driver and
+/// build within [`SELF_TEST_MAX_AGE`]. The self-test catches a kernel that the driver compiles wrongly; the
+/// same sources through the same translator and driver compile to the same kernel, so a pass holds until one
+/// of them changes, and any change is a miss here. The age limit bounds what the key cannot see.
+pub(crate) fn passed_recently(gpu: &Gpu, cfg: &KernelConfig, cache: &dyn Cache) -> bool {
+    self_test_key(gpu, cfg)
+        .and_then(|key| cache.lookup(&key))
+        .is_some_and(|stamp| stamp_is_fresh(&stamp, unix_now()))
+}
+
+/// Remembers in `cache` that the kernels of `cfg` have just passed their self-test.
+pub(crate) fn remember_pass(gpu: &Gpu, cfg: &KernelConfig, cache: &dyn Cache) {
+    if let Some(key) = self_test_key(gpu, cfg) {
+        cache.store(&key, &format!("passed {}", unix_now()));
+    }
+}
+
+/// Takes back a [`remember_pass`] of any age, if there is one: a self-test of the kernels of `cfg` failed or
+/// something went wrong while they ran, so the next user of the cache self-tests them again.
+pub(crate) fn withdraw_pass(gpu: &Gpu, cfg: &KernelConfig, cache: &dyn Cache) {
+    if let Some(key) = self_test_key(gpu, cfg)
+        && cache.lookup(&key).is_some()
+    {
+        cache.store(&key, "withdrawn");
+    }
+}
+
 /// The fastest of `timed` (configurations with their measured rates) that passes `check`, trying
 /// them fastest first; an exact tie keeps the order of `timed` (the sort is stable). `check` returns
 /// `Err((device_failed, message))`: a device failure stops at once and is returned as `Err`; any other
@@ -512,9 +593,10 @@ pub async fn first_verified(
 /// [`validate::self_test`] runs on the candidates from the fastest down until one passes, and that one wins.
 /// So the kernel the engine uses always passed the full self-test, while the slower candidates,
 /// which are never used, skip it: on a software rasteriser the self-test's Fermat ladder dominated
-/// tuning. A cache hit is self-tested again before it is trusted (a new build can generate different
-/// code for the same cached shape), but not timed again. (`megamath tune` self-tests every row, to
-/// print each one's status.)
+/// tuning. A cache hit is not timed again, but it is self-tested again before it is trusted (a new
+/// build can generate different code for the same cached shape), unless the cache also remembers that
+/// these very kernels passed on this adapter, driver and build within [`SELF_TEST_MAX_AGE`]. `retune`
+/// ignores that too. (`megamath tune` self-tests every row, to print each one's status.)
 ///
 /// Tuning is per limb class (`limb_class(bits)`), not per exact bit length: the self-test and the
 /// timing run at the class's representative length `class_bits`, and the cache entry is keyed by the
@@ -549,14 +631,21 @@ pub async fn autotune(
             gpu.describe()
         ));
     }
-    // One reference set for every self-test of this call (class_bits is at least 48, so this
-    // never refuses).
-    let answers = KnownAnswers::for_bits(bits)?;
     let key = cache_key(gpu, bits, choice);
     if let (Some(cache), false) = (cache, retune)
         && let Some((cfg, rate)) = cache.lookup(&key).and_then(|v| cache_lookup(&v, &cands))
     {
-        match validate::self_test_with(gpu, cfg, &answers).await {
+        let outcome = if passed_recently(gpu, &cfg, cache) {
+            Ok(())
+        } else {
+            let outcome = validate::self_test(gpu, cfg, bits).await;
+            match &outcome {
+                Ok(()) => remember_pass(gpu, &cfg, cache),
+                Err(_) => withdraw_pass(gpu, &cfg, cache),
+            }
+            outcome
+        };
+        match outcome {
             Ok(()) => {
                 return Ok(Tuned {
                     cfg,
@@ -571,6 +660,8 @@ pub async fn autotune(
             }),
         }
     }
+    // One reference set for every self-test below (class_bits is at least 48, so this never refuses).
+    let answers = KnownAnswers::for_bits(bits)?;
     let mut reasons = Vec::new();
     let mut timed: Vec<(KernelConfig, f64)> = Vec::new();
     for cfg in cands {
@@ -592,7 +683,12 @@ pub async fn autotune(
     let best = first_verified(timed, &mut reasons, observer, async |cfg| {
         validate::self_test_with(gpu, cfg, &answers)
             .await
-            .map_err(|e| (gpu.check_health().is_err(), e))
+            .map_err(|e| {
+                if let Some(cache) = cache {
+                    withdraw_pass(gpu, &cfg, cache);
+                }
+                (gpu.check_health().is_err(), e)
+            })
     })
     .await?;
     let best = best.ok_or_else(|| {
@@ -607,6 +703,7 @@ pub async fn autotune(
     gpu.retain_kernels(|k| k.config() == best.cfg || !tried.contains(&k.config()));
     if let Some(cache) = cache {
         store(gpu, bits, choice, &best.cfg, best.squarings_per_sec, cache);
+        remember_pass(gpu, &best.cfg, cache);
     }
     Ok(best)
 }
@@ -624,6 +721,30 @@ mod tests {
         subgroups: true,
         int64: true,
     };
+
+    #[test]
+    fn a_self_test_stamp_counts_for_a_day_and_nothing_else_counts() {
+        let day = SELF_TEST_MAX_AGE.as_secs();
+        let now = 1_800_000_000;
+        assert!(stamp_is_fresh(&format!("passed {now}"), now));
+        assert!(stamp_is_fresh(&format!("passed {}", now - day + 1), now));
+        assert!(!stamp_is_fresh(&format!("passed {}", now - day), now));
+        assert!(
+            !stamp_is_fresh(&format!("passed {}", now + 1), now),
+            "the future"
+        );
+        for text in [
+            "withdrawn",
+            "",
+            "passed",
+            "passed ",
+            "passed x",
+            "passed -1",
+            "1800000000",
+        ] {
+            assert!(!stamp_is_fresh(text, now), "{text:?}");
+        }
+    }
 
     #[test]
     fn a_forced_scheme_the_adapter_lacks_is_refused_naming_what_is_missing() {

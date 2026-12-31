@@ -68,8 +68,10 @@ fn limbs_32_runs_a_candidate_file_and_writes_the_expected_verdicts() {
     );
     let text = std::fs::read_to_string(&cache).unwrap();
     assert!(
-        text.lines().all(|l| l.contains("|only-32|")
-            && (l.contains("|unrolled32 ") || l.contains("|unrolled32sym "))),
+        text.lines()
+            .filter(|l| !l.contains("|verified|"))
+            .all(|l| l.contains("|only-32|")
+                && (l.contains("|unrolled32 ") || l.contains("|unrolled32sym "))),
         "{text}"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -113,8 +115,10 @@ fn the_tune_subcommand_forces_a_scheme_and_prints_a_scheme_column() {
     assert!(stdout.contains("best: scheme 32"), "{stdout}");
     let text = std::fs::read_to_string(&cache).expect("tune writes the cache");
     assert!(
-        text.lines().all(|l| l.contains("|only-32|")
-            && (l.contains("|unrolled32 ") || l.contains("|unrolled32sym "))),
+        text.lines()
+            .filter(|l| !l.contains("|verified|"))
+            .all(|l| l.contains("|only-32|")
+                && (l.contains("|unrolled32 ") || l.contains("|unrolled32sym "))),
         "{text}"
     );
     let _ = std::fs::remove_dir_all(dir);

@@ -62,8 +62,17 @@ fn temp_cache(tag: &str) -> (PathBuf, PathBuf) {
     (dir, cache)
 }
 
+/// How many tuning results the cache file holds, without the lines of the self-tests that passed.
+fn tuning_lines(cache: &Path) -> usize {
+    std::fs::read_to_string(cache)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty() && !l.contains("|verified|"))
+        .count()
+}
+
 /// Runs a real autotune to create a cache file and returns the cache key (everything before the
-/// last two `|` fields of its only line).
+/// last two `|` fields of its first line).
 fn seed_cache(gpu: &Gpu, cache: &Path) -> String {
     let first = autotune(gpu, 1019, Some(cache), false, Auto).expect("autotune");
     assert!(!first.from_cache);
@@ -445,12 +454,11 @@ fn autotune_shares_one_cache_entry_across_a_limb_class_including_two_bit_numbers
         );
         assert_eq!(again.cfg.retarget(bits), at(first.cfg.scheme, bits));
     }
-    let lines = std::fs::read_to_string(&cache)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.is_empty())
-        .count();
-    assert_eq!(lines, 1, "one cache line for the whole class");
+    assert_eq!(
+        tuning_lines(&cache),
+        1,
+        "one cache line for the whole class"
+    );
     // 49 bits is the next class: not served from that entry.
     let next = autotune(&gpu, 49, Some(&cache), false, Auto).expect("autotune at 49 bits");
     assert!(!next.from_cache);
@@ -733,12 +741,7 @@ fn auto_caches_its_winner_with_the_scheme_and_a_forced_run_leaves_that_entry_alo
     // A forced run adds its own line and does not replace or delete the Auto one.
     let forced = autotune(&gpu, 1019, Some(&cache), false, Only(Limb13)).expect("forced 13");
     assert!(!forced.from_cache);
-    let lines = std::fs::read_to_string(&cache)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.is_empty())
-        .count();
-    assert_eq!(lines, 2, "one Auto line and one forced line");
+    assert_eq!(tuning_lines(&cache), 2, "one Auto line and one forced line");
     let third = autotune(&gpu, 1019, Some(&cache), false, Auto).expect("auto from cache again");
     assert!(
         third.from_cache,
@@ -747,14 +750,7 @@ fn auto_caches_its_winner_with_the_scheme_and_a_forced_run_leaves_that_entry_alo
     assert_eq!(third.cfg, first.cfg);
     // A forced retune replaces only the forced line.
     let _ = autotune(&gpu, 1019, Some(&cache), true, Only(Limb13)).expect("forced retune");
-    assert_eq!(
-        std::fs::read_to_string(&cache)
-            .unwrap()
-            .lines()
-            .filter(|l| !l.is_empty())
-            .count(),
-        2
-    );
+    assert_eq!(tuning_lines(&cache), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
 
