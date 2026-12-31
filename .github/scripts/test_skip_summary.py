@@ -103,8 +103,8 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 SKIP_REASONS = [
     ("no adapter: ", "no adapter: no adapter matches AdapterSelector { name: None }", True),
     (
-        "the adapter lacks subgroup support, so no tuned kernel can run",
-        "the adapter lacks subgroup support, so no tuned kernel can run",
+        "the adapter lacks subgroup support, so `auto` keeps the CPU",
+        "the adapter lacks subgroup support, so `auto` keeps the CPU",
         True,
     ),
     ("no int64 adapter (found: ", "no int64 adapter (found: None)", True),

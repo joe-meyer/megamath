@@ -121,12 +121,17 @@ fn up1(v: u32, lane: u32) -> u32 { return select(0u, subgroupShuffleUp(v, 1u), l
 fn any_nonzero(v: u32) -> bool { return subgroupAny(v != 0u); }
 ";
 
+/// The fewest limbs [`KernelConfig::for_bits`] gives a number: the narrowest cooperative kernel has four
+/// lanes of one limb, and one lane per number follows it, so every width shares the smallest size class.
+pub(crate) const MIN_LIMBS: u32 = 4;
+
 /// Which code generator produces the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
     /// The `mont.wgsl` template: limb arrays and loops (the Phase 0 baseline).
     Rolled,
-    /// Fully unrolled straight-line code with named scalar limbs (TPI 4, 8, 16, 32 only).
+    /// Fully unrolled straight-line code with named scalar limbs. TPI 1 (13-bit limbs, fused squaring) is
+    /// the form for devices without subgroups.
     Unrolled,
 }
 
@@ -261,7 +266,7 @@ impl KernelConfig {
     }
 
     /// Config for numbers of `bits` bits that is safe for the Fermat ladder (R > 16n): the smallest
-    /// multiple of `tpi` that is at least `limbs_for_bits(bits)`.
+    /// multiple of `tpi` that is at least `limbs_for_bits(bits)` and at least 4.
     pub fn for_bits(bits: u32, tpi: u32, wg: u32, variant: Variant) -> Self {
         Self::for_bits_scheme(LimbScheme::Limb13, bits, tpi, wg, variant)
     }
@@ -274,7 +279,7 @@ impl KernelConfig {
         wg: u32,
         variant: Variant,
     ) -> Self {
-        let need = scheme.limbs_for_bits(bits);
+        let need = scheme.limbs_for_bits(bits).max(MIN_LIMBS);
         Self {
             scheme,
             ..Self::new(tpi, wg, variant)
@@ -346,12 +351,6 @@ impl KernelConfig {
                 self.wg, self.tpi
             ));
         }
-        if self.variant == Variant::Unrolled && self.tpi == 1 {
-            return Err(
-                "the unrolled variant supports tpi 4, 8, 16, 32 only (tpi 1 is rolled-only)"
-                    .to_string(),
-            );
-        }
         if self.scheme == LimbScheme::Limb32 && (self.variant != Variant::Unrolled || self.tpi == 1)
         {
             return Err(
@@ -363,6 +362,9 @@ impl KernelConfig {
             return Err(
                 "symmetric squaring is generated for the unrolled variant only".to_string(),
             );
+        }
+        if self.squaring == Squaring::Symmetric && self.tpi == 1 {
+            return Err("symmetric squaring is generated for tpi 4, 8, 16, 32 only".to_string());
         }
         if self.packing == Packing::Pairs
             && (self.squaring != Squaring::Symmetric || self.scheme != LimbScheme::Limb13)

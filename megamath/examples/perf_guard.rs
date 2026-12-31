@@ -2,7 +2,7 @@
 //! and optionally compared with a stored baseline.
 //!
 //!   cargo run --release -p megamath --example perf_guard -- [--bits N] [--cpu-count N] [--gpu-count N]
-//!       [--repeats N] [--out FILE] [--baseline FILE] [--margin F] [--strict]
+//!       [--repeats N] [--out FILE] [--baseline FILE] [--margin F] [--strict] [--no-subgroups]
 //!
 //! Each line is `method<TAB>device<TAB>bits<TAB>count<TAB>tests_per_sec` (the best of `--repeats` runs
 //! after a warm-up that builds the runner and compiles the kernels; tuning is not timed). `--out FILE`
@@ -15,6 +15,9 @@
 //! measured on: the CPU line is keyed by the thread count and the processor's name (what the
 //! operating system reports; on Windows that is the family, model and stepping), so a baseline from
 //! another processor shows as `new` instead of being compared.
+//!
+//! `--no-subgroups` opens the device as if the adapter had no subgroups, so the one-lane kernels are
+//! measured; the method is then `Fermat/gpu-no-subgroups`.
 
 #[path = "../tests/common/gpu_env.rs"]
 mod gpu_env;
@@ -35,6 +38,7 @@ struct Args {
     baseline: Option<String>,
     margin: f64,
     strict: bool,
+    no_subgroups: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -47,6 +51,7 @@ fn parse_args() -> Result<Args, String> {
         baseline: None,
         margin: 0.15,
         strict: false,
+        no_subgroups: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -76,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("--margin: {e}"))?
             }
             "--strict" => a.strict = true,
+            "--no-subgroups" => a.no_subgroups = true,
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -185,8 +191,16 @@ fn measure(a: &Args) -> (Vec<Row>, Vec<String>) {
         Err(e) => notes.push(format!("Fermat/cpu failed: {e}")),
     }
 
-    match gpu_env::open() {
-        Err(e) => notes.push(format!("no GPU, Fermat/gpu not measured: {e}")),
+    let (method, selector) = if a.no_subgroups {
+        (
+            "Fermat/gpu-no-subgroups",
+            gpu_env::selector_without_subgroups(),
+        )
+    } else {
+        ("Fermat/gpu", gpu_env::selector())
+    };
+    match gpu_env::open_with(&selector) {
+        Err(e) => notes.push(format!("no GPU, {method} not measured: {e}")),
         Ok(gpu) => {
             let device = format!("{} [{:?}]", gpu.info.name, gpu.info.backend);
             notes.push(format!(
@@ -201,14 +215,14 @@ fn measure(a: &Args) -> (Vec<Row>, Vec<String>) {
                         notes.push(format!("tuned shape: {cfg:?}"));
                     }
                     rows.push(Row {
-                        method: "Fermat/gpu",
+                        method,
                         device,
                         bits: a.bits,
                         count: ns.len(),
                         rate: r,
                     });
                 }
-                Err(e) => notes.push(format!("Fermat/gpu failed: {e}")),
+                Err(e) => notes.push(format!("{method} failed: {e}")),
             }
         }
     }

@@ -38,8 +38,9 @@ use web_time::Instant;
 /// Where [`Hybrid`] is allowed to run its tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    /// GPU when one opens (and has subgroups), otherwise the CPU. Candidates of at most
-    /// [`Options::cpu_max_bits`] bits run on the CPU even then, because it is faster at them.
+    /// GPU when one opens and has subgroups, otherwise the CPU. (Without subgroups the GPU runs one
+    /// lane per number, which can be slower than the CPU: only [`Backend::Gpu`] uses it.) Candidates of
+    /// at most [`Options::cpu_max_bits`] bits run on the CPU even then, because it is faster at them.
     Auto,
     /// GPU only: `verdicts` fails if no adapter opens at [`Hybrid::open`]. Buckets still fall back
     /// to the CPU when autotuning or the runner returns an ordinary `Err` (counted in
@@ -267,17 +268,17 @@ fn reopen_decision(backend: Backend, same_adapter: bool, has_subgroups: bool) ->
 }
 
 /// Why an adapter that opened is not used, or `None`. Under [`Backend::Auto`] an adapter without
-/// subgroups is not (the CPU does the work). Under `Auto` and [`Backend::Gpu`] alike, an adapter that
-/// lacks what the forced limb scheme needs is not either: every autotune would fail on it, bucket after
-/// bucket, so it is refused once here, with the missing capability named.
+/// subgroups is not (its one-lane kernels can be slower than the CPU, which does the work). Under `Auto`
+/// and [`Backend::Gpu`] alike, an adapter that lacks what the forced limb scheme needs is not either:
+/// every autotune would fail on it, bucket after bucket, so it is refused once here, with the missing
+/// capability named.
 fn adapter_refusal(
     backend: Backend,
-    has_subgroups: bool,
     caps: Caps,
     scheme: tune::SchemeChoice,
     adapter: &str,
 ) -> Option<String> {
-    if backend == Backend::Auto && !has_subgroups {
+    if backend == Backend::Auto && !caps.subgroups {
         return Some(format!("{adapter} lacks subgroup support"));
     }
     tune::scheme_refusal(caps, scheme).map(|why| format!("{adapter}: {why}"))
@@ -427,16 +428,12 @@ impl Hybrid {
         };
         if h.opts.backend != Backend::Cpu {
             match h.open_device().await {
-                Ok(g) => match adapter_refusal(
-                    h.opts.backend,
-                    g.has_subgroups,
-                    g.caps(),
-                    h.opts.scheme,
-                    &g.describe(),
-                ) {
-                    Some(why) => h.gpu_err = Some(why),
-                    None => h.gpu = Some(g),
-                },
+                Ok(g) => {
+                    match adapter_refusal(h.opts.backend, g.caps(), h.opts.scheme, &g.describe()) {
+                        Some(why) => h.gpu_err = Some(why),
+                        None => h.gpu = Some(g),
+                    }
+                }
                 Err(why) => h.gpu_err = Some(why),
             }
         }
@@ -1025,7 +1022,7 @@ mod tests {
     fn a_forced_limb_scheme_the_adapter_lacks_makes_it_unusable_under_auto_and_gpu() {
         let forced = tune::SchemeChoice::Only(LimbScheme::Limb32);
         for backend in [Backend::Auto, Backend::Gpu] {
-            let why = adapter_refusal(backend, true, NO_INT64, forced, "Some GPU").unwrap();
+            let why = adapter_refusal(backend, NO_INT64, forced, "Some GPU").unwrap();
             assert!(
                 why.starts_with("Some GPU:") && why.contains("32-bit") && why.contains("int64"),
                 "{why}"
@@ -1037,21 +1034,25 @@ mod tests {
     fn an_adapter_is_refused_only_for_what_the_choice_and_backend_need() {
         use tune::SchemeChoice::{Auto, Only};
         // Without 64-bit integers: fine unless 32-bit limbs are forced.
+        assert_eq!(adapter_refusal(Backend::Auto, NO_INT64, Auto, "g"), None);
         assert_eq!(
-            adapter_refusal(Backend::Auto, true, NO_INT64, Auto, "g"),
+            adapter_refusal(Backend::Gpu, NO_INT64, Only(LimbScheme::Limb13), "g"),
             None
         );
-        assert_eq!(
-            adapter_refusal(Backend::Gpu, true, NO_INT64, Only(LimbScheme::Limb13), "g"),
-            None
-        );
-        // Without subgroups: `Auto` falls back to the CPU, `Gpu` accepts any adapter (as before).
-        let why = adapter_refusal(Backend::Auto, false, Caps::BROWSER, Auto, "g").unwrap();
+        // Without subgroups: `Auto` keeps the CPU, `Gpu` runs the one-lane 13-bit kernels, and the
+        // 32-bit kernels, which are all cooperative, are refused.
+        let none = Caps::default();
+        let why = adapter_refusal(Backend::Auto, none, Auto, "g").unwrap();
         assert_eq!(why, "g lacks subgroup support");
-        assert_eq!(
-            adapter_refusal(Backend::Gpu, false, Caps::BROWSER, Auto, "g"),
-            None
-        );
+        for scheme in [Auto, Only(LimbScheme::Limb13)] {
+            assert_eq!(adapter_refusal(Backend::Gpu, none, scheme, "g"), None);
+        }
+        let int64 = Caps {
+            subgroups: false,
+            int64: true,
+        };
+        let why = adapter_refusal(Backend::Gpu, int64, Only(LimbScheme::Limb32), "g").unwrap();
+        assert!(why.contains("32-bit") && why.contains("subgroups"), "{why}");
     }
 
     #[test]

@@ -61,15 +61,12 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    /// The cheap refusals of compiling `cfg` in `mode` on `gpu`, in the order the entry points have
+    /// The cheap refusals of compiling `cfg` on `gpu`, in the order the entry points have
     /// always applied them: the configuration, the adapter's capabilities, subgroups, then health.
-    /// The Fermat ladder always needs subgroups; the other modes only where the configuration does.
-    fn check(gpu: &Gpu, cfg: &KernelConfig, mode: Mode) -> Result<(), String> {
+    fn check(gpu: &Gpu, cfg: &KernelConfig) -> Result<(), String> {
         cfg.validate()?;
         cfg.check_caps(gpu.caps())?;
-        if mode == Mode::Fermat || cfg.needs_subgroups() {
-            gpu.check_subgroups(cfg.tpi)?;
-        }
+        gpu.check_subgroups(cfg.tpi)?;
         gpu.check_health()
     }
 
@@ -78,7 +75,7 @@ impl Kernel {
     /// target). Fails when `cfg` is invalid or the device cannot run it. This always compiles; use
     /// [`Gpu::kernel_async`] to share one compilation.
     pub async fn compile_async(gpu: &Gpu, cfg: KernelConfig, mode: Mode) -> Result<Kernel, String> {
-        Self::check(gpu, &cfg, mode)?;
+        Self::check(gpu, &cfg)?;
         let target = Target::host();
         let source = match mode {
             Mode::Squaring => cfg.try_wgsl_for(target),
@@ -101,7 +98,7 @@ impl Kernel {
         mode: Mode,
         source: String,
     ) -> Result<Kernel, String> {
-        Self::check(gpu, &cfg, mode)?;
+        Self::check(gpu, &cfg)?;
         Self::compile_source(gpu, cfg, mode, source).await
     }
 
@@ -283,7 +280,7 @@ impl Gpu {
     /// Kernels from [`Kernel::compile_async`] are not shared, and neither are kernels built from a
     /// caller's own source.
     pub async fn kernel_async(&self, cfg: KernelConfig, mode: Mode) -> Result<Kernel, String> {
-        Kernel::check(self, &cfg, mode)?;
+        Kernel::check(self, &cfg)?;
         if let Some(kernel) = self.kernels.get(cfg, mode) {
             return Ok(kernel);
         }

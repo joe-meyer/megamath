@@ -110,15 +110,8 @@ fn tpi32_unrolled_other_workgroup_sizes_match_oracle() {
 
 /// Configuration validation needs no GPU.
 #[test]
-fn unrolled_validation_rejects_tpi1_and_accepts_cooperative_widths() {
-    assert!(
-        KernelConfig::new(1, 64, Variant::Unrolled)
-            .validate()
-            .is_err(),
-        "unrolled with tpi 1 must be rejected"
-    );
-    assert!(KernelConfig::new(1, 64, Variant::Rolled).validate().is_ok());
-    for tpi in [4, 8, 16, 32] {
+fn validation_accepts_one_lane_and_the_cooperative_widths() {
+    for tpi in [1, 4, 8, 16, 32] {
         for variant in [Variant::Rolled, Variant::Unrolled] {
             let cfg = KernelConfig::new(tpi, 64, variant);
             assert!(

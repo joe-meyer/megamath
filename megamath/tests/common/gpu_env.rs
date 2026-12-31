@@ -33,6 +33,15 @@ pub fn selector() -> AdapterSelector {
         backend: std::env::var("MEGAMATH_BACKEND").ok(),
         index: None,
         instance_backends: instance_backends(),
+        ..AdapterSelector::default()
+    }
+}
+
+/// [`selector`] with the adapter's subgroups hidden: what an adapter without them looks like.
+pub fn selector_without_subgroups() -> AdapterSelector {
+    AdapterSelector {
+        hide_subgroups: true,
+        ..selector()
     }
 }
 
@@ -47,7 +56,12 @@ pub fn poll_timeout() -> Option<Duration> {
 
 /// Opens the device the environment selects, with the environment's poll timeout.
 pub fn open() -> Result<Gpu, String> {
-    let mut gpu = Gpu::open(&selector())?;
+    open_with(&selector())
+}
+
+/// Opens the device `selector` names, with the environment's poll timeout.
+pub fn open_with(selector: &AdapterSelector) -> Result<Gpu, String> {
+    let mut gpu = Gpu::open(selector)?;
     if let Some(timeout) = poll_timeout() {
         gpu.set_poll_timeout(timeout);
     }

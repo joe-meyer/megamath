@@ -1,7 +1,8 @@
 //! Helpers shared by the GPU-dependent integration tests.
 //!
-//! The engine's GPU backend needs an adapter *and* subgroup support: the tuned
-//! kernels cooperate through subgroup shuffles. A machine with no adapter (a CI
+//! These tests need an adapter *and* subgroup support: without subgroups
+//! `Backend::Auto` keeps the CPU (megamath's `one_lane` tests cover the kernels for
+//! such an adapter). A machine with no adapter (a CI
 //! runner), or with only a software adapter that lacks subgroups (for example
 //! Windows' Basic Render Driver), cannot run those tests. They are strict by
 //! default and fail; `MEGAMATH_ALLOW_SKIP=1` turns that into a loud skip.
@@ -21,7 +22,7 @@ pub fn allow_skip() -> bool {
 pub fn usable_gpu() -> bool {
     match megamath_cli::env::open_gpu() {
         Ok(g) if g.has_subgroups => true,
-        Ok(_) => skip("the adapter lacks subgroup support, so no tuned kernel can run"),
+        Ok(_) => skip("the adapter lacks subgroup support, so `auto` keeps the CPU"),
         Err(e) => skip(&format!("no adapter: {e}")),
     }
 }
