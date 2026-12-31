@@ -106,7 +106,7 @@ fn one_lane_exists_for_13_bit_fused_squaring_only() {
 fn check_chain(gpu: &Gpu, limbs: u32, wg: u32, squarings: u32) {
     let cfg = KernelConfig::new(1, wg, Variant::Unrolled).with_limbs(limbs);
     let bits = 13 * limbs - 3;
-    let mut values = Batch::random_values(67, bits, 9);
+    let mut values = random_values(67, bits, 9);
     for n in [all_ones(bits), sparse(bits)] {
         values.push((n.clone(), &n - 1u32));
     }

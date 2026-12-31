@@ -19,6 +19,7 @@ mod gpu_env;
 use megamath::executor::gpu::{Batch, Gpu, run_async};
 use megamath::kernel::{KernelConfig, Packing, Squaring, Variant, parse_squaring};
 use megamath::scheme::LimbScheme;
+use megamath_support::random_values;
 use num_bigint::BigUint;
 
 const BUDGET: f64 = 0.4;
@@ -186,7 +187,7 @@ fn main() {
     );
     println!("bits {bits}, instances {count}, runs {runs}");
     println!();
-    let values = Batch::random_values(count, bits, 0xc00b_0000 + u64::from(bits));
+    let values = random_values(count, bits, 0xc00b_0000 + u64::from(bits));
     let mut failures = 0u32;
     // (shape, tpi, best wg, median slope)
     let mut best: Vec<(Shape, u32, u32, f64)> = Vec::new();

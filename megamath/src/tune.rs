@@ -11,6 +11,7 @@ use crate::executor::gpu::{Batch, Gpu, Mode};
 use crate::kernel::{KernelConfig, MIN_LIMBS, Packing, Squaring, Target, Variant};
 use crate::observe::{Event, Observer, Silent};
 use crate::primality::Fermat;
+use crate::reference::random_values;
 use crate::scheme::{Caps, LimbScheme};
 use crate::validate::{self, KnownAnswers};
 use std::collections::HashMap;
@@ -163,7 +164,7 @@ fn no_candidates_reason(gpu: &Gpu, bits: u32, choice: SchemeChoice) -> String {
             return e;
         }
         let probe = KernelConfig::for_bits_scheme(scheme, bits, TPIS[0], WGS[0], Variant::Unrolled);
-        if let Err(e) = probe.check_caps(gpu.caps()) {
+        if let Err(e) = probe.check_caps(gpu.caps()).and_then(|()| probe.validate()) {
             return e;
         }
     }
@@ -213,7 +214,7 @@ pub async fn measure(gpu: &Gpu, cfg: KernelConfig) -> Result<f64, String> {
         MEASURE_INSTANCES.div_ceil(per_group) * per_group
     };
     let max_work: u64 = if on_cpu { 1 << 18 } else { 1 << 26 };
-    let values = Batch::random_values(count, cfg.r_bits() - 3, 0x5EED_0002);
+    let values = random_values(count, cfg.r_bits() - 3, 0x5EED_0002);
     let batch = Batch::from_values_cfg(&values, &cfg);
 
     let mut squarings = if cfg.needs_subgroups() { 8u32 } else { 1 };
@@ -647,7 +648,7 @@ pub async fn autotune(
         let outcome = if passed_recently(gpu, &cfg, cache) {
             Ok(())
         } else {
-            let outcome = validate::self_test(gpu, cfg, bits).await;
+            let outcome = validate::check(gpu, cfg, bits).await;
             match &outcome {
                 Ok(()) => remember_pass(gpu, &cfg, cache),
                 Err(_) => withdraw_pass(gpu, &cfg, cache),
@@ -662,7 +663,7 @@ pub async fn autotune(
                     from_cache: true,
                 });
             }
-            Err(e) if gpu.check_health().is_err() => return Err(e),
+            Err(e) if gpu.check_health().is_err() => return Err(validate::named(&cfg, e)),
             Err(e) => observer.event(&Event::CachedFailed {
                 cfg: &cfg,
                 reason: &e,

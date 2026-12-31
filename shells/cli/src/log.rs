@@ -117,6 +117,22 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_cache_entry_names_its_configuration_once() {
+        use megamath::kernel::{KernelConfig, Variant};
+        let cfg = KernelConfig::new(8, 64, Variant::Unrolled);
+        let got = line(&Event::CachedFailed {
+            cfg: &cfg,
+            reason: "squaring instance 3: wrong value",
+        });
+        assert_eq!(
+            got,
+            format!(
+                "cached {cfg:?} failed its self-test (squaring instance 3: wrong value); retuning"
+            )
+        );
+    }
+
+    #[test]
     fn disagreement_lines_say_what_each_side_said() {
         let disagree = |gpu, cpu| line(&Event::Disagreement { bits: 33, gpu, cpu });
         assert_eq!(

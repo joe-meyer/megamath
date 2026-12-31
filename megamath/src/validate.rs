@@ -9,7 +9,7 @@ use crate::executor::cpu;
 use crate::executor::gpu::runner::Runner;
 use crate::executor::gpu::{Batch, Gpu, Mode};
 use crate::kernel::KernelConfig;
-use crate::reference::{XorShift64, fermat_base2, random_odd_modulus};
+use crate::reference::{XorShift64, fermat_base2, random_odd_modulus, random_values};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
@@ -138,11 +138,14 @@ impl KnownAnswers {
 /// Errors start with the configuration (`{cfg:?}: ...`). Builds the [`KnownAnswers`] for `bits`;
 /// use [`self_test_with`] to self-test several configurations at one length.
 pub async fn self_test(gpu: &Gpu, cfg: KernelConfig, bits: u32) -> Result<(), String> {
-    precheck(gpu, &cfg, bits).map_err(|e| named(&cfg, e))?;
-    let answers = KnownAnswers::for_bits(bits).map_err(|e| named(&cfg, e))?;
-    run_checks(gpu, cfg, &answers)
-        .await
-        .map_err(|e| named(&cfg, e))
+    check(gpu, cfg, bits).await.map_err(|e| named(&cfg, e))
+}
+
+/// [`self_test`] whose errors do not start with the configuration, for a caller that reports the
+/// configuration itself.
+pub(crate) async fn check(gpu: &Gpu, cfg: KernelConfig, bits: u32) -> Result<(), String> {
+    precheck(gpu, &cfg, bits)?;
+    run_checks(gpu, cfg, &KnownAnswers::for_bits(bits)?).await
 }
 
 /// [`self_test`] with known answers built by the caller.
@@ -151,13 +154,15 @@ pub async fn self_test_with(
     cfg: KernelConfig,
     answers: &KnownAnswers,
 ) -> Result<(), String> {
-    precheck(gpu, &cfg, answers.bits).map_err(|e| named(&cfg, e))?;
-    run_checks(gpu, cfg, answers)
-        .await
-        .map_err(|e| named(&cfg, e))
+    let checked = async {
+        precheck(gpu, &cfg, answers.bits)?;
+        run_checks(gpu, cfg, answers).await
+    };
+    checked.await.map_err(|e| named(&cfg, e))
 }
 
-fn named(cfg: &KernelConfig, e: String) -> String {
+/// `e` with the configuration it is about in front.
+pub(crate) fn named(cfg: &KernelConfig, e: String) -> String {
     format!("{cfg:?}: {e}")
 }
 
@@ -183,7 +188,7 @@ async fn run_checks(gpu: &Gpu, cfg: KernelConfig, answers: &KnownAnswers) -> Res
 
     // (a) squaring mode: R > 4n moduli, plus the all-ones modulus.
     let bits_sq = cfg.r_bits() - 3;
-    let mut values = Batch::random_values(24, bits_sq, 0x5EED_0001);
+    let mut values = random_values(24, bits_sq, 0x5EED_0001);
     let all_ones = (BigUint::one() << bits_sq) - 1u32;
     values.push((all_ones.clone(), &all_ones - 1u32));
     let squarings = 3;

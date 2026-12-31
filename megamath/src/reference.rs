@@ -48,6 +48,18 @@ pub(crate) fn random_below(rng: &mut XorShift64, n: &BigUint) -> BigUint {
     random_bits(rng, n.bits() as u32 + 64) % n
 }
 
+/// `count` random (odd modulus of exactly `bits` bits, x below the modulus) pairs.
+pub(crate) fn random_values(count: u32, bits: u32, seed: u64) -> Vec<(BigUint, BigUint)> {
+    let mut rng = XorShift64::new(seed);
+    (0..count)
+        .map(|_| {
+            let n = random_odd_modulus(&mut rng, bits);
+            let x = random_below(&mut rng, &n);
+            (n, x)
+        })
+        .collect()
+}
+
 /// n^-1 mod 2^bits for odd n (Newton / Hensel lifting).
 pub(crate) fn inv_mod_pow2(n: &BigUint, bits: u32) -> BigUint {
     assert!(n.bit(0), "modulus must be odd");
@@ -98,4 +110,27 @@ pub(crate) fn fermat_base2(n: &BigUint) -> bool {
         return false;
     }
     two.modpow(&(n - 1u32), n).is_one()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The library's pairs and the test crate's are two copies by design; the tuner and the self-test
+    /// must keep drawing the same inputs as the suites (see `tests/reference_matches_support.rs`).
+    #[test]
+    fn random_values_are_the_test_crates() {
+        for (count, bits, seed) in [
+            (0u32, 64u32, 1u64),
+            (5, 64, 0x5EED_0001),
+            (24, 1019, 0x5EED_0002),
+            (3, 2077, 7),
+        ] {
+            assert_eq!(
+                random_values(count, bits, seed),
+                megamath_support::random_values(count, bits, seed),
+                "{count} of {bits} bits, seed {seed}"
+            );
+        }
+    }
 }

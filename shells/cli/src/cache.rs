@@ -1,7 +1,7 @@
 //! The tuning cache as a file, and where that file lives. The tuner itself is
 //! `megamath::tune`; this is the shell's side of its `Cache` seam (files and environment).
 
-use megamath::tune::Cache;
+use megamath::tune::{Cache, parse_value_shape};
 use std::path::{Path, PathBuf};
 
 /// A [`Cache`] in one text file of `key|value` lines. Several processes can share it (see
@@ -24,12 +24,19 @@ impl FileCache {
 }
 
 impl Cache for FileCache {
-    /// The value of the first line that starts with `key|`; a missing or unreadable file is a miss.
+    /// The value of the first line that starts with `key|` and holds a tuning result, else of the first
+    /// line that starts with `key|`; a missing or unreadable file is a miss. `store` leaves one line a
+    /// key, but a file edited or merged by hand can have several, and a damaged one must not hide a
+    /// good one after it.
     fn lookup(&self, key: &str) -> Option<String> {
         let prefix = format!("{key}|");
-        read_cache(&self.path)
-            .into_iter()
-            .find_map(|l| l.strip_prefix(&prefix).map(str::to_string))
+        let lines = read_cache(&self.path);
+        let mut values = lines.iter().filter_map(|l| l.strip_prefix(&prefix));
+        let first = values.clone().next();
+        values
+            .find(|v| parse_value_shape(v).is_some())
+            .or(first)
+            .map(str::to_string)
     }
 
     fn store(&self, key: &str, value: &str) {

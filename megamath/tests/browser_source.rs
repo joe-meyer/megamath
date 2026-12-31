@@ -5,8 +5,11 @@ const PRELUDE: &str = "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\
 #[test]
 fn browser_source_is_native_source_plus_the_two_directives() {
     for variant in [Variant::Unrolled, Variant::Rolled] {
-        for tpi in [4u32, 8, 16, 32] {
-            let cfg = KernelConfig::new(tpi, 64, variant);
+        for (tpi, bits) in [4u32, 8, 16, 32]
+            .into_iter()
+            .flat_map(|tpi| [64u32, 1019, 2029].map(|bits| (tpi, bits)))
+        {
+            let cfg = KernelConfig::for_bits(bits, tpi, 64, variant);
             let native = cfg.wgsl_for(Target::Native);
             let browser = cfg.wgsl_for(Target::Browser);
             assert!(browser.starts_with(PRELUDE), "{cfg:?}");

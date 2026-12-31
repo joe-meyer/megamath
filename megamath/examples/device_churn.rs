@@ -19,6 +19,7 @@ mod gpu_env;
 
 use megamath::executor::gpu::{Batch, Gpu, run_async};
 use megamath::kernel::{KernelConfig, Variant};
+use megamath_support::random_values;
 
 fn make_gpu(vkonly: bool) -> Gpu {
     if !vkonly {
@@ -83,7 +84,7 @@ fn main() {
         rest.iter().any(|a| a == "vkonly"),
     );
     let cfg = KernelConfig::new(tpi, 64, Variant::Unrolled);
-    let batch = Batch::from_values(&Batch::random_values(70, 2029, 7));
+    let batch = Batch::from_values(&random_values(70, 2029, 7));
 
     let cycle = |i: u32, gpu: &Gpu| {
         let r = pollster::block_on(run_async(gpu, cfg, &batch, squarings, 1)).expect("run");

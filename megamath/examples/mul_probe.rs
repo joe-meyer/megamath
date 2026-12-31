@@ -8,11 +8,13 @@
 //! upper bound on squarings/s for each arithmetic design (ops per squaring / measured rate).
 //! These are ceilings from a microbenchmark, not predictions of a finished kernel.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const ITERS: u32 = 1 << 14;
 const THREADS: u32 = 1 << 20;
 const CHAINS: u32 = 8;
+/// The longest one dispatch may take before the probe gives up on the device.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// (name, needs SHADER_INT64, body with `X` replaced by the chain number). `x`N are u32 chain
 /// variables, `a`N are u64 chain variables, `c`/`c64`/`i` are loop-invariant inputs.
@@ -195,7 +197,13 @@ async fn run() {
             }
             let t = Instant::now();
             queue.submit([enc.finish()]);
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            if let Err(e) = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(WAIT_TIMEOUT),
+            }) {
+                eprintln!("{name}: the dispatch did not finish within {WAIT_TIMEOUT:?}: {e}");
+                std::process::exit(1);
+            }
             best = best.min(t.elapsed().as_secs_f64());
         }
         let rate = ops / best / 1e9;

@@ -16,6 +16,7 @@ fn candidate_file_round_trips_as_a_megamath_batch() {
     let raw = std::fs::read(&p).unwrap();
     assert_eq!(&raw[0..8], b"MEGAMATH");
     let batch = megamath::io::Batch::decode(&raw).unwrap();
+    assert_eq!(raw, batch.encode(), "the file is the record, nothing else");
     assert_eq!(batch.numbers(), ns);
     let back = read_candidates(&p).unwrap();
     assert_eq!(back.bits, 2048, "64 limbs of 32 bits hold 2029 bits");
