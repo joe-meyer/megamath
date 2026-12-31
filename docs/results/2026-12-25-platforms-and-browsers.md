@@ -68,6 +68,10 @@ Full workspace suite, `cargo test --workspace --no-fail-fast -- --test-threads=1
 The 22 tests in the command line's `engine.rs` and `devloss.rs` ignore `MEGAMATH_ADAPTER` (fixed in #115) and used the
 default GPU in these runs. On the 780M and llvmpipe they were run again with only that driver visible, and all passed.
 
+On an RX 6700 XT (AMD driver 32.0.21045.16010, Windows 11) single test files ran, not the full suite. Under Vulkan and
+under DX12 with `dxcompiler`, all passed: `hybrid` (#109), `hugemul` (#110), `limb32_wrap` (#111, the 32-bit kernels, so
+`SHADER_INT64` under DX12 too), `mersenne_checkpoint` (#112), `fermat` (#115), `one_lane` (#116) and `runner` (#117).
+
 On the P4000 the `validate` test process died with SIGSEGV after its three tests had passed. 162 further runs of that
 binary ended normally. There is no backtrace, and the cause is unknown.
 
@@ -85,7 +89,7 @@ Metal device is virtual, and subgroups that can be 4 wide rule out every TPI abo
 
 ## Not covered
 
-- Intel GPUs, Apple hardware, any discrete GPU under DX12, and `SHADER_INT64` on Metal and DX12.
+- Intel GPUs, Apple hardware, the full suite on a discrete GPU under Windows, and `SHADER_INT64` on Metal.
 - Safari, Firefox and Chrome on Windows and macOS, and any phone or tablet.
 - A browser's watchdog on long dispatches, and memory limits at large batches.
 - How a web front end would verify results from untrusted volunteers.
