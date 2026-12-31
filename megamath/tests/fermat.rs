@@ -498,3 +498,29 @@ fn a_chunk_prepared_without_a_device_runs_to_the_same_verdicts() {
         []
     );
 }
+
+/// The largest capacity a caller can ask for is clamped to 128 MiB a buffer, whatever the device's own
+/// limits (gigabytes on many adapters), and the runner still answers.
+#[test]
+fn a_huge_capacity_is_clamped_to_a_fixed_buffer_size() {
+    let Some(gpu) = open() else { return };
+    let shape = shapes()[0];
+    if !supports(&gpu, shape, 8) {
+        return;
+    }
+    let bits = 2029;
+    let cfg = shape_cfg(shape, bits, 8, 64, Variant::Unrolled);
+    let mut runner =
+        pollster::block_on(Runner::new_async(&gpu, cfg, bits, u32::MAX)).expect("runner");
+    let bytes = u64::from(runner.capacity()) * u64::from(cfg.limbs) * 4;
+    assert!(bytes <= 128 << 20, "{bytes} bytes a buffer");
+    assert!(runner.capacity() > 16_384, "{}", runner.capacity());
+    let ns = mixed(bits, 6, 1, 61);
+    let want: Vec<bool> = ns.iter().map(fermat_base2).collect();
+    let got: Vec<bool> = pollster::block_on(runner.fermat_async(&gpu, &ns))
+        .expect("fermat")
+        .into_iter()
+        .map(Verdict::passes)
+        .collect();
+    assert_eq!(got, want);
+}

@@ -268,17 +268,174 @@ fn a_million_decimal_digits_matches_num_bigint() {
     check(&gpu, &mul, &ones, &ones, "all-ones 1e6 digits");
 }
 
+/// Pieces forced small, so the split runs on every adapter at sizes `num-bigint` checks: balanced and
+/// unbalanced operands, one piece short of a multiple and one past it, and all-ones operands, whose
+/// carries cross every piece boundary. With the residue check on too.
 #[test]
-fn a_product_longer_than_the_device_can_transform_is_refused_with_the_limit() {
-    let Some((gpu, mul)) = open("limit") else {
+fn split_products_match_num_bigint() {
+    let Some((gpu, mul)) = open("split products") else {
         return;
     };
-    let max = HugeMul::max_product_limbs(&gpu);
-    assert!(max.is_power_of_two() && max >= 1 << 20, "{max}");
-    let half = max / 2 + 2;
-    let x = vec![1u32; half];
-    let err = pollster::block_on(mul.mul_limbs_async(&gpu, &x, &x)).unwrap_err();
-    assert!(err.contains(&max.to_string()), "{err}");
+    let mut rng = XorShift64::new(61);
+    let mut mul = mul;
+    for (max, pairs) in [
+        (2usize, vec![(1usize, 2usize), (5, 3)]),
+        (64, vec![(33, 32), (32, 32), (64, 64), (1, 200), (100, 97)]),
+        (
+            1000,
+            vec![(256, 256), (256, 257), (511, 513), (2000, 3), (1300, 700)],
+        ),
+        (4096, vec![(2048, 2049), (10_000, 9_000), (300, 20_000)]),
+        (1 << 16, vec![(100_000, 70_001), (32_769, 32_769)]),
+    ] {
+        for check_on in [false, true] {
+            mul = mul.with_max_piece_limbs(max).with_check(check_on);
+            assert_eq!(mul.max_piece_limbs(&gpu), 1 << max.ilog2());
+            for &(la, lb) in &pairs {
+                for kind in 0..6 {
+                    let (a, b) = (operand(&mut rng, la, kind), operand(&mut rng, lb, kind + 1));
+                    check(&gpu, &mul, &a, &b, &format!("split at {max}, kind {kind}"));
+                }
+                let (a, b) = (vec![u32::MAX; la], vec![u32::MAX; lb]);
+                check(&gpu, &mul, &a, &b, &format!("split at {max}, all ones"));
+            }
+        }
+    }
+}
+
+/// The emulated form splits as the native one does.
+#[test]
+fn emulated_split_products_match_num_bigint() {
+    let Some(gpu) = common::open_gpu_caps("emulated split products", Caps::default()) else {
+        return;
+    };
+    let mul = pollster::block_on(HugeMul::new_in_async(&gpu, Int64Mode::Emulated))
+        .expect("compile the emulated stages")
+        .with_max_piece_limbs(4096);
+    let mut rng = XorShift64::new(62);
+    for kind in 0..6 {
+        let a = operand(&mut rng, 9_000, kind);
+        let b = operand(&mut rng, 5_000, kind + 1);
+        check(&gpu, &mul, &a, &b, &format!("emulated, kind {kind}"));
+    }
+}
+
+/// A device that refuses the memory for a transform gets shorter ones, for that product only, and the
+/// product is right; one that refuses down to the shortest transform tried is an error, and the
+/// multiply still works afterwards. The first product takes 2^18 points, so two refusals leave 2^16, the
+/// shortest tried; the second is too small to retry at all.
+#[test]
+fn a_refused_allocation_splits_the_product_and_retries() {
+    let Some((gpu, mul)) = open("refused allocations") else {
+        return;
+    };
+    let mut rng = XorShift64::new(63);
+    let (a, b) = (operand(&mut rng, 150_000, 4), operand(&mut rng, 100_000, 0));
+    for refusals in 0..=2 {
+        mul.refuse_next_allocations(refusals);
+        check(&gpu, &mul, &a, &b, &format!("{refusals} refusals"));
+    }
+    mul.refuse_next_allocations(3);
+    let err = pollster::block_on(mul.mul_limbs_async(&gpu, &a, &b)).unwrap_err();
+    assert!(err.contains("65536 points refused"), "{err}");
+    check(&gpu, &mul, &a, &b, "after an error");
+    let (a, b) = (operand(&mut rng, 3000, 4), operand(&mut rng, 2000, 4));
+    mul.refuse_next_allocations(1);
+    let err = pollster::block_on(mul.mul_limbs_async(&gpu, &a, &b)).unwrap_err();
+    assert!(err.contains("8192 points refused"), "{err}");
+    check(&gpu, &mul, &a, &b, "after a small product's error");
+}
+
+/// The residue check covers a split product's pieces.
+#[test]
+fn a_corrupted_piece_is_caught() {
+    let Some((gpu, mul)) = open("corrupted piece") else {
+        return;
+    };
+    let mul = mul.with_max_piece_limbs(1024);
+    let mut rng = XorShift64::new(64);
+    let (a, b) = (operand(&mut rng, 1500, 4), operand(&mut rng, 1200, 4));
+    let want = expected(&a, &b);
+    mul.corrupt_next_product();
+    let wrong = pollster::block_on(mul.mul_limbs_async(&gpu, &a, &b)).expect("unchecked");
+    assert_ne!(wrong, want, "the hook corrupts a piece");
+    let mul = mul.with_check(true);
+    mul.corrupt_next_product();
+    let err = pollster::block_on(mul.mul_limbs_async(&gpu, &a, &b)).unwrap_err();
+    assert!(err.contains("residue check"), "{err}");
+    check(&gpu, &mul, &a, &b, "after a caught corruption");
+}
+
+/// Above the length of one transform the automatic choice stays on the GPU: the corruption hook, which
+/// only a GPU product consumes, shows in its answer.
+#[test]
+fn the_automatic_choice_splits_a_long_product_on_the_gpu() {
+    use megamath::arith::hugeint::{HugeInt, Thresholds};
+    let Some((gpu, mul)) = open("automatic split") else {
+        return;
+    };
+    let mul = mul.with_max_piece_limbs(1 << 14);
+    let mut rng = XorShift64::new(65);
+    let thresholds = Thresholds::default();
+    let (x, y) = (
+        operand(&mut rng, thresholds.gpu, 4),
+        operand(&mut rng, 3 * thresholds.gpu, 4),
+    );
+    let auto = |mul: &HugeMul| {
+        pollster::block_on(mul.mul_auto_async(&gpu, x.as_slice(), y.as_slice(), &thresholds))
+    };
+    let want = HugeInt::from_limbs(expected(&x, &y));
+    assert_eq!(auto(&mul).unwrap(), want);
+    let mul = mul.with_check(true);
+    mul.corrupt_next_product();
+    let err = auto(&mul).unwrap_err();
+    assert!(err.contains("residue check"), "{err}");
+}
+
+/// `Gpu::open` asks for the adapter's own buffer limits and no more, a binding never exceeds a buffer,
+/// and a device with WebGPU's defaults (`Gpu::from_parts`) still multiplies, within its own limits.
+#[test]
+fn the_device_has_the_adapters_buffer_limits() {
+    let Some((gpu, _)) = open("buffer limits") else {
+        return;
+    };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: common::instance_backends_from_env()
+            .unwrap_or(megamath::executor::gpu::DEFAULT_INSTANCE_BACKENDS),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+        .into_iter()
+        .find(|a| a.get_info() == gpu.info)
+        .expect("the open adapter enumerates again");
+    let (offered, got) = (adapter.limits(), gpu.device.limits());
+    eprintln!(
+        "adapter: binding {} bytes, buffer {} bytes; one product: {} limbs",
+        offered.max_storage_buffer_binding_size,
+        offered.max_buffer_size,
+        HugeMul::max_product_limbs(&gpu)
+    );
+    assert_eq!(got.max_buffer_size, offered.max_buffer_size);
+    assert_eq!(
+        got.max_storage_buffer_binding_size,
+        offered
+            .max_storage_buffer_binding_size
+            .min(offered.max_buffer_size)
+    );
+    let words = (got.max_storage_buffer_binding_size / 4).min(ntt::MAX_LEN as u64);
+    assert_eq!(HugeMul::max_product_limbs(&gpu), 1 << words.ilog2());
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: gpu.device.features(),
+        ..Default::default()
+    }))
+    .expect("a device with the default limits");
+    let small = Gpu::from_parts(gpu.info.clone(), gpu.has_subgroups, device, queue);
+    assert_eq!(HugeMul::max_product_limbs(&small), 1 << 25);
+    let mul = pollster::block_on(HugeMul::new_async(&small)).expect("compile the stages");
+    let mut rng = XorShift64::new(66);
+    let (a, b) = (operand(&mut rng, 5000, 4), operand(&mut rng, 4000, 4));
+    check(&small, &mul, &a, &b, "default limits");
 }
 
 #[test]
@@ -347,8 +504,8 @@ fn residues_agree(x: &[u32], y: &[u32], product: &[u32], what: &str) {
 /// A wrong product would have to agree with the right one modulo all five, which a faulty carry or
 /// reconstruction does not do by accident. Cases: random operands of 1e8 decimal digits (10,381,026
 /// limbs); all-ones operands of that size (the longest carry chains); all-ones operands of 2^24 limbs,
-/// the largest the 128 MiB binding admits, whose coefficients reach 2^88 (the three primes' product
-/// is about 2^90.47).
+/// the largest one transform takes with a 128 MiB binding, whose coefficients reach 2^88 (the three
+/// primes' product is about 2^90.47).
 ///
 /// Run: `cargo test -p megamath --test hugemul --release -- --ignored --nocapture --test-threads=1`
 #[test]
@@ -392,13 +549,14 @@ fn padded(x: &[u32], width: usize) -> Vec<u32> {
 ///   products are separate GPU multiplies of different operands, so a fault in the transform, the
 ///   reconstruction or the carries would have to cancel across all four to pass.
 ///
-/// Sizes: 1e8 decimal digits (10,381,026 limbs) and the largest the device admits (`n` limbs each
-/// with `2 n` a power of two at most the product limit, so the all-ones case; for the identity two
-/// limbs fewer, since `a + b` has a limb more and its square must fit as well).
+/// Sizes: 1e8 decimal digits (10,381,026 limbs); the largest one transform takes (`n` limbs each with
+/// `2 n` the product limit, so the all-ones case, with coefficients near 2^89 at 2^26 points; for the
+/// identity two limbs fewer, since `a + b` has a limb more and its square must fit as well); and two
+/// sizes past it that are split, into two products and into four or six.
 ///
 /// Run: `cargo test -p megamath --test hugemul --release -- --ignored --nocapture --test-threads=1`
 #[test]
-#[ignore = "manual: allocates about 1 GiB of device memory (more on a device with larger bindings) and takes seconds"]
+#[ignore = "manual: allocates about 2 GiB of device memory and several GiB of the host's, and takes seconds"]
 fn the_largest_products_are_exact() {
     let Some((gpu, mul)) = open("largest exact") else {
         return;
@@ -410,7 +568,7 @@ fn the_largest_products_are_exact() {
     );
     let mut rng = XorShift64::new(55);
 
-    for n in [10_381_026, max / 2] {
+    for n in [10_381_026, max / 2, max / 2 + 1_000_003, max] {
         let ones = vec![u32::MAX; n];
         let started = std::time::Instant::now();
         let product = pollster::block_on(mul.mul_limbs_async(&gpu, &ones, &ones)).expect("ones");
@@ -428,7 +586,7 @@ fn the_largest_products_are_exact() {
         );
     }
 
-    for n in [10_381_026, max / 2 - 2] {
+    for n in [10_381_026, max / 2 - 2, max / 2 + 1_000_003, max] {
         let (a, b) = (operand(&mut rng, n, 4), operand(&mut rng, n, 4));
         let width = 2 * n + 2;
         let sum = padded(
@@ -459,6 +617,52 @@ fn the_largest_products_are_exact() {
             "(a+b)^2 differs from a^2 + 2ab + b^2 at limb {at:?} ({n} limbs)"
         );
     }
+}
+
+/// A device whose memory really is full: buffers fill it until it refuses one, a few are given back, and
+/// a product that needs more than those is split until it fits, instead of failing.
+///
+/// Run: `cargo test -p megamath --test hugemul --release -- --ignored --nocapture --test-threads=1 full_device`
+#[test]
+#[ignore = "manual: fills the device's memory"]
+fn a_product_on_a_full_device_is_split() {
+    const FILLER: u64 = 128 << 20;
+    let Some((gpu, mul)) = open("full device") else {
+        return;
+    };
+    let refused = |scope: wgpu::ErrorScopeGuard| pollster::block_on(scope.pop()).is_some();
+    let mut fillers = Vec::new();
+    while fillers.len() < 1024 {
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("filler"),
+            size: FILLER,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        if refused(scope) {
+            break;
+        }
+        fillers.push(buffer);
+    }
+    eprintln!(
+        "the device took {} MiB",
+        (fillers.len() as u64 * FILLER) >> 20
+    );
+    fillers.truncate(fillers.len().saturating_sub(4));
+    let n = 10_381_026;
+    let ones = vec![u32::MAX; n];
+    let started = std::time::Instant::now();
+    let product = pollster::block_on(mul.mul_limbs_async(&gpu, &ones, &ones)).expect("split");
+    eprintln!(
+        "all ones, {n} limbs each: {:.3} s",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(product[0], 1);
+    assert!(product[1..n].iter().all(|&l| l == 0));
+    assert_eq!(product[n], 0xFFFF_FFFE);
+    assert!(product[n + 1..].iter().all(|&l| l == u32::MAX));
+    drop(fillers);
 }
 
 /// The CPU ladder past the largest single transform: operands of 2^25 + 1 limbs (about 3.2e8 decimal
