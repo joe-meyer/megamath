@@ -10,18 +10,21 @@
 </style>
 </head>
 <body>
-<h3>megamath Rust engine on WebGPU</h3>
+<h3>megamath Rust engine on WebGPU and on the CPU</h3>
 <p>Runs the Rust Fermat runner (<code>megamath</code>, compiled to wasm by <code>megamath-wasm</code>) on this browser's
-WebGPU and checks every verdict against a BigInt <code>2^(n-1) mod n == 1</code> oracle. Needs
-<code>pkg/</code>, built as described in tests/browser/README.md. Query: <code>?bits=255,1019,2029</code>,
-<code>&amp;tpi=8</code>, <code>&amp;wg=64</code>, <code>&amp;count=24</code> (candidates per size),
-<code>&amp;gec=1</code> (run with the Gerbicz error check: every verdict must still equal the oracle and no candidate may
-raise an alarm), <code>&amp;squaring=symmetric</code> or <code>symmetric-pairs</code> (the symmetric squaring kernel, with
-one limb or two packed limbs per register, instead of the fused one).
+WebGPU, and the library's CPU Fermat test (the same wasm, plain and with the Gerbicz error check, on this page's thread),
+and checks every verdict of both against a BigInt <code>2^(n-1) mod n == 1</code> oracle. The CPU also gets small numbers
+and numbers at the edges of its 64-bit limbs. Without WebGPU the CPU part still runs, and the page reports the GPU part as
+not run, never as passed. Needs <code>pkg/</code>, built as described in tests/browser/README.md. Query:
+<code>?bits=255,1019,2029</code>, <code>&amp;count=24</code> (candidates per size), and for the GPU
+<code>&amp;tpi=8</code>, <code>&amp;wg=64</code>, <code>&amp;gec=1</code> (run with the Gerbicz error check: every verdict
+must still equal the oracle and no candidate may raise an alarm), <code>&amp;squaring=symmetric</code> or
+<code>symmetric-pairs</code> (the symmetric squaring kernel, with one limb or two packed limbs per register, instead of the
+fused one).
 Results are also in <code>window.__rust</code>.</p>
 <pre id="out">starting...</pre>
 <script type="module">
-import init, { Engine } from "./pkg/megamath_wasm.js";
+import init, { Engine, cpu_fermat_hex, cpu_fermat_checked_hex } from "./pkg/megamath_wasm.js";
 
 const out = document.getElementById("out");
 const lines = [];
@@ -31,7 +34,11 @@ const bitList = (q.get("bits") || "255,1019,2029").split(",").map(Number);
 const tpi = Number(q.get("tpi") || 8), wg = Number(q.get("wg") || 64), count = Number(q.get("count") || 24);
 const gec = q.get("gec") === "1";
 const squaring = q.get("squaring") || "fused";
-window.__rust = { done: false, ok: false, adapter: null, runs: [], error: null };
+window.__rust = {
+  done: false, ok: false, adapter: null, runs: [], error: null,
+  gpu: { ran: false, ok: false, error: null },
+  cpu: { ran: false, ok: false, error: null, runs: [] },
+};
 
 // ---- BigInt helpers (the oracle side; nothing here is shared with the Rust code) ----
 function rnd(bits) {
@@ -46,7 +53,7 @@ function modPow2(n) { // 2^(n-1) mod n, left to right
   for (let i = e.toString(2).length - 1; i >= 0; i--) { x = (x * x) % n; if ((e >> BigInt(i)) & 1n) x = (x << 1n) % n; }
   return x;
 }
-const fermat = (n) => modPow2(n) === 1n;
+const fermat = (n) => n === 2n || (n > 2n && modPow2(n) === 1n);
 const SMALL = (() => { const p = []; for (let i = 3; i < 1000; i += 2) if (p.every((q) => i % q)) p.push(i); return p; })();
 function randomPrp(bits) {
   for (;;) {
@@ -56,38 +63,139 @@ function randomPrp(bits) {
   }
 }
 
-try {
-  if (!navigator.gpu) throw new Error("this browser has no WebGPU (navigator.gpu is undefined)");
-  await init();
-  const engine = await Engine.open();
-  window.__rust.adapter = engine.describe();
-  log("adapter: " + window.__rust.adapter);
-  log(`kernel: 13-bit limbs, ${squaring} squaring, tpi ${tpi}, workgroup ${wg}${gec ? ", Gerbicz check on" : ""}`);
-  let allOk = true;
-  for (const bits of bitList) {
-    const nPrp = Math.max(2, Math.floor(count / 6));
-    const ns = [];
-    for (let i = 0; i < count - nPrp - 1; i++) ns.push(oddMod(bits));
-    for (let i = 0; i < nPrp; i++) ns.push(randomPrp(bits));
-    ns.push((1n << BigInt(bits)) - 1n); // all ones
-    const want = ns.map((n) => (fermat(n) ? 1 : 0));
-    const t0 = performance.now();
-    const run_fn = gec ? engine.fermat_checked_hex.bind(engine) : engine.fermat_hex.bind(engine);
-    const got = Array.from(await run_fn(bits, ns.map((n) => n.toString(16)), tpi, wg, squaring));
-    const ms = performance.now() - t0;
-    const bad = got.map((g, i) => (g === want[i] ? -1 : i)).filter((i) => i >= 0);
-    const alarms = got.filter((g) => g === 2).length;
-    const run = { bits, candidates: ns.length, primes: want.reduce((a, b) => a + b, 0), mismatches: bad.length, alarms, gec, squaring, ms: Math.round(ms) };
-    window.__rust.runs.push(run);
-    log(`${bits} bits: ${ns.length} candidates (${run.primes} PRP), ${bad.length} mismatches${gec ? `, ${alarms} alarms` : ""}, ${run.ms} ms (includes shader compile)`);
-    if (bad.length || run.primes < 2) allOk = false;
+// ---- CPU: the numbers where its 64-bit-limb arithmetic has edges ----
+const SMALL_LIMIT = 4096;
+function limbEdges() {
+  const ns = [];
+  for (const k of [32, 40, 41, 42, 63, 64, 65, 80, 81, 82, 127, 128, 129, 192, 256, 512, 1024]) {
+    const b = 1n << BigInt(k);
+    for (let d = 1n; d < 32n; d += 2n) ns.push(b - d, b + d);
+    ns.push(randomPrp(k));
   }
-  window.__rust.ok = allOk;
-  log(allOk ? "PASS: every verdict equals the BigInt oracle" : "FAIL");
-} catch (e) {
-  window.__rust.error = String(e && e.message || e);
-  log("ERROR: " + window.__rust.error);
+  const special = [0n, 1n, 1n << 63n, (1n << 64n) - 2n, (1n << 64n) - 1n];
+  for (let limbs = 1; limbs <= 32; limbs++) {
+    for (let i = 0; i < 4; i++) {
+      let n = 0n;
+      for (let j = 0; j < limbs; j++) {
+        const pick = Math.floor(Math.random() * (special.length + 1));
+        n = (n << 64n) | (pick < special.length ? special[pick] : rnd(64));
+      }
+      ns.push(n | 1n);
+    }
+  }
+  return ns;
 }
+
+const message = (e) => String(e && e.message || e);
+const nextFrame = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function checkCpu(what, ns, want) {
+  const run = { what, candidates: ns.length, primes: want.reduce((a, b) => a + b, 0), mismatches: 0, alarms: 0, first: null };
+  const t0 = performance.now();
+  ns.forEach((n, i) => {
+    const h = n.toString(16), plain = cpu_fermat_hex(h), checked = cpu_fermat_checked_hex(h);
+    if (checked === 2) run.alarms++;
+    if (plain !== want[i] || checked !== want[i]) { run.mismatches++; run.first ??= { n: h, want: want[i], plain, checked }; }
+  });
+  run.ms = Math.round(performance.now() - t0);
+  window.__rust.cpu.runs.push(run);
+  log(`CPU ${what}: ${run.candidates} numbers (${run.primes} pass), plain and checked, ${run.mismatches} mismatches, ${run.alarms} alarms, ${run.ms} ms`);
+  if (run.first) log("  first mismatch: " + JSON.stringify(run.first));
+  return run.mismatches === 0 && run.alarms === 0 && run.primes > 0;
+}
+
+async function checkGpu(engine, bits, ns, want) {
+  const t0 = performance.now();
+  const run_fn = gec ? engine.fermat_checked_hex.bind(engine) : engine.fermat_hex.bind(engine);
+  const got = Array.from(await run_fn(bits, ns.map((n) => n.toString(16)), tpi, wg, squaring));
+  const ms = performance.now() - t0;
+  const bad = want.filter((w, i) => got[i] !== w).length;
+  const alarms = got.filter((g) => g === 2).length;
+  const run = { bits, candidates: ns.length, primes: want.reduce((a, b) => a + b, 0), mismatches: bad, alarms, gec, squaring, ms: Math.round(ms) };
+  window.__rust.runs.push(run);
+  log(`GPU ${bits} bits: ${ns.length} candidates (${run.primes} PRP), ${bad} mismatches${gec ? `, ${alarms} alarms` : ""}, ${run.ms} ms (includes shader compile)`);
+  return got.length === ns.length && bad === 0 && run.primes >= 2;
+}
+
+function candidates(bits) {
+  const nPrp = Math.max(2, Math.floor(count / 6));
+  const ns = [];
+  for (let i = 0; i < count - nPrp - 1; i++) ns.push(oddMod(bits));
+  for (let i = 0; i < nPrp; i++) ns.push(randomPrp(bits));
+  ns.push((1n << BigInt(bits)) - 1n);
+  return ns;
+}
+const oracle = (ns) => ns.map((n) => (fermat(n) ? 1 : 0));
+
+const { gpu, cpu } = window.__rust;
+const failed = (name, part, e) => { part.ok = false; part.error = message(e); log(`${name} ERROR: ${part.error}`); };
+
+function cpuPart(what, ns, want) {
+  if (cpu.error) return;
+  cpu.ran = true;
+  try {
+    if (!checkCpu(what, ns, want)) cpu.ok = false;
+  } catch (e) { failed("CPU", cpu, e); }
+}
+
+async function gpuPart(engine, bits, ns, want) {
+  if (gpu.error) return;
+  gpu.ran = true;
+  try {
+    if (!(await checkGpu(engine, bits, ns, want))) gpu.ok = false;
+  } catch (e) { failed("GPU", gpu, e); }
+}
+
+function refusesMalformed() {
+  const accepted = [];
+  for (const f of [cpu_fermat_hex, cpu_fermat_checked_hex]) {
+    for (const h of ["", "xyz", "-5", "0x1f"]) {
+      try { f(h); accepted.push(`${f.name}("${h}")`); } catch (e) { if (!(message(e).includes("not a hex number"))) throw e; }
+    }
+  }
+  log(`CPU malformed numbers: ${accepted.length ? "ACCEPTED " + accepted.join(", ") : "refused"}`);
+  return accepted.length === 0;
+}
+
+try {
+  await init();
+  let engine = null;
+  try {
+    if (!navigator.gpu) throw new Error("this browser has no WebGPU (navigator.gpu is undefined)");
+    engine = await Engine.open();
+    window.__rust.adapter = engine.describe();
+    log("adapter: " + window.__rust.adapter);
+    log(`kernel: 13-bit limbs, ${squaring} squaring, tpi ${tpi}, workgroup ${wg}${gec ? ", Gerbicz check on" : ""}`);
+    gpu.ok = true;
+  } catch (e) { failed("GPU", gpu, e); }
+
+  cpu.ok = true;
+  try {
+    if (!refusesMalformed()) cpu.ok = false;
+  } catch (e) { failed("CPU", cpu, e); }
+  const small = Array.from({ length: SMALL_LIMIT }, (_, i) => BigInt(i)), edges = limbEdges();
+  cpuPart(`every number below ${SMALL_LIMIT}`, small, oracle(small));
+  await nextFrame();
+  cpuPart("64-bit limb edges", edges, oracle(edges));
+  for (const bits of bitList) {
+    await nextFrame();
+    const ns = candidates(bits), want = oracle(ns);
+    cpuPart(`${bits} bits`, ns, want);
+    await gpuPart(engine, bits, ns, want);
+  }
+} catch (e) {
+  failed("PAGE", window.__rust, e);
+  gpu.ok = cpu.ok = false;
+}
+gpu.ok = gpu.ok && gpu.ran;
+cpu.ok = cpu.ok && cpu.ran;
+window.__rust.error = [window.__rust.error, gpu.error, cpu.error].filter(Boolean).join("; ") || null;
+window.__rust.ok = gpu.ok && cpu.ok;
+const verdict = (part) => (part.ok ? "PASS" : part.ran ? "FAIL" : "NOT RUN");
+log(`GPU: ${verdict(gpu)}; CPU: ${verdict(cpu)}`);
+log(window.__rust.ok ? "PASS: every GPU and CPU verdict equals the BigInt oracle"
+  : cpu.ok && !gpu.ran ? "INCOMPLETE: every CPU verdict equals the BigInt oracle, the GPU was not tested"
+  : "FAIL: see above");
 window.__rust.done = true;
 </script>
 </body>
