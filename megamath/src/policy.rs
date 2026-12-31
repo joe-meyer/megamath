@@ -6,6 +6,10 @@
 //! [`Verdict::Retest`] (a Gerbicz alarm) only with [`Options::gec`], for a candidate whose checked run
 //! (on the GPU or on the CPU) or whose CPU re-check failed the check.
 //!
+//! With [`Options::sieve`] an odd candidate that has a small prime factor is composite by trial division
+//! on the CPU and reaches no backend. This is the one option that changes verdicts: a base-2 pseudoprime
+//! with a small factor (341 = 11 * 31) is a probable prime to the Fermat test and composite to the sieve.
+//!
 //! Device-level GPU failures (a lost device, a GPU wait longer than the poll timeout, an uncaptured
 //! wgpu error; see [`Gpu::check_health`]) are recovered: the device and its runners are dropped, the
 //! device is re-opened and the whole bucket is re-run. After [`Options::device_retries`] re-opens
@@ -16,9 +20,11 @@
 //! Everything it would otherwise print goes to the [`Observer`] it was opened with.
 
 use crate::error::Error;
-use crate::executor::gpu::runner::{DEFAULT_CAPACITY, Runner};
+use crate::executor::cpu::factor_batch;
+use crate::executor::gpu::runner::{DEFAULT_CAPACITY, Runner, capacity_for};
 use crate::executor::gpu::{AdapterSelector, Gpu, is_device_error, same_adapter};
 use crate::kernel::KernelConfig;
+use crate::ntheory::sieve::SmallPrimes;
 use crate::observe::{AlarmSource, Event, Observer};
 use crate::primality::{Fermat, PrimalityTest, Verdict};
 use crate::scheme::Caps;
@@ -33,7 +39,8 @@ use web_time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     /// GPU when one opens and has subgroups, otherwise the CPU. (Without subgroups the GPU runs one
-    /// lane per number, which can be slower than the CPU: only [`Backend::Gpu`] uses it.)
+    /// lane per number, which can be slower than the CPU: only [`Backend::Gpu`] uses it.) Candidates of
+    /// at most [`Options::cpu_max_bits`] bits run on the CPU even then, because it is faster at them.
     Auto,
     /// GPU only: `verdicts` fails if no adapter opens at [`Hybrid::open`]. Buckets still fall back
     /// to the CPU when autotuning or the runner returns an ordinary `Err` (counted in
@@ -43,6 +50,13 @@ pub enum Backend {
     /// CPU only.
     Cpu,
 }
+
+/// The default [`Options::cpu_max_bits`]: one 64-bit word natively. A GPU run has to work out `R mod n`,
+/// `2R mod n` and `-n^-1` for every candidate on the CPU first, and up to one word that costs the CPU
+/// about as much as the whole Fermat test does. On an RTX 4070 Laptop with a 16-thread CPU, the CPU
+/// was faster up to 64 bits and the GPU from 96. A browser page, which has one thread and was not
+/// measured, keeps every length on the GPU.
+pub const DEFAULT_CPU_MAX_BITS: u32 = if cfg!(target_arch = "wasm32") { 0 } else { 64 };
 
 /// What [`Hybrid`] was asked to do.
 #[derive(Clone, Debug)]
@@ -60,10 +74,14 @@ pub struct Options {
     /// probable prime is always re-checked.
     pub verify_rate: u32,
     /// Bit-length buckets with fewer candidates than this run on the CPU (tuning and dispatch
-    /// overhead is not worth it). This is the only size-based reason a bucket skips the GPU: the bit
-    /// length itself does not matter, the GPU is used from 2-bit numbers (n = 3) up. (A failed
-    /// autotune or runner `Err` also sends a bucket to the CPU; see [`Backend::Gpu`].)
+    /// overhead is not worth it). Under [`Backend::Gpu`] this is the only size-based reason a bucket
+    /// skips the GPU, which is then used from 2-bit numbers (n = 3) up; under [`Backend::Auto`] see also
+    /// [`Options::cpu_max_bits`]. (A failed autotune or runner `Err` also sends a bucket to the CPU;
+    /// see [`Backend::Gpu`].)
     pub min_gpu_batch: usize,
+    /// Under [`Backend::Auto`], candidates of at most this many bits run on the CPU whatever the size
+    /// of their bucket (0 = none; [`DEFAULT_CPU_MAX_BITS`] by default). The other backends ignore it.
+    pub cpu_max_bits: u32,
     /// Most candidates per GPU dispatch ([`DEFAULT_CAPACITY`] by default).
     pub capacity: u32,
     /// CPU worker threads, 0 = all cores.
@@ -90,6 +108,15 @@ pub struct Options {
     /// re-check that alarms turns the candidate into an alarm too, since neither computation can then
     /// be trusted. Off by default; with it off nothing changes.
     pub gec: bool,
+    /// Trial-divides every odd candidate by the odd primes up to this bound (at most
+    /// [`SmallPrimes::MAX_BOUND`]) on the CPU first. One with such a factor, other than itself, is
+    /// [`Verdict::Composite`] without a Fermat test and is counted in [`Report::sieved`] only: no GPU
+    /// run, no Gerbicz check (there is no exponentiation to check) and no part in the `verify_rate`
+    /// sampling. Buckets are formed from what is left, so a bucket can fall below `min_gpu_batch` and
+    /// run on the CPU. A base-2 pseudoprime with a small factor, a probable prime without the sieve, is
+    /// composite with it; no other verdict changes. Below 3 there is no odd prime and the sieve is off;
+    /// 0, off, is the default.
+    pub sieve: u32,
     /// Test only: destroy the next N freshly opened devices (the first one and re-opened ones)
     /// right after opening, which makes wgpu report them lost.
     #[cfg(feature = "fault-injection")]
@@ -105,12 +132,14 @@ impl Default for Options {
             scheme: tune::SchemeChoice::Auto,
             verify_rate: 4096,
             min_gpu_batch: 64,
+            cpu_max_bits: DEFAULT_CPU_MAX_BITS,
             capacity: DEFAULT_CAPACITY,
             threads: 0,
             device_retries: 2,
             device_retries_total: 8,
             poll_timeout: None,
             gec: false,
+            sieve: 0,
             #[cfg(feature = "fault-injection")]
             inject_loss_on_open: 0,
         }
@@ -120,6 +149,9 @@ impl Default for Options {
 /// What [`Hybrid`] did, in counts.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// Odd candidates of at least 3 found composite by trial division ([`Options::sieve`]). They are in
+    /// no other count.
+    pub sieved: u64,
     /// Odd candidates of at least 3 tested on the GPU. Degenerate inputs resolved by the verdict
     /// rules (below 2, even, 2) are in neither count. A bucket counts once, when its GPU run
     /// succeeded (a run lost with its device and redone does not count twice).
@@ -140,7 +172,8 @@ pub struct Report {
     pub tune_secs: f64,
     /// Extra self-tests of a retargeted kernel: the tuner self-tests a shape at its class's
     /// representative length, and a shorter length can build a program with fewer limbs (32-bit
-    /// kernels only), which is self-tested once per (limb class, limb count) before it is used.
+    /// kernels only), which is self-tested once per (limb class, limb count) before it is used, unless the
+    /// cache remembers a recent pass.
     pub retarget_self_tests: u64,
     /// Limb classes autotuned (or loaded from the cache): one per distinct `tune::limb_class` among
     /// the GPU buckets, however many bit lengths share it.
@@ -203,7 +236,7 @@ fn count_alarms(
 /// What one GPU attempt at a bucket gave.
 enum GpuRun {
     Done(Vec<Verdict>),
-    /// Use the CPU: no GPU, a small bucket, or an ordinary error (already counted).
+    /// Use the CPU: no GPU, a small bucket, small numbers, or an ordinary error (already counted).
     Cpu,
     /// The device failed; re-open it and re-run the bucket.
     DeviceFailure(String),
@@ -251,6 +284,12 @@ fn adapter_refusal(
     tune::scheme_refusal(caps, scheme).map(|why| format!("{adapter}: {why}"))
 }
 
+/// Whether a bucket of `count` candidates of `bits` bits goes to the GPU when there is one.
+fn worth_the_gpu(opts: &Options, bits: u32, count: usize) -> bool {
+    let small_numbers = opts.backend == Backend::Auto && bits <= opts.cpu_max_bits;
+    count >= opts.min_gpu_batch && !small_numbers
+}
+
 /// How a recovery attempt ended.
 enum Recovery {
     Recovered,
@@ -266,12 +305,17 @@ fn device_failure(gpu: &Gpu, e: &str) -> bool {
 /// Self-tests `cfg` (the tuned shape `tuned` retargeted to some bit length of limb class `class`) when
 /// it is a different program from the one the tuner self-tested, i.e. when its limb count differs
 /// (13-bit kernels never differ within a class). It runs once per (class, limb count) and the outcome
-/// is remembered in `done`, except when the device itself failed (that says nothing about `cfg`).
+/// is remembered in `done`, except when the device itself failed (that says nothing about `cfg`). With
+/// `cache`, a recent pass it remembers counts unless `retune`, a new one is remembered there and a failure
+/// withdraws it (see `tune::autotune`).
 /// The test length is the largest the retargeted kernel supports, capped at the class's
 /// representative length: `min(class_bits(class), cfg.r_bits() - 4)`. A 32-bit kernel has at least 4
 /// limbs, so that length is at least 124 bits, above the self-test's 32-bit minimum.
+#[allow(clippy::too_many_arguments)]
 async fn retarget_check(
     gpu: &Gpu,
+    cache: Option<&dyn Cache>,
+    retune: bool,
     observer: &dyn Observer,
     done: &mut HashMap<(u32, u32), Result<(), String>>,
     report: &mut Report,
@@ -285,8 +329,18 @@ async fn retarget_check(
     if let Some(known) = done.get(&(class, cfg.limbs)) {
         return known.clone();
     }
+    if !retune && cache.is_some_and(|cache| tune::passed_recently(gpu, cfg, cache)) {
+        done.insert((class, cfg.limbs), Ok(()));
+        return Ok(());
+    }
     let test_bits = tune::class_bits(class).min(cfg.r_bits().saturating_sub(4));
     let outcome = validate::self_test(gpu, *cfg, test_bits).await;
+    if let Some(cache) = cache {
+        match &outcome {
+            Ok(()) => tune::remember_pass(gpu, cfg, cache),
+            Err(_) => tune::withdraw_pass(gpu, cfg, cache),
+        }
+    }
     if let Err(e) = &outcome {
         // A device-level failure says nothing about `cfg`: not a verdict, not counted (the bucket is
         // redone after recovery and this check runs again).
@@ -307,6 +361,8 @@ async fn retarget_check(
 /// The hybrid policy: GPU first, CPU re-checks, CPU fallback. See the module docs.
 pub struct Hybrid {
     opts: Options,
+    /// The primes of `Options::sieve`; none when it is off.
+    small_primes: SmallPrimes,
     cache: Option<Box<dyn Cache>>,
     observer: Box<dyn Observer>,
     gpu: Option<Gpu>,
@@ -314,8 +370,8 @@ pub struct Hybrid {
     gpu_err: Option<String>,
     /// Set when a device-level failure could not be recovered: CPU-only from then on.
     cpu_only: Option<String>,
-    /// One runner per bit length (a runner bakes its exact `bits`); `None` records that building it
-    /// failed.
+    /// One runner per bit length (a runner bakes its exact `bits`), sized for the largest bucket of that
+    /// length so far; `None` records that building it failed.
     runners: HashMap<u32, Option<Runner>>,
     /// The tuned kernel shape per limb class (`tune::limb_class`), shared by every bit length in the
     /// class; the error is why tuning the class failed. Kept across device re-opens.
@@ -357,6 +413,7 @@ impl Hybrid {
             reopens_done: 0,
             #[cfg(feature = "fault-injection")]
             inject_adapter_change: false,
+            small_primes: SmallPrimes::new(opts.sieve),
             opts,
             cache,
             observer,
@@ -512,10 +569,13 @@ impl Hybrid {
         self.reopens_left = self.opts.device_retries;
         let two = BigUint::from(2u32);
         let mut out = vec![Verdict::Composite; ns.len()];
+        let factors = factor_batch(&self.small_primes, ns, self.opts.threads);
         let mut buckets: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (i, n) in ns.iter().enumerate() {
             if n < &two || !n.bit(0) {
                 out[i] = Verdict::from_prp(n == &two);
+            } else if factors[i].is_some() {
+                self.report.sieved += 1;
             } else {
                 buckets
                     .entry(u32::try_from(n.bits()).unwrap_or(u32::MAX))
@@ -649,12 +709,18 @@ impl Hybrid {
         let Some(gpu) = self.gpu.as_ref() else {
             return GpuRun::Cpu;
         };
-        // The only size rule: a bucket under min_gpu_batch is not worth the GPU. Any bit length from 2
-        // (n = 3) up is fine; buckets only hold odd n >= 3.
-        if nums.len() < self.opts.min_gpu_batch {
+        // The GPU can run any bit length from 2 (n = 3) up; buckets only hold odd n >= 3.
+        if !worth_the_gpu(&self.opts, bits, nums.len()) {
             return GpuRun::Cpu;
         }
-        if !self.runners.contains_key(&bits) {
+        let capacity = capacity_for(nums.len(), self.opts.capacity);
+        let usable = match self.runners.get(&bits) {
+            Some(Some(runner)) => !runner.outgrown_by(capacity),
+            Some(None) => true,
+            None => false,
+        };
+        if !usable {
+            self.runners.remove(&bits);
             let t = Instant::now();
             // Tune once per limb class, not per bit length; the Runner is still per exact length.
             let class = tune::limb_class(bits);
@@ -686,6 +752,8 @@ impl Hybrid {
                     let cfg = tuned.retarget(bits);
                     match retarget_check(
                         gpu,
+                        self.cache.as_deref(),
+                        self.opts.retune,
                         &*self.observer,
                         &mut self.retarget_checked,
                         &mut self.report,
@@ -695,7 +763,13 @@ impl Hybrid {
                     )
                     .await
                     {
-                        Ok(()) => self.build_runner(gpu, cfg, bits).await,
+                        Ok(()) => {
+                            let built = self.build_runner(gpu, cfg, bits, capacity).await;
+                            if let (Err(_), Some(cache)) = (&built, &self.cache) {
+                                tune::withdraw_pass(gpu, &cfg, &**cache);
+                            }
+                            built
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -714,11 +788,19 @@ impl Hybrid {
             self.report.gpu_errors += 1;
             return GpuRun::Cpu;
         };
-        let run = if self.opts.gec {
-            runner.fermat_checked_async(gpu, nums).await
-        } else {
-            runner.fermat_async(gpu, nums).await
+        let (gec, threads) = (self.opts.gec, self.opts.threads);
+        let mut rechecks = Rechecks::new(self.opts.verify_rate, self.composites_seen);
+        let mut on_chunk = |nums: &[BigUint], verdicts: &[Verdict]| {
+            rechecks.chunk(nums, verdicts, |subset, checked| {
+                cpu_verdicts(gec, threads, subset, checked)
+            });
         };
+        let run = runner
+            .fermat_with_async(gpu, nums, gec, &mut on_chunk)
+            .await;
+        if let (Err(_), Some(cache)) = (&run, &self.cache) {
+            tune::withdraw_pass(gpu, &runner.config(), &**cache);
+        }
         let verdicts = match run {
             Ok(v) => v,
             Err(e) if device_failure(gpu, &e) => return GpuRun::DeviceFailure(e),
@@ -735,27 +817,28 @@ impl Hybrid {
             }
         };
         self.report.gpu_tests += nums.len() as u64;
-
-        GpuRun::Done(cpu_integrity_pass(
-            bits,
-            nums,
-            verdicts,
-            &self.opts,
-            &mut self.composites_seen,
-            &mut self.report,
-            &*self.observer,
-        ))
+        self.composites_seen = rechecks.composites_seen;
+        let wrong = |r: &Report| r.prp_disagreements + r.composite_disagreements + r.gec_alarms;
+        let before = wrong(&self.report);
+        let verdicts = rechecks.settle(bits, verdicts, &mut self.report, &*self.observer);
+        if let Some(cache) = &self.cache
+            && wrong(&self.report) > before
+        {
+            tune::withdraw_pass(gpu, &runner.config(), &**cache);
+        }
+        GpuRun::Done(verdicts)
     }
 
-    /// The runner for `bits`-bit candidates with kernel configuration `cfg` (the Gerbicz state too
+    /// The runner for `bits`-bit candidates, `capacity` a dispatch, with kernel configuration `cfg` (the Gerbicz state too
     /// with `Options::gec`).
     async fn build_runner(
         &self,
         gpu: &Gpu,
         cfg: KernelConfig,
         bits: u32,
+        capacity: u32,
     ) -> Result<Runner, String> {
-        let mut runner = Runner::new_async(gpu, cfg, bits, self.opts.capacity).await?;
+        let mut runner = Runner::new_async(gpu, cfg, bits, capacity).await?;
         runner.set_threads(self.opts.threads);
         if self.opts.gec {
             runner.enable_gec_async(gpu).await?;
@@ -772,102 +855,115 @@ impl PrimalityTest for Hybrid {
     }
 }
 
-/// [`integrity_pass`] with the real CPU as the re-check: [`crate::executor::cpu`]'s checked batch with
-/// `opts.gec` (counted in `report.rechecks_checked`), the plain one otherwise, on `opts.threads`.
-fn cpu_integrity_pass(
-    bits: u32,
-    nums: &[BigUint],
-    verdicts: Vec<Verdict>,
-    opts: &Options,
-    composites_seen: &mut u64,
-    report: &mut Report,
-    observer: &dyn Observer,
-) -> Vec<Verdict> {
-    let mut checked = 0u64;
-    let out = integrity_pass(
-        bits,
-        nums,
-        verdicts,
-        opts.verify_rate,
-        composites_seen,
-        report,
-        observer,
-        |subset| cpu_verdicts(opts.gec, opts.threads, subset, &mut checked),
-    );
-    report.rechecks_checked += checked;
-    out
+/// The CPU re-checks of one GPU run over a bucket. [`Rechecks::chunk`] takes the run's verdicts chunk by
+/// chunk, while the GPU is on a later one, and re-runs every `Verdict::ProbablePrime` and every
+/// `verify_rate`-th composite on the CPU; [`Rechecks::settle`] applies the answers once the run has
+/// succeeded. Until then nothing leaves it, so the re-checks of a run that failed are dropped with it.
+struct Rechecks {
+    verify_rate: u32,
+    /// GPU composites seen over `Hybrid`'s whole life, this run's included, so a caller that sends few
+    /// candidates per `verdicts` call is sampled at the same rate.
+    composites_seen: u64,
+    /// Candidates of the chunks seen so far.
+    seen: usize,
+    /// The re-checked candidates' indices in the bucket, ascending.
+    picked: Vec<usize>,
+    /// The CPU's verdict of each.
+    truth: Vec<Verdict>,
+    /// How many of them ran with the Gerbicz check.
+    checked: u64,
 }
 
-/// The integrity pass over one GPU bucket's verdicts: every `Verdict::ProbablePrime` and every `verify_rate`-th
-/// composite (counted across `Hybrid`'s whole life by `composites_seen`, so a caller that sends few
-/// candidates per `verdicts` call is sampled at the same rate; 0 = never) is re-run
-/// through `cpu_check`, and a disagreement is counted and replaced by the CPU verdict. A
-/// `Verdict::Retest` is counted in `report.gec_alarms` (one event per bucket), is never passed to
-/// `cpu_check` and stays an alarm: the caller retests or arbitrates it. `cpu_check` answers one
-/// verdict per candidate of the slice it gets, and alarms only when it is a checked run
-/// (`Options::gec`). A re-check that alarms makes the candidate an alarm (counted in `gec_alarms`,
-/// not a disagreement): neither computation can then be trusted.
-#[allow(clippy::too_many_arguments)]
-fn integrity_pass(
-    bits: u32,
-    nums: &[BigUint],
-    mut verdicts: Vec<Verdict>,
-    verify_rate: u32,
-    composites_seen: &mut u64,
-    report: &mut Report,
-    observer: &dyn Observer,
-    cpu_check: impl FnOnce(&[BigUint]) -> Vec<Verdict>,
-) -> Vec<Verdict> {
-    // `Verdict` is `#[non_exhaustive]`: an outcome this policy does not know is untrustworthy, so
-    // it becomes a retest here, which is counted, never re-checked and reported as a retest.
-    for v in &mut verdicts {
-        if !matches!(
-            v,
-            Verdict::Composite | Verdict::ProbablePrime | Verdict::Retest
-        ) {
-            *v = Verdict::Retest;
+impl Rechecks {
+    fn new(verify_rate: u32, composites_seen: u64) -> Rechecks {
+        Rechecks {
+            verify_rate,
+            composites_seen,
+            seen: 0,
+            picked: Vec::new(),
+            truth: Vec::new(),
+            checked: 0,
         }
     }
-    let mut recheck = Vec::new();
-    for (i, &v) in verdicts.iter().enumerate() {
-        match v {
-            Verdict::ProbablePrime => recheck.push(i),
-            Verdict::Composite => {
-                *composites_seen += 1;
-                if verify_rate > 0 && (*composites_seen).is_multiple_of(u64::from(verify_rate)) {
-                    recheck.push(i);
+
+    /// Re-checks one chunk with `cpu_check`, which answers one verdict per candidate of the slice it
+    /// gets, adds those that ran with the Gerbicz check to its counter, and alarms only when it is such
+    /// a run (`Options::gec`). A `Verdict::Retest`, and an outcome this policy does not know, is never
+    /// passed to it.
+    fn chunk(
+        &mut self,
+        nums: &[BigUint],
+        verdicts: &[Verdict],
+        cpu_check: impl FnOnce(&[BigUint], &mut u64) -> Vec<Verdict>,
+    ) {
+        let mut subset = Vec::new();
+        for (i, (n, v)) in nums.iter().zip(verdicts).enumerate() {
+            let pick = match v {
+                Verdict::ProbablePrime => true,
+                Verdict::Composite => {
+                    self.composites_seen += 1;
+                    self.verify_rate > 0
+                        && self
+                            .composites_seen
+                            .is_multiple_of(u64::from(self.verify_rate))
                 }
+                _ => false,
+            };
+            if pick {
+                self.picked.push(self.seen + i);
+                subset.push(n.clone());
             }
-            // A retest is never re-checked and stays as it is (outcomes added later became
-            // retests above).
-            _ => {}
         }
+        self.seen += nums.len();
+        self.truth.extend(cpu_check(&subset, &mut self.checked));
     }
-    count_alarms(report, observer, bits, &verdicts, AlarmSource::Gpu);
-    let subset: Vec<BigUint> = recheck.iter().map(|&i| nums[i].clone()).collect();
-    let truth = cpu_check(&subset);
-    report.rechecks += subset.len() as u64;
-    count_alarms(report, observer, bits, &truth, AlarmSource::Recheck);
-    for (&i, cpu) in recheck.iter().zip(truth) {
-        if cpu == Verdict::Retest {
-            verdicts[i] = Verdict::Retest;
-            continue;
-        }
-        if verdicts[i] != cpu {
-            if verdicts[i] == Verdict::ProbablePrime {
-                report.prp_disagreements += 1;
-            } else {
-                report.composite_disagreements += 1;
+
+    /// The bucket's verdicts after the re-checks: a disagreement is counted and replaced by the CPU
+    /// verdict. A `Verdict::Retest` is counted in `report.gec_alarms` (one event per bucket) and stays an
+    /// alarm: the caller retests or arbitrates it. A re-check that alarms makes the candidate an alarm
+    /// (counted in `gec_alarms`, not a disagreement): neither computation can then be trusted.
+    fn settle(
+        self,
+        bits: u32,
+        mut verdicts: Vec<Verdict>,
+        report: &mut Report,
+        observer: &dyn Observer,
+    ) -> Vec<Verdict> {
+        // `Verdict` is `#[non_exhaustive]`: an outcome this policy does not know is untrustworthy, so
+        // it becomes a retest here, which is counted, never re-checked and reported as a retest.
+        for v in &mut verdicts {
+            if !matches!(
+                v,
+                Verdict::Composite | Verdict::ProbablePrime | Verdict::Retest
+            ) {
+                *v = Verdict::Retest;
             }
-            observer.event(&Event::Disagreement {
-                bits,
-                gpu: verdicts[i],
-                cpu,
-            });
-            verdicts[i] = cpu;
         }
+        count_alarms(report, observer, bits, &verdicts, AlarmSource::Gpu);
+        report.rechecks += self.picked.len() as u64;
+        report.rechecks_checked += self.checked;
+        count_alarms(report, observer, bits, &self.truth, AlarmSource::Recheck);
+        for (i, cpu) in self.picked.into_iter().zip(self.truth) {
+            if cpu == Verdict::Retest {
+                verdicts[i] = Verdict::Retest;
+                continue;
+            }
+            if verdicts[i] != cpu {
+                if verdicts[i] == Verdict::ProbablePrime {
+                    report.prp_disagreements += 1;
+                } else {
+                    report.composite_disagreements += 1;
+                }
+                observer.event(&Event::Disagreement {
+                    bits,
+                    gpu: verdicts[i],
+                    cpu,
+                });
+                verdicts[i] = cpu;
+            }
+        }
+        verdicts
     }
-    verdicts
 }
 
 // The integration tests' helpers (the skip rule, the device from the environment). Declared here, not
@@ -959,7 +1055,27 @@ mod tests {
         assert!(why.contains("32-bit") && why.contains("subgroups"), "{why}");
     }
 
-    /// Runs `integrity_pass` with a fake CPU that calls exactly the candidates in `primes` probable
+    #[test]
+    fn auto_keeps_small_numbers_on_the_cpu_and_a_demanded_gpu_takes_them() {
+        let opts = |backend, cpu_max_bits| Options {
+            backend,
+            cpu_max_bits,
+            min_gpu_batch: 10,
+            ..Options::default()
+        };
+        let auto = opts(Backend::Auto, 64);
+        assert!(!worth_the_gpu(&auto, 2, 1 << 20));
+        assert!(!worth_the_gpu(&auto, 64, 1 << 20));
+        assert!(worth_the_gpu(&auto, 65, 10));
+        assert!(!worth_the_gpu(&auto, 65, 9), "a small bucket");
+        assert!(worth_the_gpu(&opts(Backend::Auto, 0), 2, 10), "rule off");
+        let gpu = opts(Backend::Gpu, 64);
+        assert!(worth_the_gpu(&gpu, 2, 10), "the caller asked for the GPU");
+        assert!(!worth_the_gpu(&gpu, 2, 9));
+        assert_eq!(Options::default().cpu_max_bits, DEFAULT_CPU_MAX_BITS);
+    }
+
+    /// Runs `Rechecks` with a fake CPU that calls exactly the candidates in `primes` probable
     /// primes. Returns the verdicts, the report and the candidates the fake CPU was asked about.
     fn pass(
         verdicts: &[Verdict],
@@ -970,7 +1086,8 @@ mod tests {
         pass_with(verdicts, primes, &[], verify_rate, seen_before)
     }
 
-    /// `pass` whose fake CPU also raises a GEC alarm on the candidates in `alarms`.
+    /// `pass` whose fake CPU also raises a GEC alarm on the candidates in `alarms`. The outcome must not
+    /// depend on how the bucket is split into chunks.
     fn pass_with(
         verdicts: &[Verdict],
         primes: &[u32],
@@ -978,22 +1095,35 @@ mod tests {
         verify_rate: u32,
         seen_before: u64,
     ) -> (Vec<Verdict>, Report, Vec<u32>, u64) {
+        let run = |per| pass_chunked(verdicts, primes, alarms, verify_rate, seen_before, per);
+        let whole = run(verdicts.len().max(1));
+        for per in 1..verdicts.len() {
+            assert_eq!(
+                format!("{:?}", run(per)),
+                format!("{whole:?}"),
+                "chunks of {per}"
+            );
+        }
+        whole
+    }
+
+    fn pass_chunked(
+        verdicts: &[Verdict],
+        primes: &[u32],
+        alarms: &[u32],
+        verify_rate: u32,
+        seen_before: u64,
+        per: usize,
+    ) -> (Vec<Verdict>, Report, Vec<u32>, u64) {
         // Candidate i is the number 1000 + i, so a recheck names its position.
         let nums: Vec<BigUint> = (0..verdicts.len() as u32)
             .map(|i| BigUint::from(1000 + i))
             .collect();
         let asked = RefCell::new(Vec::new());
         let mut report = Report::default();
-        let mut seen = seen_before;
-        let out = integrity_pass(
-            12,
-            &nums,
-            verdicts.to_vec(),
-            verify_rate,
-            &mut seen,
-            &mut report,
-            &Silent,
-            |subset| {
+        let mut rechecks = Rechecks::new(verify_rate, seen_before);
+        for (nums, verdicts) in nums.chunks(per).zip(verdicts.chunks(per)) {
+            rechecks.chunk(nums, verdicts, |subset, _| {
                 subset
                     .iter()
                     .map(|n| {
@@ -1006,8 +1136,10 @@ mod tests {
                         }
                     })
                     .collect()
-            },
-        );
+            });
+        }
+        let seen = rechecks.composites_seen;
+        let out = rechecks.settle(12, verdicts.to_vec(), &mut report, &Silent);
         (out, report, asked.into_inner(), seen)
     }
 
@@ -1144,23 +1276,13 @@ mod tests {
     /// (wrong) and Alarm, through the real CPU re-check with every composite sampled.
     fn real_recheck(gec: bool) -> (Vec<Verdict>, Report) {
         let nums = [7u32, 9, 11, 15].map(BigUint::from);
-        let opts = Options {
-            gec,
-            verify_rate: 1,
-            threads: 2,
-            ..Options::default()
-        };
+        let verdicts = vec![Prp, Composite, Composite, Alarm];
         let mut report = Report::default();
-        let mut seen = 0;
-        let out = cpu_integrity_pass(
-            4,
-            &nums,
-            vec![Prp, Composite, Composite, Alarm],
-            &opts,
-            &mut seen,
-            &mut report,
-            &Silent,
-        );
+        let mut rechecks = Rechecks::new(1, 0);
+        rechecks.chunk(&nums, &verdicts, |subset, checked| {
+            cpu_verdicts(gec, 2, subset, checked)
+        });
+        let out = rechecks.settle(4, verdicts, &mut report, &Silent);
         (out, report)
     }
 
@@ -1211,22 +1333,15 @@ mod tests {
         let rec = Recorder::default();
         let nums = [BigUint::from(1000u32), BigUint::from(1001u32)];
         let mut report = Report::default();
-        let mut seen = 0;
-        let out = integrity_pass(
-            12,
-            &nums,
-            vec![Prp, Composite],
-            1,
-            &mut seen,
-            &mut report,
-            &rec,
-            |subset| {
-                subset
-                    .iter()
-                    .map(|n| Verdict::from_prp(n == &BigUint::from(1001u32)))
-                    .collect()
-            },
-        );
+        let verdicts = vec![Prp, Composite];
+        let mut rechecks = Rechecks::new(1, 0);
+        rechecks.chunk(&nums, &verdicts, |subset, _| {
+            subset
+                .iter()
+                .map(|n| Verdict::from_prp(n == &BigUint::from(1001u32)))
+                .collect()
+        });
+        let out = rechecks.settle(12, verdicts, &mut report, &rec);
         assert_eq!(out, [Composite, Prp]);
         assert_eq!(
             rec.0.into_inner(),
@@ -1270,7 +1385,7 @@ mod tests {
                            report: &mut Report,
                            tuned: &KernelConfig,
                            cfg: &KernelConfig| {
-            retarget_check(&gpu, &Silent, done, report, 20, tuned, cfg).await
+            retarget_check(&gpu, None, false, &Silent, done, report, 20, tuned, cfg).await
         };
         // Same limb count as the tuned shape: the same program, nothing to test.
         let tuned =
@@ -1340,6 +1455,66 @@ mod tests {
             4,
             "3, 9, 341 and 65537 reached the backend"
         );
-        assert_eq!(h.report().gpu_tests, 0);
+        assert_eq!((h.report().gpu_tests, h.report().sieved), (0, 0));
+    }
+
+    #[test]
+    fn the_sieve_is_off_by_default_and_below_the_first_odd_prime() {
+        assert_eq!(Options::default().sieve, 0);
+        for sieve in [0, 1, 2] {
+            let (got, report) = sieved_cpu_run(sieve, false, &[9, 15, 341]);
+            assert_eq!(got, [Composite, Composite, Prp], "sieve {sieve}");
+            assert_eq!((report.cpu_tests, report.sieved), (3, 0), "sieve {sieve}");
+        }
+    }
+
+    /// The verdicts and the report of a CPU policy with this sieve bound.
+    fn sieved_cpu_run(sieve: u32, gec: bool, ns: &[u32]) -> (Vec<Verdict>, Report) {
+        let ns: Vec<BigUint> = ns.iter().copied().map(BigUint::from).collect();
+        let mut h = pollster::block_on(Hybrid::open(
+            Options {
+                backend: Backend::Cpu,
+                sieve,
+                gec,
+                ..Options::default()
+            },
+            None,
+            Box::new(Silent),
+        ));
+        let got = pollster::block_on(h.verdicts(&ns)).expect("cpu verdicts");
+        (got, h.report())
+    }
+
+    #[test]
+    fn the_sieve_removes_composites_and_no_small_prime_and_counts_each_candidate_once() {
+        let ns = [0, 1, 2, 3, 4, 6, 9, 11, 31, 33, 35, 97, 101, 10_201, 65_537];
+        let want = [
+            Composite, Composite, Prp, Prp, Composite, Composite, Composite, Prp, Prp, Composite,
+            Composite, Prp, Prp, Composite, Prp,
+        ];
+        for gec in [false, true] {
+            let (got, report) = sieved_cpu_run(97, gec, &ns);
+            assert_eq!(got, want);
+            assert_eq!(report.sieved, 3, "9, 33 and 35; 10201 = 101^2 is tested");
+            assert_eq!(report.cpu_tests, 7);
+            assert_eq!(report.cpu_checked, if gec { 7 } else { 0 });
+            assert_eq!((report.gec_alarms, report.rechecks), (0, 0));
+        }
+    }
+
+    /// 341 = 11 * 31, 561 = 3 * 11 * 17 and 1387 = 19 * 73 pass the base-2 Fermat test.
+    #[test]
+    fn a_pseudoprime_with_a_factor_within_the_bound_is_composite_only_with_the_sieve() {
+        let ns = [341, 561, 1387];
+        for (sieve, want, sieved) in [
+            (0, [Prp, Prp, Prp], 0),
+            (7, [Prp, Composite, Prp], 1),
+            (11, [Composite, Composite, Prp], 2),
+            (19, [Composite, Composite, Composite], 3),
+        ] {
+            let (got, report) = sieved_cpu_run(sieve, false, &ns);
+            assert_eq!(got, want, "sieve {sieve}");
+            assert_eq!(report.sieved, sieved, "sieve {sieve}");
+        }
     }
 }

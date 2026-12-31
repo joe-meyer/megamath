@@ -42,6 +42,8 @@ fn opts(tag: &str) -> (Options, RemoveOnDrop) {
         capacity: 32,
         verify_rate: 0,
         cache: Some(cache.clone()),
+        selector: megamath_cli::env::selector_from_env(),
+        poll_timeout: megamath_cli::env::poll_timeout_from_env(),
         ..Options::default()
     };
     (o, RemoveOnDrop(cache))

@@ -40,7 +40,7 @@ Raw speed matters, but it comes second: where portability and speed conflict, po
 
 ## What it does
 
-- Also provides plain multi-limb multiply/add/subtract as embeddable WGSL (`megamath::kernel::limb_ops`) with a CPU twin, for kernels that need arithmetic next to the Fermat engine, and a multiply for integers of up to a hundred million digits (`megamath::arith::hugeint`, on the CPU or on the GPU through `megamath::executor::gpu::hugemul`), and a GPU-resident squaring engine for Mersenne numbers `2^p - 1` (`megamath::executor::gpu::mersenne`, a weighted transform over GF(M31^2) and GF(M61^2) with a CPU twin in `megamath::arith::mersenne`; measured only on an NVIDIA GPU). Both use `SHADER_INT64` where the device has it and emulate 64-bit integers with pairs of 32-bit words where it does not, so they also run under WebGPU in a browser.
+- Also provides plain multi-limb multiply/add/subtract as embeddable WGSL (`megamath::kernel::limb_ops`) with a CPU twin, for kernels that need arithmetic next to the Fermat engine, and a multiply for integers of any size, hundreds of millions of digits included (`megamath::arith::hugeint`, on the CPU or on the GPU through `megamath::executor::gpu::hugemul`), and a GPU-resident squaring engine for Mersenne numbers `2^p - 1` (`megamath::executor::gpu::mersenne`, a weighted transform over GF(M31^2) and GF(M61^2) with a CPU twin in `megamath::arith::mersenne`; measured only on an NVIDIA GPU). Both use `SHADER_INT64` where the device has it and emulate 64-bit integers with pairs of 32-bit words where it does not, so they also run under WebGPU in a browser.
 - The engine (`megamath`, `Runner::fermat_async`) takes plain big integers and returns Fermat verdicts. The `megamath`
   command-line driver is one ready-made front end on top of it.
 - The driver also implements the in-driver early-exit interface (`--bins`, `--ee SIZES`, `--chunk`, `--growth`, `--lock`)
@@ -93,9 +93,30 @@ cargo run --release -p megamath-cli --example make_candidates -- --bits 2029 131
 ```
 
 Useful flags: `--backend auto|gpu|cpu`, `--adapter SUBSTR` and `--vk-backend SUBSTR` to pick a device, `--limbs
-auto|13|32`, `--retune`, `--cache PATH | --no-cache`, `--verify-rate N`, `--capacity N`, `--gec`, `--repeat N`. Run `megamath` with no
-arguments for the full usage. The tuning cache lives at `$MEGAMATH_CACHE`, else `%LOCALAPPDATA%\megamath\tune.cache`
+auto|13|32`, `--retune`, `--cache PATH | --no-cache`, `--verify-rate N`, `--capacity N`, `--gec`, `--sieve B`, `--repeat N`. Run `megamath` with no
+arguments for the full usage. `--backend auto` uses the GPU when there is one, except for candidates of at most 64 bits, which
+the CPU tests faster. The tuning cache lives at `$MEGAMATH_CACHE`, else `%LOCALAPPDATA%\megamath\tune.cache`
 (Windows) or `$XDG_CACHE_HOME/megamath/tune.cache` / `~/.cache/megamath/tune.cache`.
+
+## Sieving small factors
+
+`--sieve B` (`policy::Options::sieve`) divides every odd candidate by the odd primes up to `B` on the CPU first, and
+answers one with such a factor (other than itself, so a small prime is still tested) composite without a Fermat test.
+It is off by default. It helps where the candidates were not sieved already; a feeder that sieves upstream leaves it
+nothing to find.
+
+**It changes one kind of verdict.** The Fermat test calls a base-2 pseudoprime a probable prime. If the pseudoprime has a
+factor up to `B` (341 = 11 * 31), the sieve proves it composite: verdict 0, not 1. In early-exit mode such a number then no
+longer retires its k. A canary's expected verdicts must therefore be made with the same `B`, or hold no such number.
+
+Sieved candidates are counted as `sieved` in the summary line, not among the tests, the re-checks or the Gerbicz checks
+(there is no exponentiation to check; the division runs on the CPU and is trusted, like the rest of the host's work).
+Fewer candidates reach the GPU, and a group of equal-length candidates that the sieve leaves smaller than the GPU
+threshold (64) runs on the CPU.
+
+On 131,072 random odd 2,029-bit candidates `--sieve 10000` removed 87.7 % and cut the time from 1.74 s to 0.30 s, measured
+on one machine (RTX 4070 Laptop, NVIDIA 620.73.04, Vulkan; Ryzen 7 7840HS); see
+[the results](docs/results/2026-12-24-small-prime-sieve.md) for other bounds and the CPU backend.
 
 ## Error checking (Gerbicz)
 
@@ -113,7 +134,7 @@ like one with a probable prime, as the CUDA driver does. Clean runs never alarm,
 to a run without `--gec`. Every probable prime is still re-checked on the CPU, as before; an alarm is not re-checked,
 since the point of 2 is to leave the decision to the caller. The CPU runs the same check: buckets it answers
 (`--backend cpu`, fewer candidates than the GPU threshold, or after a GPU error) and its re-checks of GPU verdicts are
-checked too, so with `--gec` every verdict is either checked or 2. A re-check that alarms makes the candidate 2 as well,
+checked too, so with `--gec` every Fermat verdict is either checked or 2. A re-check that alarms makes the candidate 2 as well,
 since neither computation can then be trusted. On the CPU the check adds two multiplies per block of 40 squarings, about
 40 squarings plus the `2^(sum V)` ladder per candidate, and runs the last `(bits - 1) % 40` iterations twice; its cost
 was not measured.
@@ -159,7 +180,7 @@ per figure, so this README does not quote them.
 
 `tests/browser/pages/fermat.html` runs the generated 13-bit Fermat kernels from JavaScript and checks every verdict against a BigInt
 oracle. `rust.html` in the same folder does the same through the Rust engine itself: `megamath` compiles to wasm32 (async API,
-13-bit scheme only, no autotuner yet) and `tests/browser` exposes it to the page. The engine currently depends on wgpu at a trunk commit, because the
+13-bit scheme only, no autotuner yet) and `tests/browser` exposes it to the page, together with the CPU Fermat test, which runs there without WebGPU. The engine currently depends on wgpu at a trunk commit, because the
 browser's `subgroups` feature is only exposed by wgpu's WebGPU backend since gfx-rs/wgpu#10265 (not in the 30.0.2 release). See [`tests/browser/README.md`](tests/browser/README.md).
 
 ## Layout

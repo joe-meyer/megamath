@@ -16,7 +16,11 @@
 //! Error check: `--gec` runs every Fermat test (GPU and CPU buckets, and the CPU re-checks) with the Gerbicz
 //! check; a candidate that fails it gets verdict byte 2 instead of 0 or 1.
 //!
-//! Dispatch size: `--capacity N` caps the candidates the GPU tests in one dispatch (default 16,384); the
+//! Sieve: `--sieve B` answers a candidate with an odd prime factor up to B (other than itself) composite
+//! by trial division on the CPU, without a Fermat test. Off by default, since it changes the verdict of a
+//! base-2 pseudoprime with a small factor (341 = 11 * 31) from 1 to 0.
+//!
+//! Dispatch size: `--capacity N` caps the candidates the GPU tests in one dispatch (default 32,768); the
 //! engine lowers it further to what the device's buffer limits allow.
 //!
 //! Limb scheme: `--limbs auto` (the default) measures every scheme the adapter can run and uses the
@@ -31,24 +35,26 @@
 use megamath::canary;
 use megamath::executor::gpu::Gpu;
 use megamath::kernel::{KernelConfig, Packing, Squaring};
+use megamath::ntheory::sieve::SmallPrimes;
 use megamath::primality::{FirstHit, Verdict};
 use megamath::schedule::{Search, WavePlan, boundaries_exceed};
 use megamath::tune;
 use megamath::validate;
 use megamath_cli::cache::{self as file_cache, FileCache};
-use megamath_cli::engine::{Backend, Engine, EngineReport, Options};
+use megamath_cli::engine::{Backend, DEFAULT_CAPACITY, Engine, EngineReport, Options};
 use megamath_cli::formats;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-/// Candidates per engine call: large enough to fill GPU dispatches, small enough for progress output.
-const CHUNK: usize = 1 << 15;
+/// Candidates per engine call: several GPU dispatches of the default capacity, so that the engine can
+/// overlap its host work with them, and still a progress line every few seconds on a fast GPU.
+const CHUNK: usize = 4 * DEFAULT_CAPACITY as usize;
 
 const USAGE: &str = "usage: megamath CAND VERDICT [--backend auto|gpu|cpu] [--adapter SUBSTR] [--vk-backend SUBSTR] [--device N]
                     [--limbs auto|13|32] [--retune] [--cache PATH | --no-cache] [--verify-rate N] [--capacity N] [--repeat N]
-                    [--lock FILE] [--gec]
+                    [--lock FILE] [--gec] [--sieve B]
                     [--ee SIZES [--bins] [--chunk N] [--growth F]]
        megamath canary CAND EXPECTED [same engine flags]
        megamath tune [--bits N] [--limbs auto|13|32] [--adapter SUBSTR] [--vk-backend SUBSTR] [--device N] [--cache PATH | --no-cache]
@@ -57,6 +63,12 @@ error check: --gec runs every Fermat test with the Gerbicz error check (off by d
               whose computation fails the check gets verdict byte 2 (neither composite nor probable prime; retest
               it) and is counted as a GEC alarm in the summary. Not covered: the final copy of the result back to
               the host when (bits - 1) is a multiple of 40 (no tail recomputation runs for that length).
+sieve:       --sieve B trial-divides every odd candidate by the odd primes up to B (3 to 16777216; 0, the default, is
+              off) on the CPU first; one with such a factor other than itself gets verdict 0 without a Fermat test.
+              The summary counts them as sieved, not as tests, and --gec and --verify-rate do not apply to them. It
+              changes the verdict of a base-2 pseudoprime with a small factor (341 = 11 * 31): 1 without the
+              sieve, 0 with it, so a canary's expected verdicts must be made with the same B or hold none of these.
+              Fewer candidates reach the GPU, and a bucket left below the GPU threshold runs on the CPU.
 files:       CAND is a MEGAMATH batch file and VERDICT a MEGAMATH results file (see megamath::io), which names the
               candidates it answers by hash and carries a checksum. The older G2C1 and G2V1 files are not read or written.
 early exit:  --ee SIZES (a G2S1 file) tests the candidates in waves and skips the rest of a k once one candidate is a probable
@@ -68,6 +80,8 @@ lock:        --lock FILE takes an exclusive lock (created if missing) before any
               wave (early-exit mode) or the end of the engine run; other megamath processes using FILE wait their turn.
               The gpu-phase time of the g1_fermat[EE] line includes engine setup and any first-run tuning.
               Input and usage errors exit with status 2; a failure while testing (the engine gave up) exits with 3.
+backend:     --backend auto (default) uses the GPU when there is one, except for candidates of at most 64 bits, which the
+              CPU tests faster; gpu uses it for every size and fails without one; cpu never uses it
 limb scheme: --limbs auto (default) measures every scheme the adapter can run and uses the fastest; 13 or 32 forces one
               (tuning caches from before the limb schemes are re-measured once)
 tuning cache: --cache PATH, else $MEGAMATH_CACHE, else a per-user file (%LOCALAPPDATA%\\megamath\\tune.cache on Windows,
@@ -172,6 +186,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                 | "--cache"
                 | "--verify-rate"
                 | "--capacity"
+                | "--sieve"
                 | "--repeat"
                 | "--lock"
                 | "--bits"
@@ -211,6 +226,15 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                 a.opts.capacity = parse(flag, &value)?;
                 if a.opts.capacity == 0 {
                     return Err(usage_err("--capacity must be at least 1"));
+                }
+            }
+            "--sieve" => {
+                a.opts.sieve = parse(flag, &value)?;
+                if !matches!(a.opts.sieve, 0 | 3..=SmallPrimes::MAX_BOUND) {
+                    return Err(usage_err(format!(
+                        "--sieve must be 0 (off) or 3 to {}, not {value}",
+                        SmallPrimes::MAX_BOUND
+                    )));
                 }
             }
             "--bits" => a.bits = parse(flag, &value)?,
@@ -315,10 +339,11 @@ fn print_engine_summary(engine: &Engine, secs: f64, prps: u64) -> EngineReport {
     let tests = r.gpu_tests + r.cpu_tests;
     let work_secs = (secs - r.tune_secs).max(1e-9);
     eprintln!(
-        "megamath: {} | tests {tests} (gpu {}, cpu {}) | {secs:.2} s ({:.2} s tuning) | {:.1} tests/s excluding tuning | PRP {prps} | disagreements: prp {}, composite {} | rechecks {} | GEC alarms {} | gpu errors {} | device losses {} (recovered {}, poll timeouts {})",
+        "megamath: {} | tests {tests} (gpu {}, cpu {}), sieved {} | {secs:.2} s ({:.2} s tuning) | {:.1} tests/s excluding tuning | PRP {prps} | disagreements: prp {}, composite {} | rechecks {} | GEC alarms {} | gpu errors {} | device losses {} (recovered {}, poll timeouts {})",
         engine.describe(),
         r.gpu_tests,
         r.cpu_tests,
+        r.sieved,
         r.tune_secs,
         tests as f64 / work_secs,
         r.prp_disagreements,
@@ -438,7 +463,7 @@ fn cmd_early_exit(a: Args, sizes_path: &Path) -> Result<ExitCode, String> {
         .map(|v| v.map_or(formats::SKIPPED_BYTE, Verdict::byte))
         .collect();
     let secs = t.elapsed().as_secs_f64();
-    print_engine_summary(&engine, secs, prp);
+    let sieved = print_engine_summary(&engine, secs, prp).sieved;
     // The GPU phase is over: free the engine's GPU memory, then let the next process start its waves.
     drop(engine);
     drop(lock);
@@ -455,7 +480,7 @@ fn cmd_early_exit(a: Args, sizes_path: &Path) -> Result<ExitCode, String> {
         sizes.len(),
         out.tested,
         out.waves,
-        out.tested as f64 / secs.max(1e-9),
+        out.tested.saturating_sub(sieved) as f64 / secs.max(1e-9),
         prp,
         alarms,
     );
@@ -472,8 +497,10 @@ fn reject_ee_flags(a: &Args, sub: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_canary(a: Args) -> Result<ExitCode, String> {
+fn cmd_canary(mut a: Args) -> Result<ExitCode, String> {
     reject_ee_flags(&a, "canary")?;
+    // A canary is there to test the GPU, whatever the size of its numbers.
+    a.opts.cpu_max_bits = 0;
     let [cand, expected] = a.positional.as_slice() else {
         return Err(usage_err("expected CAND and EXPECTED"));
     };
