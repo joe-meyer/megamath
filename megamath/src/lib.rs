@@ -14,7 +14,8 @@
 //!   number-theoretic transform). [`arith::mersenne`] (with the field arithmetic [`arith::gfq`]) is
 //!   the CPU twin of the Mersenne squaring engine: squaring modulo `2^p - 1` by a weighted transform.
 //! - [`ntheory`]: number-theoretic functions built on `arith`: modular exponentiation, as a Fermat
-//!   test with an optional Gerbicz-Li error check.
+//!   test with an optional Gerbicz-Li error check, and trial division by small primes
+//!   ([`ntheory::sieve`]).
 //! - [`primality`]: the primality problem: the outcome [`primality::Verdict`], the
 //!   [`primality::PrimalityTest`] trait and its method [`primality::Fermat`], and the rule
 //!   [`primality::FirstHit`] a search uses.
