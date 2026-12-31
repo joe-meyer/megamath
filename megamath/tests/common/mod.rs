@@ -5,8 +5,9 @@ mod gpu_env;
 mod skip_log;
 #[allow(unused_imports)]
 pub use gpu_env::{
-    instance_backends as instance_backends_from_env, open as gpu_from_env,
+    instance_backends as instance_backends_from_env, open as gpu_from_env, open_with,
     poll_timeout as poll_timeout_from_env, selector as selector_from_env,
+    selector_without_subgroups,
 };
 use megamath::executor::gpu::Gpu;
 use megamath::kernel::KernelConfig;

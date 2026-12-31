@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `rolled_tpi8_wg64`, `unrolled_tpi4_wg64` | the squaring-mode kernel of `KernelConfig::new`, native form (the page adds the browser prelude itself) |
 //! | `fermat_tpi8_wg64` | the Fermat ladder, 13-bit, browser form, 2,029 bits |
-//! | `matrix/fermat_b2029_tpi8_wg64` | the Fermat ladder at `b` bits, 13-bit, browser form |
+//! | `matrix/fermat_b2029_tpi8_wg64` | the Fermat ladder at `b` bits, 13-bit, browser form (`tpi1` is the one without subgroups) |
 //! | `matrix/sym_fermat_...`, `matrix/sympairs_fermat_...` | the same with the symmetric squaring, without and with packed operands |
 //! | `matrix/squarings_b2029_tpi8_wg64` | the squaring-chain kernel, 13-bit, browser form |
 //! | `matrix/limb32_native_fermat_...`, `matrix/limb32_native_squarings_...` | the native-only 32-bit kernels (a negative control: a browser must reject them) |
@@ -143,7 +143,8 @@ fn generate_limb_ops(name: &str) -> Result<String, String> {
 
 /// Every name the pages in `pages/` ask for, with what each was committed as before the kernels were
 /// generated: the squaring-mode kernels, the Fermat kernel, and the matrix over 4 sizes, 4 lane counts
-/// and the three squaring structures, plus the 32-bit negative controls.
+/// and the three squaring structures, the same sizes with one lane per number, plus the 32-bit negative
+/// controls.
 pub fn all_names() -> Vec<String> {
     let mut names: Vec<String> = ["rolled_tpi8_wg64"]
         .into_iter()
@@ -157,6 +158,9 @@ pub fn all_names() -> Vec<String> {
                 names.push(format!("matrix/{prefix}fermat_b{bits}_tpi{tpi}_wg64"));
             }
         }
+    }
+    for bits in [64, 254, 1019, 2029] {
+        names.push(format!("matrix/fermat_b{bits}_tpi1_wg64"));
     }
     names.push("matrix/squarings_b2029_tpi8_wg64".into());
     names.push("matrix/limb32_native_fermat_b2029_tpi8_wg64".into());
@@ -213,6 +217,8 @@ mod tests {
         let fermat = generate("matrix/fermat_b254_tpi8_wg64").unwrap();
         assert!(fermat.starts_with("enable subgroups;"), "{}", &fermat[..60]);
         assert!(!fermat.contains("u64"));
+        let one_lane = generate("matrix/fermat_b254_tpi1_wg64").unwrap();
+        assert!(!one_lane.contains("subgroup") && !one_lane.contains("u64"));
         let native = generate("matrix/limb32_native_fermat_b2029_tpi8_wg64").unwrap();
         assert!(native.contains("u64"));
         assert!(

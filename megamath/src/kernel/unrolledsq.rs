@@ -168,7 +168,7 @@ pub(crate) fn wgsl(cfg: &KernelConfig, target: Target, mode: Mode) -> Result<Str
         g.line(format!("x{c} = t{c};"));
     }
     if mode == Mode::Fermat {
-        conditional_double(&mut g, lpl as u32);
+        conditional_double(&mut g, lpl as u32, false);
     }
     g.depth -= 1;
     g.line("}");

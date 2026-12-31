@@ -5,7 +5,7 @@ use crate::error::Error;
 use crate::executor::Executor;
 use crate::executor::cpu;
 use crate::executor::gpu::Gpu;
-use crate::executor::gpu::runner::{DEFAULT_CAPACITY, Runner};
+use crate::executor::gpu::runner::{DEFAULT_CAPACITY, Runner, capacity_for};
 use crate::kernel::KernelConfig;
 use num_bigint::BigUint;
 use std::collections::BTreeMap;
@@ -20,8 +20,8 @@ use std::sync::Arc;
 ///
 /// On the GPU the configuration is a *shape* (scheme, lanes per number, workgroup size, squaring
 /// structure): it is applied at each number's own bit length ([`KernelConfig::retarget`]), and one
-/// runner per length is built on first use and kept, so a second call with the same lengths
-/// compiles and allocates nothing. Kernels come from the device's shared cache
+/// runner per length is built on first use and kept, so a second call with the same lengths (and no
+/// more numbers of each) compiles and allocates nothing. Kernels come from the device's shared cache
 /// ([`Gpu::kernel_async`]).
 pub struct Fermat {
     backend: Backend,
@@ -146,6 +146,10 @@ async fn gpu_verdicts(
     }
     let mut out = vec![Verdict::Retest; ns.len()];
     for (bits, indices) in groups {
+        let capacity = capacity_for(indices.len(), capacity);
+        if runners.get(&bits).is_some_and(|r| r.outgrown_by(capacity)) {
+            runners.remove(&bits);
+        }
         let runner = match runners.entry(bits) {
             Entry::Occupied(o) => o.into_mut(),
             Entry::Vacant(v) => {

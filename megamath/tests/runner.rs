@@ -86,7 +86,8 @@ fn the_capacity_is_the_requested_one_up_to_what_a_dispatch_and_a_buffer_hold() {
         * u64::from(cfg().instances_per_workgroup());
     let bytes = limits
         .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size);
+        .min(limits.max_buffer_size)
+        .min(128 << 20);
     let by_bytes = bytes / (u64::from(cfg().limbs) * 4);
     assert_eq!(u64::from(capacity(u32::MAX)), by_groups.min(by_bytes));
 }
@@ -117,10 +118,14 @@ fn the_stats_count_candidates_and_dispatches_across_calls() {
     let RunStats {
         gpu_secs,
         host_prep_secs,
+        upload_secs,
+        readback_secs,
+        verdict_secs,
         tests,
         dispatches,
     } = runner.stats;
     assert_eq!((gpu_secs, host_prep_secs), (0.0, 0.0));
+    assert_eq!((upload_secs, readback_secs, verdict_secs), (0.0, 0.0, 0.0));
     assert_eq!((tests, dispatches), (0, 0));
 
     assert!(

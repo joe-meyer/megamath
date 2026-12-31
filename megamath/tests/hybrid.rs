@@ -6,9 +6,38 @@ mod common;
 use megamath::observe::{Event, Observer, Silent};
 use megamath::policy::{AnyPrimalityTest, Backend, Hybrid, Options};
 use megamath::primality::{PrimalityTest, Verdict};
+use megamath::tune::Cache;
 use megamath_support::{XorShift64, fermat_base2, random_odd_modulus, random_prp};
 use num_bigint::BigUint;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// A cache whose entries the test can read while the policy owns it.
+#[derive(Clone, Default)]
+struct SharedCache(Arc<Mutex<HashMap<String, String>>>);
+
+impl Cache for SharedCache {
+    fn lookup(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+    fn store(&self, key: &str, value: &str) {
+        self.0.lock().unwrap().insert(key.into(), value.into());
+    }
+}
+
+impl SharedCache {
+    /// How many remembered self-tests count as passed, and how many were withdrawn.
+    fn self_tests(&self) -> (usize, usize) {
+        let entries = self.0.lock().unwrap();
+        let count = |what: &str| {
+            entries
+                .iter()
+                .filter(|(k, v)| k.contains("|verified|") && v.starts_with(what))
+                .count()
+        };
+        (count("passed "), count("withdrawn"))
+    }
+}
 
 /// Records every event as its `Debug` text, through a handle the test keeps.
 #[derive(Clone, Default)]
@@ -96,6 +125,31 @@ fn the_cpu_policy_is_a_primality_test_like_any_other() {
     assert_eq!(got, want(&ns));
 }
 
+/// A runner is sized for the bucket that needed it first; a larger bucket of the same length gets a larger
+/// one, and a smaller one after that still runs. The tuning is not repeated.
+#[test]
+fn a_length_whose_buckets_grow_keeps_its_verdicts_and_its_tuning() {
+    let ns: Vec<BigUint> = (0..1500u32)
+        .map(|i| BigUint::from((1u32 << 31) + 2 * i + 1))
+        .collect();
+    let want = want(&ns);
+    let rec = Recorder::default();
+    let mut h = pollster::block_on(Hybrid::open(gpu_options(1), None, Box::new(rec.clone())));
+    if !h.gpu_active() {
+        common::skip(format!("no usable GPU: {}", h.describe()));
+        return;
+    }
+    for count in [40, ns.len(), 700] {
+        let got = pollster::block_on(h.verdicts(&ns[..count])).expect("verdicts");
+        assert_eq!(got, want[..count], "{count} candidates");
+        if skip_when_the_gpu_cannot_run_the_kernels(&rec) {
+            return;
+        }
+    }
+    let r = h.report();
+    assert_eq!((r.gpu_tests, r.tuned_classes, r.gpu_errors), (2240, 1, 0));
+}
+
 /// `verify_rate` samples one GPU composite in so many over the policy's whole life, not of each
 /// `verdicts` call: three calls of three composites at a rate of 5 re-check the fifth of the nine, where
 /// restarting the count every call (as it once did) re-checked none.
@@ -164,7 +218,12 @@ fn the_gpu_policy_matches_the_reference_and_checks_the_gpu_on_the_cpu() {
 fn a_lost_device_is_reported_recovered_and_the_bucket_redone() {
     let ns = batch();
     let rec = Recorder::default();
-    let mut h = pollster::block_on(Hybrid::open(gpu_options(2), None, Box::new(rec.clone())));
+    let cache = SharedCache::default();
+    let mut h = pollster::block_on(Hybrid::open(
+        gpu_options(2),
+        Some(Box::new(cache.clone())),
+        Box::new(rec.clone()),
+    ));
     if !h.gpu_active() {
         common::skip(format!("no usable GPU: {}", h.describe()));
         return;
@@ -176,10 +235,17 @@ fn a_lost_device_is_reported_recovered_and_the_bucket_redone() {
     if skip_when_the_gpu_cannot_run_the_kernels(&rec) {
         return;
     }
+    let (passed, withdrawn) = cache.self_tests();
+    assert!(passed > 0 && withdrawn == 0, "{passed} {withdrawn}");
     h.inject_device_loss();
     assert_eq!(
         pollster::block_on(h.verdicts(&ns)).expect("after the loss"),
         want(&ns)
+    );
+    assert_eq!(
+        cache.self_tests(),
+        (passed - 1, 1),
+        "the kernel that ran when the device was lost is self-tested again by the next process"
     );
     let report = h.report();
     assert_eq!(report.device_losses, 1);
@@ -192,6 +258,77 @@ fn a_lost_device_is_reported_recovered_and_the_bucket_redone() {
     );
     assert!(lines.iter().any(|l| l.starts_with("Reopened")), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("Injected")), "{lines:?}");
+}
+
+/// With the sieve every odd candidate is either sieved or tested on the GPU, once, also when the bucket
+/// is redone after a lost device; sampling every composite re-checks exactly the ones the GPU tested; and
+/// a run with the Gerbicz check gives the same verdicts and raises no alarm. Every candidate has at most 48
+/// bits, one limb class, so the kernels are tuned once.
+#[test]
+fn the_sieve_in_front_of_the_gpu_keeps_the_verdicts_and_the_counters() {
+    const BOUND: u32 = 100;
+    let mut rng = XorShift64::new(0x51E7_E000);
+    let mut ns: Vec<BigUint> = [0u32, 1, 2, 3, 4, 97, 100, 101, 9409, 10_201]
+        .map(BigUint::from)
+        .to_vec();
+    ns.extend((0..24).map(|_| random_odd_modulus(&mut rng, 48)));
+    ns.extend((0..4).map(|_| random_prp(&mut rng, 48)));
+    let cache = SharedCache::default();
+    let sieved = ns
+        .iter()
+        .filter(|n| n.bit(0) && **n > BigUint::from(1u32))
+        .filter(|n| {
+            (3..=BOUND)
+                .step_by(2)
+                .any(|d| *n % d == BigUint::ZERO && **n != BigUint::from(d))
+        })
+        .count() as u64;
+    let odd = ns
+        .iter()
+        .filter(|n| n.bit(0) && **n > BigUint::from(1u32))
+        .count() as u64;
+    assert!(sieved > 0 && sieved < odd, "{sieved} of {odd}");
+    for gec in [false, true] {
+        let rec = Recorder::default();
+        let opts = Options {
+            sieve: BOUND,
+            gec,
+            verify_rate: 1,
+            ..gpu_options(1)
+        };
+        let mut h = pollster::block_on(Hybrid::open(
+            opts,
+            Some(Box::new(cache.clone())),
+            Box::new(rec.clone()),
+        ));
+        if !h.gpu_active() {
+            common::skip(format!("no usable GPU: {}", h.describe()));
+            return;
+        }
+        for call in 1..=2 {
+            let got = pollster::block_on(h.verdicts(&ns)).expect("verdicts");
+            assert_eq!(got, want(&ns), "gec {gec}, call {call}");
+            if skip_when_the_gpu_cannot_run_the_kernels(&rec) {
+                return;
+            }
+            let report = h.report();
+            assert_eq!(report.sieved, call * sieved, "gec {gec}, call {call}");
+            assert_eq!(report.gpu_tests, call * (odd - sieved));
+            assert_eq!(report.cpu_tests, 0);
+            assert_eq!(report.rechecks, report.gpu_tests);
+            assert_eq!(
+                report.rechecks_checked,
+                if gec { report.rechecks } else { 0 }
+            );
+            assert_eq!(report.gec_alarms, 0);
+            assert_eq!(
+                (report.prp_disagreements, report.composite_disagreements),
+                (0, 0)
+            );
+            assert_eq!(report.device_losses, call - 1);
+            h.inject_device_loss();
+        }
+    }
 }
 
 #[test]

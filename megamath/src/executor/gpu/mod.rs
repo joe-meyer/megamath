@@ -45,6 +45,10 @@ pub struct AdapterSelector {
     /// One instance is kept per distinct set (see `shared_instance`), so opening with another set
     /// makes another instance. A browser takes the default only.
     pub instance_backends: Option<wgpu::Backends>,
+    /// Test only: open the device without `Features::SUBGROUP` even when the adapter has it, so the
+    /// kernels for adapters without subgroups run on any adapter.
+    #[cfg(feature = "fault-injection")]
+    pub hide_subgroups: bool,
 }
 
 /// The backend whose adapters `AdapterSelector::index` counts: the first of Vulkan, Metal, DX12 and GL
@@ -336,7 +340,7 @@ impl Gpu {
     /// Opens the adapter chosen by `selector` (see [`AdapterSelector`]); the high-performance
     /// default when the selector is empty. Requests `Features::SUBGROUP` and `SHADER_INT64` when the
     /// adapter has them, and the adapter's compute workgroup limits (memory, invocations, width)
-    /// where they exceed WebGPU's defaults. Blocks; not available in a browser (use [`Gpu::open_async`]). Opens are serialised.
+    /// where they exceed WebGPU's defaults, and its storage-binding and buffer sizes. Blocks; not available in a browser (use [`Gpu::open_async`]). Opens are serialised.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(selector: &AdapterSelector) -> Result<Gpu, String> {
         let _init = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,6 +357,8 @@ impl Gpu {
         let adapter = Gpu::select_adapter(&instance, selector).await?;
         let info = adapter.get_info();
         let has_subgroups = adapter.features().contains(wgpu::Features::SUBGROUP);
+        #[cfg(feature = "fault-injection")]
+        let has_subgroups = has_subgroups && !selector.hide_subgroups;
         let mut features = wgpu::Features::empty();
         if has_subgroups {
             features |= wgpu::Features::SUBGROUP;
@@ -362,7 +368,9 @@ impl Gpu {
         }
         // The compute workgroup limits the adapter allows, which may exceed WebGPU's defaults: the
         // Mersenne engine's two-field pass ([`crate::kernel::mersenne::Stage::DitCarry24`]) uses 24
-        // KiB and 512 invocations where the device has them. Every other limit stays the default.
+        // KiB and 512 invocations where the device has them. The buffer sizes are the adapter's own too,
+        // for the huge multiply, with a binding never larger than a buffer. Every other limit stays
+        // the default.
         let adapter_limits = adapter.limits();
         let defaults = wgpu::Limits::default();
         let required_limits = wgpu::Limits {
@@ -375,6 +383,10 @@ impl Gpu {
             max_compute_workgroup_size_x: adapter_limits
                 .max_compute_workgroup_size_x
                 .max(defaults.max_compute_workgroup_size_x),
+            max_storage_buffer_binding_size: adapter_limits
+                .max_storage_buffer_binding_size
+                .min(adapter_limits.max_buffer_size),
+            max_buffer_size: adapter_limits.max_buffer_size,
             ..defaults
         };
         let (device, queue) = adapter
@@ -822,8 +834,12 @@ impl Gpu {
         describe(&self.info)
     }
 
-    /// Whether `tpi` lanes per number fit this adapter's subgroups.
+    /// Whether `tpi` lanes per number fit this adapter's subgroups. One lane per number always does: it
+    /// uses no subgroup operation.
     pub fn check_subgroups(&self, tpi: u32) -> Result<(), String> {
+        if tpi == 1 {
+            return Ok(());
+        }
         if !self.has_subgroups {
             return Err("adapter lacks wgpu::Features::SUBGROUP".into());
         }

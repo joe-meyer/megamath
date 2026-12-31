@@ -38,3 +38,7 @@ megamath-support = { path = "../tests/support" }
 ash = "0.38"
 # The naga that the pinned wgpu uses (same commit), so `pipeline_stats` writes the SPIR-V wgpu would.
 naga = { git = "https://github.com/gfx-rs/wgpu", rev = "866211c609bb0c2021de2e0d6cbe76889eded92f", features = ["wgsl-in", "spv-out"] }
+
+# Ctrl-C (and SIGTERM) in the `mersenne_prp` example, which saves a checkpoint on it.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+ctrlc = { version = "3", features = ["termination"] }
