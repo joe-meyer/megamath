@@ -88,9 +88,29 @@ cargo run --release -p megamath-cli --example make_candidates -- --bits 2029 131
 ```
 
 Useful flags: `--backend auto|gpu|cpu`, `--adapter SUBSTR` and `--vk-backend SUBSTR` to pick a device, `--limbs
-auto|13|32`, `--retune`, `--cache PATH | --no-cache`, `--verify-rate N`, `--capacity N`, `--gec`, `--repeat N`. Run `megamath` with no
+auto|13|32`, `--retune`, `--cache PATH | --no-cache`, `--verify-rate N`, `--capacity N`, `--gec`, `--sieve B`, `--repeat N`. Run `megamath` with no
 arguments for the full usage. The tuning cache lives at `$MEGAMATH_CACHE`, else `%LOCALAPPDATA%\megamath\tune.cache`
 (Windows) or `$XDG_CACHE_HOME/megamath/tune.cache` / `~/.cache/megamath/tune.cache`.
+
+## Sieving small factors
+
+`--sieve B` (`policy::Options::sieve`) divides every odd candidate by the odd primes up to `B` on the CPU first, and
+answers one with such a factor (other than itself, so a small prime is still tested) composite without a Fermat test.
+It is off by default. It helps where the candidates were not sieved already; a feeder that sieves upstream leaves it
+nothing to find.
+
+**It changes one kind of verdict.** The Fermat test calls a base-2 pseudoprime a probable prime. If the pseudoprime has a
+factor up to `B` (341 = 11 * 31), the sieve proves it composite: verdict 0, not 1. In early-exit mode such a number then no
+longer retires its k. A canary's expected verdicts must therefore be made with the same `B`, or hold no such number.
+
+Sieved candidates are counted as `sieved` in the summary line, not among the tests, the re-checks or the Gerbicz checks
+(there is no exponentiation to check; the division runs on the CPU and is trusted, like the rest of the host's work).
+Fewer candidates reach the GPU, and a group of equal-length candidates that the sieve leaves smaller than the GPU
+threshold (64) runs on the CPU.
+
+On 131,072 random odd 2,029-bit candidates `--sieve 10000` removed 87.7 % and cut the time from 1.74 s to 0.30 s, measured
+on one machine (RTX 4070 Laptop, NVIDIA 620.73.04, Vulkan; Ryzen 7 7840HS); see
+[the results](docs/results/2026-12-24-small-prime-sieve.md) for other bounds and the CPU backend.
 
 ## Error checking (Gerbicz)
 
@@ -108,7 +128,7 @@ like one with a probable prime, as the CUDA driver does. Clean runs never alarm,
 to a run without `--gec`. Every probable prime is still re-checked on the CPU, as before; an alarm is not re-checked,
 since the point of 2 is to leave the decision to the caller. The CPU runs the same check: buckets it answers
 (`--backend cpu`, fewer candidates than the GPU threshold, or after a GPU error) and its re-checks of GPU verdicts are
-checked too, so with `--gec` every verdict is either checked or 2. A re-check that alarms makes the candidate 2 as well,
+checked too, so with `--gec` every Fermat verdict is either checked or 2. A re-check that alarms makes the candidate 2 as well,
 since neither computation can then be trusted. On the CPU the check adds two multiplies per block of 40 squarings, about
 40 squarings plus the `2^(sum V)` ladder per candidate, and runs the last `(bits - 1) % 40` iterations twice; its cost
 was not measured.

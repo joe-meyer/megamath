@@ -5,9 +5,9 @@
 //! (`megamath::schedule::Search`) can drive it.
 //!
 //! Verdicts: `n < 2` or even `n != 2` is 0 (composite), `n == 2` is 1, everything else comes from
-//! a backend. The engine returns 2 (a Gerbicz alarm) only with `Options::gec`. The policy itself
-//! (bucketing by bit length, GPU or CPU, the CPU re-checks, device-loss recovery) is `Hybrid`'s;
-//! see its module docs.
+//! a backend, or with `Options::sieve` from trial division. The engine returns 2 (a Gerbicz alarm)
+//! only with `Options::gec`. The policy itself (bucketing by bit length, GPU or CPU, the CPU re-checks,
+//! device-loss recovery) is `Hybrid`'s; see its module docs.
 
 use crate::cache::FileCache;
 use crate::log::StderrObserver;
@@ -52,6 +52,9 @@ pub struct Options {
     pub poll_timeout: Option<Duration>,
     /// Runs every Fermat test under the Gerbicz error check (see `megamath::policy::Options::gec`).
     pub gec: bool,
+    /// Trial division by the odd primes up to this bound before any Fermat test, 0 = off (see
+    /// `megamath::policy::Options::sieve`, also for the verdicts it changes).
+    pub sieve: u32,
     /// Test only: destroy the next N freshly opened devices right after opening.
     #[doc(hidden)]
     #[cfg(feature = "fault-injection")]
@@ -75,6 +78,7 @@ impl Default for Options {
             device_retries_total: p.device_retries_total,
             poll_timeout: p.poll_timeout,
             gec: p.gec,
+            sieve: p.sieve,
             #[cfg(feature = "fault-injection")]
             inject_loss_on_open: 0,
         }
@@ -97,6 +101,7 @@ impl Options {
             device_retries_total: self.device_retries_total,
             poll_timeout: self.poll_timeout,
             gec: self.gec,
+            sieve: self.sieve,
             #[cfg(feature = "fault-injection")]
             inject_loss_on_open: self.inject_loss_on_open,
         }
