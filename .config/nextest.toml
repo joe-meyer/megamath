@@ -10,9 +10,15 @@ test-threads = 1
 fail-fast = false
 retries = 0
 # A hung GPU call (a lost device, a wait that never returns) must fail the test rather than
-# stall the job until its time limit. The slowest tests take well under a minute on a software
-# rasteriser; this terminates one after five minutes.
+# stall the job until its time limit. This terminates one after five minutes.
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# On some hosted Windows runners the slowest Mersenne tests take just under five minutes on
+# lavapipe, so they get eight there.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'binary(/^mersenne_/)'
+slow-timeout = { period = "60s", terminate-after = 8 }
 
 # Per-test start times and durations, kept as a CI artifact so that slow or intermittent tests
 # can be analysed after the run logs expire.
