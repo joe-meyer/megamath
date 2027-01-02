@@ -35,7 +35,9 @@ directory; performance work uses the `megamath tune` command and the examples
 under `megamath/examples`. `cargo run --release -p megamath --example perf_guard -- --baseline
 docs/results/perf-baseline.tsv` measures the Fermat method on the CPU and the GPU and reports
 regressions against the stored baseline (a report, not a gate: a busy machine is noisy; the baseline
-is only valid on the hardware it was measured on). `megamath/tests/architecture.rs` fails when a
+is only valid on the hardware it was measured on). For a figure to quote, use the `bench` example: it times
+the whole engine at several sizes, on the CPU and the GPU and with each limb scheme, over shuffled
+rounds, and reports medians with their spread (add `--secs 30` for the rate of a long run). `megamath/tests/architecture.rs` fails when a
 module imports from a layer above it: new modules need a layer in its `RANKS`, and its
 `KNOWN_INVERSIONS` list only shrinks.
 
